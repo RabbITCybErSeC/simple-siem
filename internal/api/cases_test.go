@@ -339,8 +339,8 @@ func TestCaseRoutes(t *testing.T) {
 			item := caseDataItem(t, get(router, "/api/v1/cases?q=Shape", "", bearer(analystToken)))
 			assertJSONKeys(t, item, []string{
 				"assignee", "caseNumber", "closedAt", "closureReason", "createdAt",
-				"firstEventAt", "id", "lastEventAt", "outcome", "severity", "status",
-				"title", "version",
+				"firstEventAt", "id", "lastActivityAt", "lastEventAt", "outcome",
+				"severity", "status", "title", "version",
 			})
 		})
 

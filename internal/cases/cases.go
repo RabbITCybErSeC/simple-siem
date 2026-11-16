@@ -284,8 +284,13 @@ var (
 	validSeverities = map[string]struct{}{
 		string(alerts.SeverityLow): {}, string(alerts.SeverityMedium): {}, string(alerts.SeverityHigh): {},
 	}
-	validOutcomes = map[string]struct{}{"MALICIOUS": {}, "ACCEPTED": {}}
+	validOutcomes = map[string]struct{}{OutcomeMalicious: {}, OutcomeAccepted: {}}
 )
+
+// transitionAllowed reports whether the table moves from to to by trigger.
+func transitionAllowed(from, to, trigger string) bool {
+	return slices.Contains(transitions, Transition{From: from, To: to, Trigger: trigger})
+}
 
 // offsetPattern matches the relative-time grammar of the console.
 var offsetPattern = regexp.MustCompile(`^now-([1-9]\d*)([mhdw])$`)
@@ -332,6 +337,7 @@ const caseSummaryColumns = `
 	cases.first_event_at,
 	cases.last_event_at,
 	cases.created_at,
+	cases.last_activity_at,
 	cases.closed_at,
 	cases.version`
 
@@ -757,18 +763,19 @@ func utcTime(value *time.Time) *time.Time {
 // summary converts a row to the list item shape.
 func (row summaryRow) summary() CaseSummary {
 	summary := CaseSummary{
-		ID:            row.ID,
-		CaseNumber:    row.CaseNumber,
-		Title:         row.Title,
-		Status:        row.Status,
-		Severity:      row.Severity,
-		Outcome:       row.Outcome,
-		ClosureReason: row.ClosureReason,
-		FirstEventAt:  row.FirstEventAt.UTC(),
-		LastEventAt:   row.LastEventAt.UTC(),
-		CreatedAt:     row.CreatedAt.UTC(),
-		ClosedAt:      utcTime(row.ClosedAt),
-		Version:       row.Version,
+		ID:             row.ID,
+		CaseNumber:     row.CaseNumber,
+		Title:          row.Title,
+		Status:         row.Status,
+		Severity:       row.Severity,
+		Outcome:        row.Outcome,
+		ClosureReason:  row.ClosureReason,
+		FirstEventAt:   row.FirstEventAt.UTC(),
+		LastEventAt:    row.LastEventAt.UTC(),
+		CreatedAt:      row.CreatedAt.UTC(),
+		LastActivityAt: row.LastActivityAt.UTC(),
+		ClosedAt:       utcTime(row.ClosedAt),
+		Version:        row.Version,
 	}
 	if row.AssigneeUserID != nil && row.AssigneeDisplayName != nil {
 		summary.Assignee = &CaseAssignee{ID: *row.AssigneeUserID, DisplayName: *row.AssigneeDisplayName}
@@ -788,7 +795,6 @@ func (row summaryRow) sortValue(sort string) time.Time {
 const selectCaseDetail = `
 	SELECT ` + caseSummaryColumns + `,
 	       cases.previous_case_id::text AS previous_case_id,
-	       cases.last_activity_at,
 	       cases.conclusion,
 	       cases.closed_by::text AS closed_by_id,
 	       closer.display_name AS closed_by_display_name
@@ -958,9 +964,8 @@ func loadCaseDetail(database *gorm.DB, condition string, argument any) (CaseDeta
 // detail converts a row to the detail shape.
 func (row detailRow) detail() CaseDetail {
 	detail := CaseDetail{
-		CaseSummary:    row.Summary.summary(),
-		LastActivityAt: row.LastActivityAt.UTC(),
-		Conclusion:     row.Conclusion,
+		CaseSummary: row.Summary.summary(),
+		Conclusion:  row.Conclusion,
 	}
 	if row.ClosedByID != nil && row.ClosedByDisplayName != nil {
 		detail.ClosedBy = &CaseAssignee{ID: *row.ClosedByID, DisplayName: *row.ClosedByDisplayName}
@@ -1190,7 +1195,7 @@ func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, 
 
 		assigneeChanged := (current.AssigneeUserID == nil) != (assigneeID == nil) ||
 			(current.AssigneeUserID != nil && *current.AssigneeUserID != *assigneeID)
-		statusMoved := current.Status == StatusOpen && assigneeID != nil
+		statusMoved := assigneeID != nil && transitionAllowed(current.Status, StatusInProgress, TriggerAssign)
 		if !assigneeChanged && !statusMoved {
 			detail, err = loadCaseDetail(tx, "cases.id = ?", caseID)
 			return err

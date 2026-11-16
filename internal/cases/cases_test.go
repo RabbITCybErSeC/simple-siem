@@ -1017,6 +1017,38 @@ func TestListOldestWaitingFirst(t *testing.T) {
 	}
 }
 
+func TestListItemCarriesLastActivity(t *testing.T) {
+	service, db := newTestService(t, 50)
+	_, _, opened := openAlertCase(t, service, db, "brute-force", "Last activity")
+	activityAt := time.Date(2026, 11, 16, 10, 0, 0, 123456000, time.UTC)
+	if err := db.Exec(
+		"UPDATE cases SET last_activity_at = ? WHERE id = ?", activityAt, opened.ID,
+	).Error; err != nil {
+		t.Fatalf("set last activity: %v", err)
+	}
+
+	page, err := service.List(context.Background(), "", ListFilter{
+		Statuses: []string{StatusOpen}, Limit: intPointer(1),
+	})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("got %d items, want 1", len(page.Items))
+	}
+	detail, err := service.Get(context.Background(), opened.ID)
+	if err != nil {
+		t.Fatalf("get detail: %v", err)
+	}
+	if !page.Items[0].LastActivityAt.Equal(activityAt) {
+		t.Errorf("list item last activity = %v, want %v", page.Items[0].LastActivityAt, activityAt)
+	}
+	if !page.Items[0].LastActivityAt.Equal(detail.LastActivityAt) {
+		t.Errorf("list item last activity = %v, detail = %v, want equal",
+			page.Items[0].LastActivityAt, detail.LastActivityAt)
+	}
+}
+
 func TestListRejectsCursorFromOtherFilters(t *testing.T) {
 	service, db := newTestService(t, 50)
 	insertCase(t, db, caseFixture{Title: "One"})
@@ -1239,8 +1271,8 @@ func TestCaseSummaryJSONShape(t *testing.T) {
 	}
 	want := []string{
 		"assignee", "caseNumber", "closedAt", "closureReason", "createdAt",
-		"firstEventAt", "id", "lastEventAt", "outcome", "severity", "status",
-		"title", "version",
+		"firstEventAt", "id", "lastActivityAt", "lastEventAt", "outcome", "severity",
+		"status", "title", "version",
 	}
 	gotKeys := make([]string, 0, len(fields))
 	for key := range fields {
@@ -1252,6 +1284,25 @@ func TestCaseSummaryJSONShape(t *testing.T) {
 	}
 	if fields["id"] != inserted.ID || fields["assignee"] != nil || fields["outcome"] != nil {
 		t.Errorf("summary JSON = %s, want id %q with null assignee and outcome", encoded, inserted.ID)
+	}
+}
+
+func TestTransitionTable(t *testing.T) {
+	allowed := []Transition{
+		{From: StatusOpen, To: StatusInProgress, Trigger: TriggerAssign},
+		{From: StatusOpen, To: StatusClosed, Trigger: TriggerClose},
+		{From: StatusInProgress, To: StatusClosed, Trigger: TriggerClose},
+	}
+	for _, from := range []string{StatusOpen, StatusInProgress, StatusClosed} {
+		for _, to := range []string{StatusOpen, StatusInProgress, StatusClosed} {
+			for _, trigger := range []string{TriggerAssign, TriggerClose} {
+				got := transitionAllowed(from, to, trigger)
+				want := slices.Contains(allowed, Transition{From: from, To: to, Trigger: trigger})
+				if got != want {
+					t.Errorf("transitionAllowed(%s, %s, %s) = %t, want %t", from, to, trigger, got, want)
+				}
+			}
+		}
 	}
 }
 
