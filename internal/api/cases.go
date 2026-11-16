@@ -169,19 +169,88 @@ func (handler caseHandler) assign(c *gin.Context) {
 		return
 	}
 
-	actor := c.MustGet(ActorKey).(auth.Actor)
-	client := clientInfo(c)
-	detail, err := handler.service.Assign(c.Request.Context(), cases.Actor{
-		UserID:    actor.UserID,
-		SessionID: actor.SessionID,
-		RequestID: client.RequestID,
-		IP:        client.IP,
-	}, caseID, assigneeID, version)
+	detail, err := handler.service.Assign(c.Request.Context(), caseActor(c), caseID, assigneeID, version)
 	if err != nil {
 		writeCaseError(c, handler.logger, err)
 		return
 	}
 	c.JSON(http.StatusOK, detail)
+}
+
+func (handler caseHandler) close(c *gin.Context) {
+	caseID, ok := pathUUID(c, "caseId", "case not found")
+	if !ok {
+		return
+	}
+	var request closeCaseRequest
+	if !decodeJSONBodyLimit(c, &request, maxCaseCloseBodyBytes) {
+		return
+	}
+	version, ok := requiredVersion(c, request.Version)
+	if !ok {
+		return
+	}
+	dispositions := make([]cases.AlertDisposition, 0, len(request.AlertDispositions))
+	for _, disposition := range request.AlertDispositions {
+		dispositions = append(dispositions, cases.AlertDisposition{
+			AlertID:       disposition.AlertID,
+			Outcome:       disposition.Outcome,
+			ClosureReason: disposition.ClosureReason,
+		})
+	}
+
+	detail, err := handler.service.Close(c.Request.Context(), caseActor(c), caseID, cases.CloseRequest{
+		Outcome:           request.Outcome,
+		ClosureReason:     request.ClosureReason,
+		Conclusion:        request.Conclusion,
+		AlertDispositions: dispositions,
+		Version:           version,
+	})
+	if err != nil {
+		writeCaseError(c, handler.logger, err)
+		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+func (handler caseHandler) bulkClose(c *gin.Context) {
+	var request bulkCloseRequest
+	if !decodeJSONBodyLimit(c, &request, maxCaseCloseBodyBytes) {
+		return
+	}
+	bulkCases := make([]cases.BulkCloseCase, 0, len(request.Cases))
+	for _, bulkCase := range request.Cases {
+		if bulkCase.Version == nil || *bulkCase.Version < 1 {
+			invalidParameter(c, "cases")
+			return
+		}
+		bulkCases = append(bulkCases, cases.BulkCloseCase{ID: bulkCase.ID, Version: *bulkCase.Version})
+	}
+
+	results, err := handler.service.BulkClose(c.Request.Context(), caseActor(c), cases.BulkCloseRequest{
+		Cases:         bulkCases,
+		Outcome:       request.Outcome,
+		ClosureReason: request.ClosureReason,
+		Conclusion:    request.Conclusion,
+	})
+	if err != nil {
+		writeCaseError(c, handler.logger, err)
+		return
+	}
+	c.JSON(http.StatusOK, bulkCloseResponse{Results: results})
+}
+
+// caseActor is the authenticated user and request metadata of a case write.
+// The actor never comes from the request body.
+func caseActor(c *gin.Context) cases.Actor {
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	client := clientInfo(c)
+	return cases.Actor{
+		UserID:    actor.UserID,
+		SessionID: actor.SessionID,
+		RequestID: client.RequestID,
+		IP:        client.IP,
+	}
 }
 
 // parseCaseFilter checks the route's query parameters and builds the filter.
@@ -311,6 +380,8 @@ func writeCaseError(c *gin.Context, logger *slog.Logger, err error) {
 		writeError(c, http.StatusConflict, codeVersionConflict, cases.ErrVersionConflict.Error())
 	case errors.Is(err, cases.ErrCaseClosed):
 		writeError(c, http.StatusConflict, codeStateConflict, cases.ErrCaseClosed.Error())
+	case errors.Is(err, cases.ErrForbidden):
+		writeError(c, http.StatusForbidden, codeForbidden, "permission denied")
 	default:
 		internalError(c, logger, err)
 	}

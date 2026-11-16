@@ -86,6 +86,8 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	caseReads.GET("/:caseId/alerts", caseHandlers.alerts)
 	caseReads.GET("/:caseId/timeline", caseHandlers.timeline)
 	caseGroup.PATCH("/:caseId", requirePermission(dependencies.Auth, dependencies.Logger, "case:write"), caseHandlers.assign)
+	caseGroup.POST("/bulk-close", requirePermission(dependencies.Auth, dependencies.Logger, "case:close"), caseHandlers.bulkClose)
+	caseGroup.POST("/:caseId/close", requirePermission(dependencies.Auth, dependencies.Logger, "case:close"), caseHandlers.close)
 
 	router.NoRoute(web.page)
 	return router
