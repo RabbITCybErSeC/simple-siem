@@ -72,10 +72,20 @@ const (
 	RunStatusTimedOut RunStatus = "TIMED_OUT"
 )
 
-// RunOptions changes how one run treats its proposals.
+// RunOptions changes how one run treats its proposals and its window lock.
 type RunOptions struct {
-	Shadow bool // store proposals even when the detection is ENABLED
+	Shadow    bool // store proposals even when the detection is ENABLED
+	Scheduled bool // the scheduler chose the window; the zero value records MANUAL
+	NoWait    bool // fail with ErrRunInProgress instead of waiting for the window lock
 }
+
+// Trigger is why a run happened.
+type Trigger string
+
+const (
+	TriggerScheduled Trigger = "SCHEDULED"
+	TriggerManual    Trigger = "MANUAL"
+)
 
 // RunMode is whether a run created alerts or stored proposals.
 type RunMode string
@@ -89,6 +99,7 @@ const (
 type RunResult struct {
 	RunID                 string
 	Status                RunStatus
+	Trigger               Trigger
 	WindowStart           time.Time
 	WindowEnd             time.Time
 	Revision              int
@@ -98,7 +109,18 @@ type RunResult struct {
 	AlertsCreated         int
 	AlertsMerged          int
 	ProposalsDeduplicated int
+	DurationMs            int64
 	Error                 string
+}
+
+// RunSummary is the newest run of a detection, for GET /detections.
+type RunSummary struct {
+	ID         string
+	Status     RunStatus
+	Mode       RunMode
+	Trigger    Trigger
+	Proposals  int
+	DurationMs int64 // finished_at - started_at
 }
 
 // Identity is an alert proposal's coalescing key: the hash and the normalized
@@ -216,13 +238,25 @@ type runRow struct {
 	AlertsCreated         int        `gorm:"column:alerts_created"`
 	AlertsMerged          int        `gorm:"column:alerts_merged"`
 	ProposalsDeduplicated int        `gorm:"column:proposals_deduplicated"`
+	Trigger               string     `gorm:"column:trigger"`
 	Error                 *string    `gorm:"column:error"`
 	StartedAt             time.Time  `gorm:"column:started_at;autoCreateTime:false"`
-	FinishedAt            *time.Time `gorm:"column:finished_at;autoUpdateTime:false;->"`
+	FinishedAt            *time.Time `gorm:"column:finished_at;autoCreateTime:false;autoUpdateTime:false"`
 }
 
 func (runRow) TableName() string {
 	return "detection_runs"
+}
+
+// runSummaryRow is one row of the LastRuns probe.
+type runSummaryRow struct {
+	DetectionID string `gorm:"column:detection_id"`
+	ID          string `gorm:"column:id"`
+	Status      string `gorm:"column:status"`
+	Mode        string `gorm:"column:mode"`
+	Trigger     string `gorm:"column:trigger"`
+	Proposals   int    `gorm:"column:proposals"`
+	DurationMs  int64  `gorm:"column:duration_ms"`
 }
 
 // proposalRow is one detection_proposals row.

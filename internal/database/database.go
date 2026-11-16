@@ -283,3 +283,17 @@ func openError(err error, databaseURL string) error {
 	}
 	return fmt.Errorf("open database: %s", message)
 }
+
+// TextArray returns "ARRAY[?, ?, ...]::text[]" with one bound parameter per
+// value. GORM expands a slice into a row constructor like ('a','b'), which
+// ARRAY[] rejects, so callers bind text arrays through this instead. With no
+// values it returns "ARRAY[]::text[]" and no arguments.
+func TextArray(values []string) (string, []any) {
+	placeholders := make([]string, len(values))
+	arguments := make([]any, len(values))
+	for index, value := range values {
+		placeholders[index] = "?"
+		arguments[index] = value
+	}
+	return "ARRAY[" + strings.Join(placeholders, ",") + "]::text[]", arguments
+}

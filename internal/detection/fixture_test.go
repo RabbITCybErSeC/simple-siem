@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -175,25 +176,28 @@ func TestEvaluateFixtureRejectsUndeclaredDataset(t *testing.T) {
 	}
 }
 
+// evidenceProposalDetection proposes one alert with every event it reads as
+// evidence.
+var evidenceProposalDetection = stubDetection(func(ctx context.Context, window Window) ([]Proposal, error) {
+	var evidence []Evidence
+	for record, err := range window.Events(ctx, "auth_events") {
+		if err != nil {
+			return nil, err
+		}
+		evidence = append(evidence, EvidenceOf(record))
+	}
+	return []Proposal{{
+		Subject:  identitySubject("alice", "web01", ""),
+		Summary:  "failed logon",
+		Evidence: evidence,
+	}}, nil
+})
+
 func TestEvaluateFixturePasses(t *testing.T) {
 	manifest := parseManifest(t)
 	path := writeFixtureFile(t, fixtureBody(expectedProposalJSON))
-	logic := stubDetection(func(ctx context.Context, window Window) ([]Proposal, error) {
-		var evidence []Evidence
-		for record, err := range window.Events(ctx, "auth_events") {
-			if err != nil {
-				return nil, err
-			}
-			evidence = append(evidence, EvidenceOf(record))
-		}
-		return []Proposal{{
-			Subject:  identitySubject("alice", "web01", ""),
-			Summary:  "failed logon",
-			Evidence: evidence,
-		}}, nil
-	})
 
-	result, err := EvaluateFixture(Registration{Manifest: manifestYAML(t), Logic: logic}, manifest, path)
+	result, err := EvaluateFixture(Registration{Manifest: manifestYAML(t), Logic: evidenceProposalDetection}, manifest, path)
 	if err != nil {
 		t.Fatalf("EvaluateFixture() error = %v, want nil", err)
 	}
@@ -660,5 +664,121 @@ func TestEvaluateParentCancellationIsFailed(t *testing.T) {
 	}
 	if !errors.Is(result.err, context.Canceled) {
 		t.Fatalf("evaluate() error = %v, want context.Canceled", result.err)
+	}
+}
+
+func exampleFixturePath() string {
+	return filepath.Join("..", "..", "detections", "bruteforcelogin", "testdata", "positive.json")
+}
+
+func TestParseFixtureMatchesLoadFixture(t *testing.T) {
+	path := exampleFixturePath()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the example fixture: %v", err)
+	}
+
+	parsed, err := ParseFixture(data)
+	if err != nil {
+		t.Fatalf("ParseFixture() error = %v, want nil", err)
+	}
+	loaded, err := LoadFixture(path)
+	if err != nil {
+		t.Fatalf("LoadFixture() error = %v, want nil", err)
+	}
+
+	if !reflect.DeepEqual(parsed, loaded) {
+		t.Fatalf("ParseFixture() = %+v, want the same fixture as LoadFixture() = %+v", parsed, loaded)
+	}
+}
+
+func TestParseFixtureRejectsInvalidFixture(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			name: "invalid event",
+			body: strings.Replace(fixtureBody(expectedProposalJSON), `"action": "BLOCK"`, `"action": "allow"`, 1),
+			want: []string{"dataset auth_events[0]", "security_result.action", "allow"},
+		},
+		{
+			name: "unknown top-level field",
+			body: strings.Replace(fixtureBody(expectedProposalJSON), `"window":`, `"timeWindow":`, 1),
+			want: []string{"unknown field", "timeWindow"},
+		},
+		{
+			name: "trailing data",
+			body: fixtureBody(expectedProposalJSON) + `{}`,
+			want: []string{"after the JSON value"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := ParseFixture([]byte(test.body))
+
+			if !errors.Is(err, ErrFixtureInvalid) {
+				t.Fatalf("ParseFixture() error = %v, want ErrFixtureInvalid", err)
+			}
+			for _, want := range test.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("ParseFixture() error = %q, want it to contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestEvaluateFixtureDataMatchesEvaluateFixture(t *testing.T) {
+	path := exampleFixturePath()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the example fixture: %v", err)
+	}
+	manifest := parseManifest(t)
+	registration := Registration{Manifest: manifestYAML(t), Logic: evidenceProposalDetection}
+
+	fromPath, err := EvaluateFixture(registration, manifest, path)
+	if err != nil {
+		t.Fatalf("EvaluateFixture() error = %v, want nil", err)
+	}
+	fixture, err := ParseFixture(data)
+	if err != nil {
+		t.Fatalf("ParseFixture() error = %v, want nil", err)
+	}
+	fromData, err := EvaluateFixtureData(registration, manifest, fixture)
+	if err != nil {
+		t.Fatalf("EvaluateFixtureData() error = %v, want nil", err)
+	}
+
+	if !reflect.DeepEqual(fromData, fromPath) {
+		t.Fatalf("EvaluateFixtureData() = %+v, want the same result as EvaluateFixture() = %+v", fromData, fromPath)
+	}
+	if !fromData.Passed {
+		t.Fatalf("EvaluateFixtureData() differences = %v, want a pass", fromData.Differences)
+	}
+}
+
+func TestEvaluateFixtureDataRejectsUndeclaredDataset(t *testing.T) {
+	manifest := parseManifest(t)
+	body := strings.Replace(fixtureBody(""), `"auth_events"`, `"auth_event"`, 1)
+	fixture, err := ParseFixture([]byte(body))
+	if err != nil {
+		t.Fatalf("ParseFixture() error = %v, want nil", err)
+	}
+	logic := stubDetection(func(context.Context, Window) ([]Proposal, error) { return nil, nil })
+
+	_, err = EvaluateFixtureData(Registration{Manifest: manifestYAML(t), Logic: logic}, manifest, fixture)
+
+	if !errors.Is(err, ErrFixtureInvalid) {
+		t.Fatalf("EvaluateFixtureData() error = %v, want ErrFixtureInvalid", err)
+	}
+	if !strings.Contains(err.Error(), "auth_event") {
+		t.Fatalf("EvaluateFixtureData() error = %q, want it to name auth_event", err)
+	}
+	if !strings.Contains(err.Error(), "not a declared input") {
+		t.Fatalf("EvaluateFixtureData() error = %q, want the undeclared input message", err)
 	}
 }

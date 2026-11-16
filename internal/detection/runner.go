@@ -12,6 +12,7 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
+	"github.com/RabbITCybErSeC/simple-siem/internal/database"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"gorm.io/gorm"
 )
@@ -23,6 +24,7 @@ var (
 	ErrUnknownDetection  = errors.New("unknown detection")
 	ErrInputNotReady     = errors.New("input is not ready")
 	ErrInvalidWindow     = errors.New("invalid window")
+	ErrRunInProgress     = errors.New("a run of this detection window is in progress")
 )
 
 // errApplyAlerts marks an alert application failure, so the run records a
@@ -93,6 +95,10 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 		return RunResult{}, fmt.Errorf("%w: window end %s is not a whole second",
 			ErrInvalidWindow, windowEnd.Format(time.RFC3339Nano))
 	}
+	trigger := TriggerManual
+	if options.Scheduled {
+		trigger = TriggerScheduled
+	}
 	var databaseNow time.Time
 	if err := runner.Database.WithContext(ctx).Raw("SELECT now()").Scan(&databaseNow).Error; err != nil {
 		return RunResult{}, fmt.Errorf("read the database clock: %w", err)
@@ -115,7 +121,7 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 	// writes, and survives the caller's cancellation so a canceled run still
 	// leaves its row. lock_timeout caps the wait at one run, so a waiter that
 	// does acquire the lock still has its whole budget to evaluate.
-	runAllowance := time.Duration(manifest.Budgets.Timeout) + persistenceTimeout
+	runAllowance := RunBound(manifest)
 	transactionContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*runAllowance)
 	defer cancel()
 
@@ -123,7 +129,7 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 	var startedAt time.Time
 	// shortcut: evaluation holds the window-lock transaction (one pooled connection per run for up to the evaluation budget); reserve the revision in a short transaction and evaluate outside it when the Phase 3 scheduler runs detections concurrently (bead simple-siem-tc3).
 	err = runner.Database.WithContext(transactionContext).Transaction(func(transaction *gorm.DB) error {
-		revision, err := reserveRun(transaction, manifest, windowStart, windowEnd, runAllowance)
+		revision, err := reserveRun(transaction, manifest, windowStart, windowEnd, runAllowance, options.NoWait)
 		if err != nil {
 			return err
 		}
@@ -141,6 +147,7 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 
 		result = RunResult{
 			Status:      outcome.status,
+			Trigger:     trigger,
 			WindowStart: windowStart,
 			WindowEnd:   windowEnd,
 			Revision:    revision,
@@ -154,6 +161,8 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 			result.Error = outcome.err.Error()
 		}
 
+		finishedAt := time.Now().UTC()
+		result.DurationMs = finishedAt.Sub(startedAt).Milliseconds()
 		run := runRow{
 			DetectionID:      manifest.ID,
 			DetectionVersion: manifest.Version,
@@ -164,8 +173,10 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 			RowsRead:         result.RowsRead,
 			Proposals:        result.Proposals,
 			Mode:             string(RunModeShadow),
+			Trigger:          string(trigger),
 			Error:            dataset.OptionalText(result.Error),
 			StartedAt:        startedAt,
+			FinishedAt:       &finishedAt,
 		}
 		if err := transaction.Create(&run).Error; err != nil {
 			return fmt.Errorf("insert the run record: %w", err)
@@ -237,7 +248,7 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 			runner.Logger.Error("apply alerts", "detection", manifest.ID, "error", err)
 			failureContext, cancelFailure := context.WithTimeout(context.WithoutCancel(ctx), persistenceTimeout)
 			defer cancelFailure()
-			return runner.recordApplyFailure(failureContext, manifest, windowStart, windowEnd, startedAt, result.RowsRead)
+			return runner.recordApplyFailure(failureContext, manifest, result, startedAt)
 		}
 		return RunResult{}, fmt.Errorf("detection %q: %w", manifest.ID, err)
 	}
@@ -299,25 +310,28 @@ func (runner *Runner) applyEnabledProposals(ctx context.Context, transaction *go
 // application failed. Its own transaction takes the window lock, so the
 // rolled-back attempt left no row and this one gets the next revision.
 func (runner *Runner) recordApplyFailure(ctx context.Context, manifest config.DetectionManifest,
-	windowStart, windowEnd time.Time, startedAt time.Time, rowsRead int) (RunResult, error) {
-	runAllowance := time.Duration(manifest.Budgets.Timeout) + persistenceTimeout
+	result RunResult, startedAt time.Time) (RunResult, error) {
+	runAllowance := RunBound(manifest)
 	var failure runRow
 	err := runner.Database.WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
-		revision, err := reserveRun(transaction, manifest, windowStart, windowEnd, runAllowance)
+		revision, err := reserveRun(transaction, manifest, result.WindowStart, result.WindowEnd, runAllowance, false)
 		if err != nil {
 			return err
 		}
+		finishedAt := time.Now().UTC()
 		failure = runRow{
 			DetectionID:      manifest.ID,
 			DetectionVersion: manifest.Version,
 			Status:           string(RunStatusFailed),
-			WindowStart:      windowStart,
-			WindowEnd:        windowEnd,
+			WindowStart:      result.WindowStart,
+			WindowEnd:        result.WindowEnd,
 			Revision:         revision,
-			RowsRead:         rowsRead,
+			RowsRead:         result.RowsRead,
 			Mode:             string(RunModeShadow),
+			Trigger:          string(result.Trigger),
 			Error:            dataset.OptionalText("apply alerts failed"),
 			StartedAt:        startedAt,
+			FinishedAt:       &finishedAt,
 		}
 		if err := transaction.Create(&failure).Error; err != nil {
 			return fmt.Errorf("insert the failed run record: %w", err)
@@ -330,11 +344,13 @@ func (runner *Runner) recordApplyFailure(ctx context.Context, manifest config.De
 	return RunResult{
 		RunID:       failure.ID,
 		Status:      RunStatus(failure.Status),
+		Trigger:     Trigger(failure.Trigger),
 		WindowStart: failure.WindowStart,
 		WindowEnd:   failure.WindowEnd,
 		Revision:    failure.Revision,
 		RowsRead:    failure.RowsRead,
 		Mode:        RunMode(failure.Mode),
+		DurationMs:  failure.FinishedAt.Sub(failure.StartedAt).Milliseconds(),
 		Error:       *failure.Error,
 	}, nil
 }
@@ -419,26 +435,45 @@ func (runner *Runner) checkInputsReady(ctx context.Context, manifest config.Dete
 // reserveRun takes the window lock and returns the next revision. Both the
 // normal run and the apply-failure record reserve through it.
 func reserveRun(transaction *gorm.DB, manifest config.DetectionManifest,
-	windowStart, windowEnd time.Time, allowance time.Duration) (int, error) {
-	err := transaction.Exec(fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", allowance.Milliseconds())).Error
-	if err != nil {
-		return 0, fmt.Errorf("set the run lock wait: %w", err)
+	windowStart, windowEnd time.Time, allowance time.Duration, noWait bool) (int, error) {
+	if !noWait {
+		err := transaction.Exec(fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", allowance.Milliseconds())).Error
+		if err != nil {
+			return 0, fmt.Errorf("set the run lock wait: %w", err)
+		}
 	}
-	if err := lockWindow(transaction, manifest.ID, windowStart, windowEnd); err != nil {
+	if err := lockWindow(transaction, manifest.ID, windowStart, windowEnd, noWait); err != nil {
 		return 0, err
 	}
 	return nextRevision(transaction, manifest.ID, windowStart, windowEnd)
 }
 
+// windowLockKey is the advisory-lock key of one detection window.
+func windowLockKey(detectionID string, windowStart, windowEnd time.Time) string {
+	return detectionID + "|" + windowStart.UTC().Format(time.RFC3339Nano) + "|" + windowEnd.UTC().Format(time.RFC3339Nano)
+}
+
 // lockWindow serialises concurrent runs of one detection window. The lock
 // lasts for the run's transaction, so the next run waits and then reads the
-// revision this one committed.
-func lockWindow(transaction *gorm.DB, detectionID string, windowStart, windowEnd time.Time) error {
-	key := detectionID + "|" + windowStart.UTC().Format(time.RFC3339Nano) + "|" + windowEnd.UTC().Format(time.RFC3339Nano)
+// revision this one committed. With noWait it fails at once instead of waiting.
+func lockWindow(transaction *gorm.DB, detectionID string, windowStart, windowEnd time.Time, noWait bool) error {
+	key := windowLockKey(detectionID, windowStart, windowEnd)
+	window := fmt.Sprintf("detection %q window [%s, %s)",
+		detectionID, formatInstant(windowStart), formatInstant(windowEnd))
+	if noWait {
+		var acquired bool
+		err := transaction.Raw("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))", key).Scan(&acquired).Error
+		if err != nil {
+			return fmt.Errorf("lock %s: %w", window, err)
+		}
+		if !acquired {
+			return fmt.Errorf("%w: %s", ErrRunInProgress, window)
+		}
+		return nil
+	}
 	err := transaction.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", key).Error
 	if err != nil {
-		return fmt.Errorf("lock detection %q window [%s, %s): %w",
-			detectionID, formatInstant(windowStart), formatInstant(windowEnd), err)
+		return fmt.Errorf("lock %s: %w", window, err)
 	}
 	return nil
 }
@@ -461,6 +496,50 @@ func nextRevision(transaction *gorm.DB, detectionID string, windowStart, windowE
 
 func formatInstant(value time.Time) string {
 	return value.UTC().Format(time.RFC3339)
+}
+
+// RunBound is the longest a NoWait run can take: the evaluation budget plus
+// the persistence allowance. The API compares it with the write timeout.
+func RunBound(manifest config.DetectionManifest) time.Duration {
+	return time.Duration(manifest.Budgets.Timeout) + persistenceTimeout
+}
+
+// LastRuns returns the newest run of each detection, keyed by detection id.
+// A lateral probe per id walks index detection_runs_detection_started once for
+// each requested detection; DISTINCT ON would read every run row.
+func LastRuns(ctx context.Context, db *gorm.DB, detectionIDs []string) (map[string]RunSummary, error) {
+	summaries := make(map[string]RunSummary, len(detectionIDs))
+	if len(detectionIDs) == 0 {
+		return summaries, nil
+	}
+
+	array, arguments := database.TextArray(detectionIDs)
+	var rows []runSummaryRow
+	err := db.WithContext(ctx).Raw(`
+		SELECT runs.* FROM unnest(`+array+`) AS ids(detection_id)
+		CROSS JOIN LATERAL (
+			SELECT id, detection_id, status, mode, trigger, proposals,
+			       (extract(epoch FROM finished_at - started_at) * 1000)::bigint AS duration_ms
+			FROM detection_runs
+			WHERE detection_runs.detection_id = ids.detection_id
+			ORDER BY started_at DESC, id DESC
+			LIMIT 1
+		) AS runs`, arguments...).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("read the last run of %d detections: %w", len(detectionIDs), err)
+	}
+
+	for _, row := range rows {
+		summaries[row.DetectionID] = RunSummary{
+			ID:         row.ID,
+			Status:     RunStatus(row.Status),
+			Mode:       RunMode(row.Mode),
+			Trigger:    Trigger(row.Trigger),
+			Proposals:  row.Proposals,
+			DurationMs: row.DurationMs,
+		}
+	}
+	return summaries, nil
 }
 
 func formatWatermark(value time.Time) string {

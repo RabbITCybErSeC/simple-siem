@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"runtime/debug"
@@ -25,6 +26,10 @@ const (
 	maxPanicStackBytes  = 4096
 )
 
+// ErrFixtureInvalid marks fixture bytes that do not decode or validate, so the
+// API can answer 400 with the parser's message.
+var ErrFixtureInvalid = errors.New("invalid fixture")
+
 // LoadFixture decodes and validates one fixture file. Every event must pass
 // UDM validation; a fixture with an invalid event is a broken test, not a test
 // failure to compare.
@@ -33,15 +38,28 @@ func LoadFixture(path string) (Fixture, error) {
 	if err != nil {
 		return Fixture{}, fmt.Errorf("fixture %s: %w", path, err)
 	}
+	fixture, err := ParseFixture(data)
+	if err != nil {
+		return Fixture{}, fmt.Errorf("fixture %s: %w", path, err)
+	}
+	return fixture, nil
+}
 
+// ParseFixture decodes and validates fixture bytes. Every error wraps
+// ErrFixtureInvalid.
+func ParseFixture(data []byte) (Fixture, error) {
 	var file fixtureFile
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&file); err != nil {
-		return Fixture{}, fmt.Errorf("fixture %s: %w", path, err)
+		return Fixture{}, fmt.Errorf("%w: %w", ErrFixtureInvalid, err)
+	}
+	// A fixture is one JSON value; anything after it is a broken test file.
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return Fixture{}, fmt.Errorf("%w: unexpected data after the JSON value", ErrFixtureInvalid)
 	}
 	if !file.Window.Start.Before(file.Window.End) {
-		return Fixture{}, fmt.Errorf("fixture %s: window.start must be before window.end", path)
+		return Fixture{}, fmt.Errorf("%w: window.start must be before window.end", ErrFixtureInvalid)
 	}
 
 	fixture := Fixture{
@@ -59,8 +77,8 @@ func LoadFixture(path string) (Fixture, error) {
 				for problemIndex, problem := range problems {
 					messages[problemIndex] = problem.Error()
 				}
-				return Fixture{}, fmt.Errorf("fixture %s: dataset %s[%d]: %s",
-					path, datasetName, index, strings.Join(messages, "; "))
+				return Fixture{}, fmt.Errorf("%w: dataset %s[%d]: %s",
+					ErrFixtureInvalid, datasetName, index, strings.Join(messages, "; "))
 			}
 			records[index] = dataset.Record{
 				Key:       fileRecord.SourceKey,
@@ -74,18 +92,28 @@ func LoadFixture(path string) (Fixture, error) {
 	return fixture, nil
 }
 
-// EvaluateFixture runs one fixture through the same evaluation and proposal
-// checks as a production window, then compares the result with its expectation.
+// EvaluateFixture runs one fixture file through the same checks as a
+// production window and compares the result with its expectation.
 func EvaluateFixture(registration Registration, manifest config.DetectionManifest, path string) (FixtureResult, error) {
 	fixture, err := LoadFixture(path)
 	if err != nil {
 		return FixtureResult{}, err
 	}
+	result, err := EvaluateFixtureData(registration, manifest, fixture)
+	if err != nil {
+		return FixtureResult{}, fmt.Errorf("fixture %s: %w", path, err)
+	}
+	return result, nil
+}
 
+// EvaluateFixtureData runs a parsed fixture through the same evaluation and
+// proposal checks as a production window, then compares the result with its
+// expectation.
+func EvaluateFixtureData(registration Registration, manifest config.DetectionManifest, fixture Fixture) (FixtureResult, error) {
 	inputs := declaredInputs(manifest)
 	for _, name := range slices.Sorted(maps.Keys(fixture.Datasets)) {
 		if _, declared := inputs[name]; !declared {
-			return FixtureResult{}, fmt.Errorf("fixture %s: dataset %q is not a declared input", path, name)
+			return FixtureResult{}, fmt.Errorf("%w: dataset %q is not a declared input", ErrFixtureInvalid, name)
 		}
 	}
 

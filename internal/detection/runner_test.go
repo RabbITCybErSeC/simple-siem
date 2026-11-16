@@ -157,6 +157,7 @@ func (fixture *runnerFixture) markReady(t *testing.T, names ...string) {
 func (fixture *runnerFixture) insertRun(t *testing.T, revision int) string {
 	t.Helper()
 	start, end := fixture.window()
+	now := time.Now().UTC()
 	run := runRow{
 		DetectionID:      fixture.manifest.ID,
 		DetectionVersion: fixture.manifest.Version,
@@ -165,7 +166,9 @@ func (fixture *runnerFixture) insertRun(t *testing.T, revision int) string {
 		WindowEnd:        end,
 		Revision:         revision,
 		Mode:             string(RunModeShadow),
-		StartedAt:        time.Now().UTC(),
+		Trigger:          string(TriggerManual),
+		StartedAt:        now,
+		FinishedAt:       &now,
 	}
 	if err := fixture.database.Create(&run).Error; err != nil {
 		t.Fatalf("insert detection run %d: %v", revision, err)
@@ -1671,5 +1674,200 @@ func TestRunWindowAppliesProposalsInIdentityHashOrder(t *testing.T) {
 	if hook.created[0].IdentityHash != smaller || hook.created[1].IdentityHash != larger {
 		t.Errorf("hook order = %q, %q; want ascending %q, %q",
 			hook.created[0].IdentityHash, hook.created[1].IdentityHash, smaller, larger)
+	}
+}
+
+func TestRunWindowRecordsTrigger(t *testing.T) {
+	tests := []struct {
+		name    string
+		options RunOptions
+		want    Trigger
+	}{
+		{name: "manual by default", options: RunOptions{}, want: TriggerManual},
+		{name: "scheduled window", options: RunOptions{Scheduled: true}, want: TriggerScheduled},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			logic := stubDetection(func(context.Context, Window) ([]Proposal, error) { return nil, nil })
+			fixture := newRunnerFixture(t, logic, configFilesWriting("auth_events"))
+			fixture.markReady(t, "auth_events")
+
+			result, err := fixture.runner.RunWindow(context.Background(), fixture.registration, fixture.end, test.options)
+			if err != nil {
+				t.Fatalf("RunWindow() error = %v, want nil", err)
+			}
+			if result.Trigger != test.want {
+				t.Fatalf("RunWindow() trigger = %q, want %q", result.Trigger, test.want)
+			}
+			if result.DurationMs < 0 {
+				t.Fatalf("RunWindow() duration = %dms, want a non-negative duration", result.DurationMs)
+			}
+
+			runs := loadRuns(t, fixture.database)
+			if len(runs) != 1 {
+				t.Fatalf("detection_runs rows = %d, want 1", len(runs))
+			}
+			run := runs[0]
+			if run.Trigger != string(test.want) {
+				t.Fatalf("run row trigger = %q, want %q", run.Trigger, test.want)
+			}
+			if run.FinishedAt == nil {
+				t.Fatal("run row finished_at is nil, want the insert time")
+			}
+			rowDuration := run.FinishedAt.Sub(run.StartedAt).Milliseconds()
+			if difference := result.DurationMs - rowDuration; difference < -5 || difference > 5 {
+				t.Fatalf("RunWindow() duration = %dms, run row span = %dms, want them within 5ms",
+					result.DurationMs, rowDuration)
+			}
+		})
+	}
+}
+
+func TestRunBound(t *testing.T) {
+	manifest := parseManifest(t)
+
+	if got := RunBound(manifest); got != 35*time.Second {
+		t.Fatalf("RunBound() = %s, want the 30s budget plus the 5s persistence allowance", got)
+	}
+}
+
+func TestRunWindowNoWaitReportsWindowInProgress(t *testing.T) {
+	logic := stubDetection(func(context.Context, Window) ([]Proposal, error) { return nil, nil })
+	fixture := newRunnerFixture(t, logic, configFilesWriting("auth_events"))
+	fixture.markReady(t, "auth_events")
+	start, end := fixture.window()
+
+	held := fixture.database.Begin()
+	if held.Error != nil {
+		t.Fatalf("begin the held transaction: %v", held.Error)
+	}
+	defer func() {
+		if err := held.Rollback().Error; err != nil {
+			t.Errorf("roll back the held transaction: %v", err)
+		}
+	}()
+	if err := held.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+		windowLockKey(fixture.manifest.ID, start, end)).Error; err != nil {
+		t.Fatalf("hold the window lock: %v", err)
+	}
+
+	started := time.Now()
+	result, err := fixture.runner.RunWindow(context.Background(), fixture.registration, fixture.end, RunOptions{NoWait: true})
+	elapsed := time.Since(started)
+
+	if !errors.Is(err, ErrRunInProgress) {
+		t.Fatalf("RunWindow() error = %v, want ErrRunInProgress", err)
+	}
+	if !strings.Contains(err.Error(), fixture.manifest.ID) || !strings.Contains(err.Error(), "window") {
+		t.Fatalf("RunWindow() error = %q, want it to name the detection and the window", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("RunWindow() took %s, want it to fail at once", elapsed)
+	}
+	if !zeroRunResult(result) {
+		t.Fatalf("RunWindow() result = %+v, want the zero result", result)
+	}
+	if count := countRows(t, fixture.database, &runRow{}); count != 0 {
+		t.Fatalf("detection_runs rows = %d, want none", count)
+	}
+}
+
+func TestLastRunsReturnsNewestPerDetection(t *testing.T) {
+	database := databasetest.New(t)
+	base := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
+
+	newerFinished := base.Add(time.Hour + 1500*time.Millisecond)
+	newer := runRow{
+		DetectionID:      "detection-a",
+		DetectionVersion: "1.0.0",
+		Status:           string(RunStatusOK),
+		WindowStart:      base.Add(time.Hour),
+		WindowEnd:        base.Add(time.Hour + 15*time.Minute),
+		Revision:         1,
+		RowsRead:         20,
+		Proposals:        7,
+		Mode:             string(RunModeEnabled),
+		Trigger:          string(TriggerScheduled),
+		StartedAt:        base.Add(time.Hour),
+		FinishedAt:       &newerFinished,
+	}
+	olderFinished := base.Add(2 * time.Second)
+	older := runRow{
+		DetectionID:      "detection-a",
+		DetectionVersion: "1.0.0",
+		Status:           string(RunStatusTimedOut),
+		WindowStart:      base,
+		WindowEnd:        base.Add(15 * time.Minute),
+		Revision:         1,
+		RowsRead:         12,
+		Proposals:        2,
+		Mode:             string(RunModeShadow),
+		Trigger:          string(TriggerManual),
+		StartedAt:        base,
+		FinishedAt:       &olderFinished,
+	}
+	otherFinished := base.Add(250 * time.Millisecond)
+	other := runRow{
+		DetectionID:      "detection-b",
+		DetectionVersion: "2.0.0",
+		Status:           string(RunStatusFailed),
+		WindowStart:      base,
+		WindowEnd:        base.Add(15 * time.Minute),
+		Revision:         1,
+		Proposals:        3,
+		Mode:             string(RunModeShadow),
+		Trigger:          string(TriggerManual),
+		StartedAt:        base,
+		FinishedAt:       &otherFinished,
+	}
+	// The newer run is inserted first, so only the started_at order can pick it.
+	for _, row := range []*runRow{&newer, &older, &other} {
+		if err := database.Create(row).Error; err != nil {
+			t.Fatalf("insert the run of %q: %v", row.DetectionID, err)
+		}
+	}
+
+	summaries, err := LastRuns(context.Background(), database,
+		[]string{"detection-a", "detection-b", "detection-without-runs"})
+	if err != nil {
+		t.Fatalf("LastRuns() error = %v, want nil", err)
+	}
+
+	if len(summaries) != 2 {
+		t.Fatalf("LastRuns() summaries = %v, want detection-a and detection-b", summaries)
+	}
+	wantA := RunSummary{
+		ID:         newer.ID,
+		Status:     RunStatusOK,
+		Mode:       RunModeEnabled,
+		Trigger:    TriggerScheduled,
+		Proposals:  7,
+		DurationMs: 1500,
+	}
+	if summaries["detection-a"] != wantA {
+		t.Fatalf("LastRuns()[detection-a] = %+v, want %+v", summaries["detection-a"], wantA)
+	}
+	wantB := RunSummary{
+		ID:         other.ID,
+		Status:     RunStatusFailed,
+		Mode:       RunModeShadow,
+		Trigger:    TriggerManual,
+		Proposals:  3,
+		DurationMs: 250,
+	}
+	if summaries["detection-b"] != wantB {
+		t.Fatalf("LastRuns()[detection-b] = %+v, want %+v", summaries["detection-b"], wantB)
+	}
+	if _, exists := summaries["detection-without-runs"]; exists {
+		t.Fatal("LastRuns() returned a summary for a detection without runs")
+	}
+
+	empty, err := LastRuns(context.Background(), database, nil)
+	if err != nil {
+		t.Fatalf("LastRuns() with no ids error = %v, want nil", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("LastRuns() with no ids = %v, want an empty map", empty)
 	}
 }
