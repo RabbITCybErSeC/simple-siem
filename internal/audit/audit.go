@@ -287,6 +287,21 @@ func SensitivePaths(values map[string]any, root string) ([]string, error) {
 	return paths, nil
 }
 
+// RedactValues returns a copy of values with every sensitive key, at any
+// depth, replaced by [REDACTED], and the redacted paths. values is not
+// changed.
+func RedactValues(values map[string]any) (map[string]any, []string, error) {
+	normalized, err := normalizeChanges(values)
+	if err != nil {
+		return nil, nil, err
+	}
+	redacted, paths := redact(normalized, "")
+	for index, path := range paths {
+		paths[index] = strings.TrimPrefix(path, ".")
+	}
+	return redacted, paths, nil
+}
+
 func redact(changes map[string]any, root string) (map[string]any, []string) {
 	paths := []string{}
 	redacted := redactMap(changes, root, &paths)

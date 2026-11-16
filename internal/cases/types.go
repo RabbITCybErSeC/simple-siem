@@ -126,11 +126,12 @@ const (
 
 // Audit event names of the case activity timeline.
 const (
-	eventCaseCreated       = "simple_siem.case.created"
-	eventCaseAlertAdded    = "simple_siem.case.alert_added"
-	eventCaseAssigned      = "simple_siem.case.assigned"
-	eventCaseUnassigned    = "simple_siem.case.unassigned"
-	eventCaseStatusChanged = "simple_siem.case.status_changed"
+	eventCaseCreated          = "simple_siem.case.created"
+	eventCaseAlertAdded       = "simple_siem.case.alert_added"
+	eventCaseAssigned         = "simple_siem.case.assigned"
+	eventCaseUnassigned       = "simple_siem.case.unassigned"
+	eventCaseStatusChanged    = "simple_siem.case.status_changed"
+	eventCaseRecurrenceLinked = "simple_siem.case.recurrence_linked"
 )
 
 var (
@@ -544,6 +545,13 @@ type caseRow struct {
 	CreatedAt      time.Time  `gorm:"column:created_at;default:now();autoCreateTime:false;->"`
 	UpdatedAt      time.Time  `gorm:"column:updated_at;default:now();autoUpdateTime:false;->"`
 	Version        int        `gorm:"column:version;default:1"`
+}
+
+// recurrenceSource is the closed case a recurrence alert links to.
+type recurrenceSource struct {
+	CaseID         string  `gorm:"column:case_id"`
+	AssigneeUserID *string `gorm:"column:assignee_user_id"`
+	AssigneeActive bool    `gorm:"column:assignee_active"`
 }
 
 // caseAlertRow is one case_alerts row. The database supplies CreatedAt.
