@@ -153,6 +153,64 @@ func TestCheckSchemaAllowsCurrentSchema(t *testing.T) {
 	}
 }
 
+// TestMigrationRunTriggers pins migration 00013: each run table defaults to
+// the trigger its history implies, and both CHECKs reject anything else.
+func TestMigrationRunTriggers(t *testing.T) {
+	db := databasetest.New(t)
+
+	if err := db.Exec(`
+		INSERT INTO datasets (name, pipeline_id, retention, allowed_lateness)
+		VALUES ('pipeline_00013', 'pipeline-00013', interval '30 days', interval '5 minutes')`).Error; err != nil {
+		t.Fatalf("insert dataset: %v", err)
+	}
+
+	tests := []struct {
+		name           string
+		withoutTrigger string
+		withOther      string
+		want           string
+	}{
+		{
+			name: "pipeline run",
+			withoutTrigger: `
+				INSERT INTO pipeline_runs (pipeline_id, dataset, status)
+				VALUES ('pipeline-00013', 'pipeline_00013', 'OK')
+				RETURNING trigger`,
+			withOther: `
+				INSERT INTO pipeline_runs (pipeline_id, dataset, status, trigger)
+				VALUES ('pipeline-00013', 'pipeline_00013', 'OK', 'OTHER')`,
+			want: "SCHEDULED",
+		},
+		{
+			name: "detection run",
+			withoutTrigger: `
+				INSERT INTO detection_runs (detection_id, detection_version, status,
+					window_start, window_end, revision, started_at)
+				VALUES ('detection_00013', '1.0.0', 'OK', now(), now(), 1, now())
+				RETURNING trigger`,
+			withOther: `
+				INSERT INTO detection_runs (detection_id, detection_version, status,
+					window_start, window_end, revision, started_at, trigger)
+				VALUES ('detection_00013', '1.0.0', 'OK', now(), now(), 1, now(), 'OTHER')`,
+			want: "MANUAL",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var trigger string
+			if err := db.Raw(test.withoutTrigger).Scan(&trigger).Error; err != nil {
+				t.Fatalf("insert without trigger: %v", err)
+			}
+			if trigger != test.want {
+				t.Errorf("trigger = %q, want %q", trigger, test.want)
+			}
+			if err := db.Exec(test.withOther).Error; err == nil {
+				t.Error("insert of trigger OTHER succeeded, want the CHECK to reject it")
+			}
+		})
+	}
+}
+
 func resetSchema(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	for _, statement := range []string{"DROP SCHEMA public CASCADE", "CREATE SCHEMA public"} {
