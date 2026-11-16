@@ -260,6 +260,7 @@ build: network toolchain web/node_modules
 
 e2e: postgres build e2e-image
 	$(CONTAINER) exec $(POSTGRES_CONTAINER) sh -c 'psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -c "DROP DATABASE IF EXISTS $(E2E_DATABASE) WITH (FORCE)" -c "CREATE DATABASE $(E2E_DATABASE)"'
+	$(RUN) $(TOOLCHAIN_IMAGE) sh -c 'mkdir -p bin && go build -trimpath -ldflags "$(LDFLAGS)" -o bin/seed-e2e ./cmd/seed-e2e'
 	$(WEB_RUN) --env SIMPLE_SIEM_DATABASE_URL=$(E2E_DATABASE_URL) --env SIMPLE_SIEM_LISTEN=127.0.0.1:8090 --env SIMPLE_SIEM_PUBLIC_URL=http://127.0.0.1:8090 $(E2E_IMAGE) sh -c 'pnpm install --frozen-lockfile && pnpm exec playwright test'
 
 run: build
