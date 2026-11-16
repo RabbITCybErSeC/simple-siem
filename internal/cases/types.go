@@ -132,6 +132,7 @@ const (
 	eventCaseUnassigned       = "simple_siem.case.unassigned"
 	eventCaseStatusChanged    = "simple_siem.case.status_changed"
 	eventCaseRecurrenceLinked = "simple_siem.case.recurrence_linked"
+	eventCaseClosed           = "simple_siem.case.closed"
 )
 
 var (

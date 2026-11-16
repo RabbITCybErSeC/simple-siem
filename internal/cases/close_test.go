@@ -1,0 +1,776 @@
+package cases
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
+	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
+	"gorm.io/gorm"
+)
+
+// alertState is the alert data close assertions read.
+type alertState struct {
+	Status  string `gorm:"column:status"`
+	Version int    `gorm:"column:version"`
+}
+
+// caseAlertDisposition is the pair case_alerts carries for one alert.
+type caseAlertDisposition struct {
+	Outcome       *string `gorm:"column:outcome"`
+	ClosureReason *string `gorm:"column:closure_reason"`
+}
+
+const unknownCaseID = "019ac000-0000-7000-8000-00000000ffff"
+
+func newCloseRequest(version int) CloseRequest {
+	return CloseRequest{
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonOther,
+		Conclusion:    "Closed case.",
+		Version:       version,
+	}
+}
+
+func expectNoCloseWrites(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	if count := countRows(t, db, "audit_events WHERE event_name = ?", eventCaseClosed); count != 0 {
+		t.Errorf("audit has %d case.closed rows, want 0", count)
+	}
+	if count := countRows(t, db, "event_outbox WHERE type = ?", outbox.TypeCaseClosed); count != 0 {
+		t.Errorf("outbox has %d case.closed rows, want 0", count)
+	}
+}
+
+func closeAudits(t *testing.T, db *gorm.DB, caseID string) []audit.Event {
+	t.Helper()
+	events, _, err := audit.List(context.Background(), db, audit.Filter{
+		EventName: eventCaseClosed, TargetType: "CASE", TargetID: caseID,
+	}, 1, 100)
+	if err != nil {
+		t.Fatalf("read case.closed audit events: %v", err)
+	}
+	return events
+}
+
+func loadAlertState(t *testing.T, db *gorm.DB, alertID string) alertState {
+	t.Helper()
+	var state alertState
+	err := db.Raw(
+		"SELECT status, version FROM alerts WHERE id = ?", alertID,
+	).Scan(&state).Error
+	if err != nil {
+		t.Fatalf("load alert %q: %v", alertID, err)
+	}
+	return state
+}
+
+func loadCaseCloseState(t *testing.T, db *gorm.DB, caseID string) caseRow {
+	t.Helper()
+	var stored caseRow
+	err := db.Raw(`
+		SELECT id::text AS id, case_number, status, outcome, closure_reason, conclusion,
+		       closed_at, closed_by::text AS closed_by, version, last_activity_at, updated_at
+		FROM cases
+		WHERE id = ?`, caseID).Scan(&stored).Error
+	if err != nil {
+		t.Fatalf("load case %q: %v", caseID, err)
+	}
+	return stored
+}
+
+func loadCaseAlertDisposition(t *testing.T, db *gorm.DB, caseID, alertID string) caseAlertDisposition {
+	t.Helper()
+	var disposition caseAlertDisposition
+	err := db.Raw(
+		"SELECT outcome, closure_reason FROM case_alerts WHERE case_id = ? AND alert_id = ?",
+		caseID, alertID,
+	).Scan(&disposition).Error
+	if err != nil {
+		t.Fatalf("load disposition of alert %q: %v", alertID, err)
+	}
+	return disposition
+}
+
+func closeDispositions(count int) []AlertDisposition {
+	dispositions := make([]AlertDisposition, count)
+	for index := range dispositions {
+		dispositions[index] = AlertDisposition{
+			AlertID:       fmt.Sprintf("019ac000-0000-7000-8000-%012d", index),
+			Outcome:       OutcomeAccepted,
+			ClosureReason: ClosureReasonOther,
+		}
+	}
+	return dispositions
+}
+
+func TestCloseValidation(t *testing.T) {
+	service, db := newTestService(t, 50)
+	valid := newCloseRequest(1)
+	modify := func(change func(*CloseRequest)) CloseRequest {
+		request := valid
+		change(&request)
+		return request
+	}
+	repeated := closeDispositions(2)
+	repeated[1].AlertID = repeated[0].AlertID
+	unknownOutcome := closeDispositions(1)
+	unknownOutcome[0].Outcome = "X"
+	mergedReason := closeDispositions(1)
+	mergedReason[0].ClosureReason = ClosureReasonMerged
+
+	tests := []struct {
+		name      string
+		request   CloseRequest
+		parameter string
+	}{
+		{"empty outcome", modify(func(request *CloseRequest) { request.Outcome = "" }), "outcome"},
+		{"unknown outcome", modify(func(request *CloseRequest) { request.Outcome = "BENIGN" }), "outcome"},
+		{"merged reason", modify(func(request *CloseRequest) { request.ClosureReason = ClosureReasonMerged }), "closureReason"},
+		{"empty reason", modify(func(request *CloseRequest) { request.ClosureReason = "" }), "closureReason"},
+		{"unknown reason", modify(func(request *CloseRequest) { request.ClosureReason = "other" }), "closureReason"},
+		{"blank conclusion", modify(func(request *CloseRequest) { request.Conclusion = "   \n\t " }), "conclusion"},
+		{"long conclusion", modify(func(request *CloseRequest) {
+			request.Conclusion = strings.Repeat("a", MaxConclusionRunes+1)
+		}), "conclusion"},
+		{"nul conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\x00closed" }), "conclusion"},
+		{"bell conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\x07closed" }), "conclusion"},
+		{"invalid utf8 conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\xffclosed" }), "conclusion"},
+		{"too many dispositions", modify(func(request *CloseRequest) {
+			request.AlertDispositions = closeDispositions(MaxAlertDispositions + 1)
+		}), "alertDispositions"},
+		{"repeated disposition", modify(func(request *CloseRequest) { request.AlertDispositions = repeated }), "alertDispositions"},
+		{"malformed disposition", modify(func(request *CloseRequest) {
+			request.AlertDispositions = []AlertDisposition{{
+				AlertID: "abc", Outcome: OutcomeAccepted, ClosureReason: ClosureReasonOther,
+			}}
+		}), "alertDispositions"},
+		{"unknown disposition outcome", modify(func(request *CloseRequest) {
+			request.AlertDispositions = unknownOutcome
+		}), "alertDispositions"},
+		{"merged disposition reason", modify(func(request *CloseRequest) {
+			request.AlertDispositions = mergedReason
+		}), "alertDispositions"},
+		{"zero version", modify(func(request *CloseRequest) { request.Version = 0 }), "version"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := service.Close(context.Background(), testActor(unknownCaseID), unknownCaseID, test.request)
+			expectValidationError(t, err, test.parameter)
+			expectNoCloseWrites(t, db)
+		})
+	}
+
+	accepted := newCloseRequest(1)
+	accepted.Conclusion = strings.Repeat("😀", 4999) + "\t\n\r" + strings.Repeat("😀", 4998)
+	_, err := service.Close(context.Background(), testActor(unknownCaseID), unknownCaseID, accepted)
+	var validation ValidationError
+	if errors.As(err, &validation) {
+		t.Errorf("boundary conclusion error = %v, want it to pass validation", err)
+	}
+	expectNoCloseWrites(t, db)
+}
+
+func TestBulkCloseValidation(t *testing.T) {
+	service, db := newTestService(t, 50)
+	validCase := BulkCloseCase{ID: "019ac000-0000-7000-8000-000000000001", Version: 1}
+	valid := BulkCloseRequest{
+		Cases:         []BulkCloseCase{validCase},
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonOther,
+		Conclusion:    "Bulk closed.",
+	}
+	modify := func(change func(*BulkCloseRequest)) BulkCloseRequest {
+		request := valid
+		change(&request)
+		return request
+	}
+	tooMany := make([]BulkCloseCase, MaxBulkCloseCases+1)
+	for index := range tooMany {
+		tooMany[index] = BulkCloseCase{
+			ID:      fmt.Sprintf("019ac000-0000-7000-8000-%012d", index),
+			Version: 1,
+		}
+	}
+
+	tests := []struct {
+		name      string
+		request   BulkCloseRequest
+		parameter string
+	}{
+		{"empty list", modify(func(request *BulkCloseRequest) { request.Cases = nil }), "cases"},
+		{"too many cases", modify(func(request *BulkCloseRequest) { request.Cases = tooMany }), "cases"},
+		{"repeated case", modify(func(request *BulkCloseRequest) {
+			request.Cases = []BulkCloseCase{validCase, validCase}
+		}), "cases"},
+		{"malformed case id", modify(func(request *BulkCloseRequest) {
+			request.Cases = []BulkCloseCase{{ID: "abc", Version: 1}}
+		}), "cases"},
+		{"zero version", modify(func(request *BulkCloseRequest) {
+			request.Cases = []BulkCloseCase{{ID: validCase.ID, Version: 0}}
+		}), "cases"},
+		{"merged reason", modify(func(request *BulkCloseRequest) {
+			request.ClosureReason = ClosureReasonMerged
+		}), "closureReason"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := service.BulkClose(context.Background(), testActor(unknownCaseID), test.request)
+			expectValidationError(t, err, test.parameter)
+			expectNoCloseWrites(t, db)
+		})
+	}
+}
+
+func TestCloseWithDefaults(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	_, alertID, opened := openAlertCase(t, service, db, "brute-force", "Brute force")
+	assigned, err := service.Assign(context.Background(), testActor(analyst), opened.ID, &analyst, opened.Version)
+	if err != nil {
+		t.Fatalf("Assign: %v", err)
+	}
+	alertBefore := loadAlertState(t, db, alertID)
+
+	detail, err := service.Close(context.Background(), testActor(analyst), opened.ID, CloseRequest{
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonAuthorizedActivity,
+		Conclusion:    "  Pentest SEC-41.  ",
+		Version:       assigned.Version,
+	})
+	if err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if detail.Status != StatusClosed {
+		t.Errorf("status = %q, want %q", detail.Status, StatusClosed)
+	}
+	if detail.Version != assigned.Version+1 {
+		t.Errorf("version = %d, want %d", detail.Version, assigned.Version+1)
+	}
+	if detail.ClosedBy == nil || detail.ClosedBy.ID != analyst {
+		t.Errorf("closed by = %+v, want %q", detail.ClosedBy, analyst)
+	}
+	if detail.ClosedAt == nil {
+		t.Error("closed at is unset")
+	}
+	if detail.Conclusion == nil || *detail.Conclusion != "Pentest SEC-41." {
+		t.Errorf("conclusion = %v, want the trimmed text", detail.Conclusion)
+	}
+	if detail.Assignee == nil || detail.Assignee.ID != analyst {
+		t.Errorf("assignee = %+v, want the unchanged %q", detail.Assignee, analyst)
+	}
+
+	alertAfter := loadAlertState(t, db, alertID)
+	if alertAfter.Status != "CLOSED" || alertAfter.Version != alertBefore.Version+1 {
+		t.Errorf("alert = %q version %d, want CLOSED version %d",
+			alertAfter.Status, alertAfter.Version, alertBefore.Version+1)
+	}
+	disposition := loadCaseAlertDisposition(t, db, opened.ID, alertID)
+	if disposition.Outcome == nil || *disposition.Outcome != OutcomeAccepted {
+		t.Errorf("alert outcome = %v, want %s", disposition.Outcome, OutcomeAccepted)
+	}
+	if disposition.ClosureReason == nil || *disposition.ClosureReason != ClosureReasonAuthorizedActivity {
+		t.Errorf("alert closure reason = %v, want %s", disposition.ClosureReason, ClosureReasonAuthorizedActivity)
+	}
+
+	audits := closeAudits(t, db, opened.ID)
+	if len(audits) != 1 {
+		t.Fatalf("audit has %d case.closed rows, want 1", len(audits))
+	}
+	closed := audits[0]
+	if closed.ActorType != "USER" || closed.ActorID == nil || *closed.ActorID != analyst {
+		t.Errorf("close actor = %s/%v, want USER/%q", closed.ActorType, closed.ActorID, analyst)
+	}
+	if closed.TargetType != "CASE" || closed.TargetID != opened.ID {
+		t.Errorf("close target = %s/%s, want CASE/%s", closed.TargetType, closed.TargetID, opened.ID)
+	}
+	if closed.Action != "close" {
+		t.Errorf("close action = %q, want close", closed.Action)
+	}
+	wantChanges := map[string]any{
+		"from":          StatusInProgress,
+		"to":            StatusClosed,
+		"outcome":       OutcomeAccepted,
+		"closureReason": ClosureReasonAuthorizedActivity,
+		"alertCount":    float64(1),
+		"overrides":     []any{},
+	}
+	if !reflect.DeepEqual(closed.Changes, wantChanges) {
+		t.Errorf("close changes = %v, want %v", closed.Changes, wantChanges)
+	}
+	encoded, err := json.Marshal(closed.Changes)
+	if err != nil {
+		t.Fatalf("encode close changes: %v", err)
+	}
+	if strings.Contains(string(encoded), "SEC-41") {
+		t.Errorf("close changes hold the conclusion text: %s", encoded)
+	}
+
+	events := outboxEventsOfType(t, db, outbox.TypeCaseClosed)
+	if len(events) != 1 {
+		t.Fatalf("outbox has %d case.closed rows, want 1", len(events))
+	}
+	event := events[0]
+	if event.SubjectType != "case" || event.SubjectID != opened.ID || event.Version != 1 {
+		t.Errorf("case.closed subject = %s/%s version %d, want case/%s version 1",
+			event.SubjectType, event.SubjectID, event.Version, opened.ID)
+	}
+	var eventActor outbox.Actor
+	if err := json.Unmarshal(event.Actor, &eventActor); err != nil {
+		t.Fatalf("decode case.closed actor: %v", err)
+	}
+	if eventActor != (outbox.Actor{Type: outbox.ActorUser, ID: analyst}) {
+		t.Errorf("case.closed actor = %+v, want the analyst", eventActor)
+	}
+	wantPayload := map[string]any{
+		"caseId":        opened.ID,
+		"caseNumber":    float64(opened.CaseNumber),
+		"outcome":       OutcomeAccepted,
+		"closureReason": ClosureReasonAuthorizedActivity,
+		"alertCount":    float64(1),
+		"link":          testPublicURL + "/cases/" + strconv.FormatInt(opened.CaseNumber, 10),
+	}
+	if payload := decodeObject(t, event.Payload); !reflect.DeepEqual(payload, wantPayload) {
+		t.Errorf("case.closed payload = %v, want %v", payload, wantPayload)
+	}
+}
+
+func TestCloseOpenCase(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	stored := insertCase(t, db, caseFixture{Title: "Open case"})
+
+	detail, err := service.Close(context.Background(), testActor(analyst), stored.ID, newCloseRequest(stored.Version))
+	if err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if detail.Status != StatusClosed || detail.Version != stored.Version+1 {
+		t.Errorf("detail = %q version %d, want CLOSED version %d",
+			detail.Status, detail.Version, stored.Version+1)
+	}
+}
+
+func TestClosePerAlertOverride(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	_, alertA, opened := openAlertCase(t, service, db, "brute-force", "Brute force")
+	alertB := insertAlertRecord(t, db, alertFixture{DetectionID: "brute-force", Summary: "Second alert"})
+	linkCaseAlert(t, db, opened.ID, alertB)
+	alertABefore := loadAlertState(t, db, alertA)
+	alertBBefore := loadAlertState(t, db, alertB)
+
+	_, err := service.Close(context.Background(), testActor(analyst), opened.ID, CloseRequest{
+		Outcome:       OutcomeMalicious,
+		ClosureReason: ClosureReasonConfirmedThreat,
+		Conclusion:    "Credential theft.",
+		AlertDispositions: []AlertDisposition{{
+			AlertID:       alertB,
+			Outcome:       OutcomeAccepted,
+			ClosureReason: ClosureReasonFalsePositive,
+		}},
+		Version: opened.Version,
+	})
+	if err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	for alertID, before := range map[string]alertState{alertA: alertABefore, alertB: alertBBefore} {
+		after := loadAlertState(t, db, alertID)
+		if after.Status != "CLOSED" || after.Version != before.Version+1 {
+			t.Errorf("alert %s = %q version %d, want CLOSED version %d",
+				alertID, after.Status, after.Version, before.Version+1)
+		}
+	}
+	dispositionA := loadCaseAlertDisposition(t, db, opened.ID, alertA)
+	if dispositionA.Outcome == nil || *dispositionA.Outcome != OutcomeMalicious ||
+		dispositionA.ClosureReason == nil || *dispositionA.ClosureReason != ClosureReasonConfirmedThreat {
+		t.Errorf("alert A disposition = %v/%v, want MALICIOUS/CONFIRMED_THREAT",
+			dispositionA.Outcome, dispositionA.ClosureReason)
+	}
+	dispositionB := loadCaseAlertDisposition(t, db, opened.ID, alertB)
+	if dispositionB.Outcome == nil || *dispositionB.Outcome != OutcomeAccepted ||
+		dispositionB.ClosureReason == nil || *dispositionB.ClosureReason != ClosureReasonFalsePositive {
+		t.Errorf("alert B disposition = %v/%v, want ACCEPTED/FALSE_POSITIVE",
+			dispositionB.Outcome, dispositionB.ClosureReason)
+	}
+
+	audits := closeAudits(t, db, opened.ID)
+	if len(audits) != 1 {
+		t.Fatalf("audit has %d case.closed rows, want 1", len(audits))
+	}
+	wantOverrides := []any{map[string]any{
+		"alertId":       alertB,
+		"outcome":       OutcomeAccepted,
+		"closureReason": ClosureReasonFalsePositive,
+	}}
+	if !reflect.DeepEqual(audits[0].Changes["overrides"], wantOverrides) {
+		t.Errorf("close overrides = %v, want %v", audits[0].Changes["overrides"], wantOverrides)
+	}
+}
+
+func TestCloseRejectsForeignDisposition(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	_, alertA, caseA := openAlertCase(t, service, db, "brute-force", "Brute force")
+	_, alertB, _ := openAlertCase(t, service, db, "brute-force", "Other case")
+	caseBefore := loadCaseCloseState(t, db, caseA.ID)
+	alertABefore := loadAlertState(t, db, alertA)
+	alertBBefore := loadAlertState(t, db, alertB)
+
+	request := newCloseRequest(caseA.Version)
+	request.AlertDispositions = []AlertDisposition{{
+		AlertID:       alertB,
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonFalsePositive,
+	}}
+	_, err := service.Close(context.Background(), testActor(analyst), caseA.ID, request)
+	expectValidationError(t, err, "alertDispositions")
+
+	caseAfter := loadCaseCloseState(t, db, caseA.ID)
+	if caseAfter.Status != caseBefore.Status || caseAfter.Version != caseBefore.Version ||
+		caseAfter.Outcome != nil || caseAfter.ClosureReason != nil ||
+		caseAfter.Conclusion != nil || caseAfter.ClosedAt != nil {
+		t.Errorf("case changed to %q version %d outcome %v reason %v conclusion %v closed at %v",
+			caseAfter.Status, caseAfter.Version, caseAfter.Outcome, caseAfter.ClosureReason,
+			caseAfter.Conclusion, caseAfter.ClosedAt)
+	}
+	for alertID, before := range map[string]alertState{alertA: alertABefore, alertB: alertBBefore} {
+		after := loadAlertState(t, db, alertID)
+		if after.Status != "OPEN" || after.Version != before.Version {
+			t.Errorf("alert %s = %q version %d, want OPEN version %d",
+				alertID, after.Status, after.Version, before.Version)
+		}
+	}
+	disposition := loadCaseAlertDisposition(t, db, caseA.ID, alertA)
+	if disposition.Outcome != nil || disposition.ClosureReason != nil {
+		t.Errorf("alert A disposition = %v/%v, want none", disposition.Outcome, disposition.ClosureReason)
+	}
+	expectNoCloseWrites(t, db)
+}
+
+func TestCloseClosedCase(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	stored := insertCase(t, db, caseFixture{Title: "Close twice"})
+
+	closed, err := service.Close(context.Background(), testActor(analyst), stored.ID, newCloseRequest(stored.Version))
+	if err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	for _, version := range []int{closed.Version, stored.Version} {
+		_, err := service.Close(context.Background(), testActor(analyst), stored.ID, newCloseRequest(version))
+		if !errors.Is(err, ErrCaseClosed) {
+			t.Fatalf("Close at version %d error = %v, want ErrCaseClosed", version, err)
+		}
+	}
+	if audits := closeAudits(t, db, stored.ID); len(audits) != 1 {
+		t.Errorf("audit has %d case.closed rows, want 1", len(audits))
+	}
+	if events := outboxEventsOfType(t, db, outbox.TypeCaseClosed); len(events) != 1 {
+		t.Errorf("outbox has %d case.closed rows, want 1", len(events))
+	}
+}
+
+func TestCloseStaleVersion(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	_, alertID, opened := openAlertCase(t, service, db, "brute-force", "Brute force")
+	alertBefore := loadAlertState(t, db, alertID)
+
+	_, err := service.Close(context.Background(), testActor(analyst), opened.ID, newCloseRequest(opened.Version+1))
+	if !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("error = %v, want ErrVersionConflict", err)
+	}
+	after := loadCaseCloseState(t, db, opened.ID)
+	if after.Status != StatusOpen || after.Version != opened.Version {
+		t.Errorf("case = %q version %d, want OPEN version %d", after.Status, after.Version, opened.Version)
+	}
+	alertAfter := loadAlertState(t, db, alertID)
+	if alertAfter.Status != "OPEN" || alertAfter.Version != alertBefore.Version {
+		t.Errorf("alert = %q version %d, want OPEN version %d",
+			alertAfter.Status, alertAfter.Version, alertBefore.Version)
+	}
+	expectNoCloseWrites(t, db)
+}
+
+func TestCloseUnknownCase(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+
+	_, err := service.Close(context.Background(), testActor(analyst), unknownCaseID, newCloseRequest(1))
+	if !errors.Is(err, ErrCaseNotFound) {
+		t.Fatalf("error = %v, want ErrCaseNotFound", err)
+	}
+	expectNoCloseWrites(t, db)
+}
+
+func TestCloseForbidden(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(*testing.T, *gorm.DB) string
+	}{
+		{"read-only user", func(t *testing.T, db *gorm.DB) string {
+			return createUser(t, db, "reader@example.com", "READ_ONLY")
+		}},
+		{"disabled analyst", func(t *testing.T, db *gorm.DB) string {
+			analyst := createUser(t, db, "disabled@example.com", "ANALYST")
+			if err := db.Exec("UPDATE users SET status = 'DISABLED' WHERE id = ?", analyst).Error; err != nil {
+				t.Fatalf("disable user: %v", err)
+			}
+			return analyst
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			service, db := newTestService(t, 50)
+			actorID := test.prepare(t, db)
+			_, alertID, opened := openAlertCase(t, service, db, "brute-force", "Brute force")
+			alertBefore := loadAlertState(t, db, alertID)
+
+			_, err := service.Close(context.Background(), testActor(actorID), opened.ID, newCloseRequest(opened.Version))
+			if !errors.Is(err, ErrForbidden) {
+				t.Fatalf("error = %v, want ErrForbidden", err)
+			}
+			after := loadCaseCloseState(t, db, opened.ID)
+			if after.Status != StatusOpen || after.Version != opened.Version {
+				t.Errorf("case = %q version %d, want OPEN version %d",
+					after.Status, after.Version, opened.Version)
+			}
+			alertAfter := loadAlertState(t, db, alertID)
+			if alertAfter.Status != "OPEN" || alertAfter.Version != alertBefore.Version {
+				t.Errorf("alert = %q version %d, want OPEN version %d",
+					alertAfter.Status, alertAfter.Version, alertBefore.Version)
+			}
+			expectNoCloseWrites(t, db)
+		})
+	}
+}
+
+func TestCloseRollsBackOnOutboxFailure(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	_, alertID, opened := openAlertCase(t, service, db, "brute-force", "Brute force")
+	alertBefore := loadAlertState(t, db, alertID)
+	if err := db.Exec(`
+		CREATE FUNCTION reject_outbox_insert() RETURNS trigger AS $$
+		BEGIN
+			RAISE EXCEPTION 'outbox down';
+		END;
+		$$ LANGUAGE plpgsql`).Error; err != nil {
+		t.Fatalf("create outbox failure function: %v", err)
+	}
+	if err := db.Exec(`
+		CREATE TRIGGER reject_outbox_insert BEFORE INSERT ON event_outbox
+		FOR EACH ROW EXECUTE FUNCTION reject_outbox_insert()`).Error; err != nil {
+		t.Fatalf("create outbox failure trigger: %v", err)
+	}
+
+	_, err := service.Close(context.Background(), testActor(analyst), opened.ID, newCloseRequest(opened.Version))
+	if err == nil {
+		t.Fatal("Close succeeded with a failing outbox")
+	}
+
+	after := loadCaseCloseState(t, db, opened.ID)
+	if after.Status != StatusOpen || after.Version != opened.Version ||
+		after.Outcome != nil || after.ClosureReason != nil ||
+		after.Conclusion != nil || after.ClosedAt != nil {
+		t.Errorf("case changed to %q version %d outcome %v reason %v conclusion %v closed at %v",
+			after.Status, after.Version, after.Outcome, after.ClosureReason,
+			after.Conclusion, after.ClosedAt)
+	}
+	alertAfter := loadAlertState(t, db, alertID)
+	if alertAfter.Status != "OPEN" || alertAfter.Version != alertBefore.Version {
+		t.Errorf("alert = %q version %d, want OPEN version %d",
+			alertAfter.Status, alertAfter.Version, alertBefore.Version)
+	}
+	disposition := loadCaseAlertDisposition(t, db, opened.ID, alertID)
+	if disposition.Outcome != nil || disposition.ClosureReason != nil {
+		t.Errorf("disposition = %v/%v, want none", disposition.Outcome, disposition.ClosureReason)
+	}
+	expectNoCloseWrites(t, db)
+}
+
+func TestBulkClosePartialFailure(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	caseA := insertCase(t, db, caseFixture{Title: "Case A"})
+	assignedA, err := service.Assign(context.Background(), testActor(analyst), caseA.ID, &analyst, caseA.Version)
+	if err != nil {
+		t.Fatalf("assign case A: %v", err)
+	}
+	caseB := insertCase(t, db, caseFixture{Title: "Case B"})
+	if err := db.Exec("UPDATE cases SET version = 5 WHERE id = ?", caseB.ID).Error; err != nil {
+		t.Fatalf("bump case B version: %v", err)
+	}
+	caseC := insertCase(t, db, caseFixture{Title: "Case C"})
+	closedC, err := service.Close(context.Background(), testActor(analyst), caseC.ID, newCloseRequest(caseC.Version))
+	if err != nil {
+		t.Fatalf("close case C: %v", err)
+	}
+	auditsBefore := countRows(t, db, "audit_events WHERE event_name = ?", eventCaseClosed)
+	eventsBefore := countRows(t, db, "event_outbox WHERE type = ?", outbox.TypeCaseClosed)
+
+	results, err := service.BulkClose(context.Background(), testActor(analyst), BulkCloseRequest{
+		Cases: []BulkCloseCase{
+			{ID: caseA.ID, Version: assignedA.Version},
+			{ID: caseB.ID, Version: 4},
+			{ID: caseC.ID, Version: closedC.Version},
+			{ID: unknownCaseID, Version: 1},
+		},
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonAuthorizedActivity,
+		Conclusion:    "Bulk close.",
+	})
+	if err != nil {
+		t.Fatalf("BulkClose: %v", err)
+	}
+	if len(results) != 4 {
+		t.Fatalf("results = %d, want 4", len(results))
+	}
+
+	if results[0].CaseID != caseA.ID || results[0].Status != BulkStatusClosed {
+		t.Errorf("result A = %s/%s, want %s/%s", results[0].CaseID, results[0].Status, caseA.ID, BulkStatusClosed)
+	}
+	if results[0].Case == nil || results[0].Case.Status != StatusClosed ||
+		results[0].Case.Version != assignedA.Version+1 {
+		t.Errorf("result A case = %+v, want CLOSED version %d", results[0].Case, assignedA.Version+1)
+	}
+	if results[1].CaseID != caseB.ID || results[1].Status != BulkStatusVersionConflict {
+		t.Errorf("result B = %s/%s, want %s/%s",
+			results[1].CaseID, results[1].Status, caseB.ID, BulkStatusVersionConflict)
+	}
+	if results[1].Case == nil || results[1].Case.Status != StatusOpen || results[1].Case.Version != 5 {
+		t.Errorf("result B case = %+v, want OPEN version 5", results[1].Case)
+	}
+	if results[2].CaseID != caseC.ID || results[2].Status != BulkStatusStateConflict {
+		t.Errorf("result C = %s/%s, want %s/%s",
+			results[2].CaseID, results[2].Status, caseC.ID, BulkStatusStateConflict)
+	}
+	if results[2].Case == nil || results[2].Case.Status != StatusClosed ||
+		results[2].Case.Version != closedC.Version {
+		t.Errorf("result C case = %+v, want CLOSED version %d", results[2].Case, closedC.Version)
+	}
+	if results[3].CaseID != unknownCaseID || results[3].Status != BulkStatusNotFound {
+		t.Errorf("result D = %s/%s, want %s/%s",
+			results[3].CaseID, results[3].Status, unknownCaseID, BulkStatusNotFound)
+	}
+	if results[3].Case != nil {
+		t.Errorf("result D case = %+v, want nil", results[3].Case)
+	}
+
+	afterB := loadCaseCloseState(t, db, caseB.ID)
+	if afterB.Status != StatusOpen || afterB.Version != 5 {
+		t.Errorf("case B = %q version %d, want OPEN version 5", afterB.Status, afterB.Version)
+	}
+	if delta := countRows(t, db, "audit_events WHERE event_name = ?", eventCaseClosed) - auditsBefore; delta != 1 {
+		t.Errorf("bulk close wrote %d case.closed audit rows, want 1", delta)
+	}
+	if delta := countRows(t, db, "event_outbox WHERE type = ?", outbox.TypeCaseClosed) - eventsBefore; delta != 1 {
+		t.Errorf("bulk close wrote %d case.closed outbox rows, want 1", delta)
+	}
+	closedForA := 0
+	for _, event := range outboxEventsOfType(t, db, outbox.TypeCaseClosed) {
+		if event.SubjectID == caseA.ID {
+			closedForA++
+		}
+	}
+	if closedForA != 1 {
+		t.Errorf("outbox has %d case.closed rows for case A, want 1", closedForA)
+	}
+}
+
+func TestBulkClosePermissionLostMidRun(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	_, _, caseA := openAlertCase(t, service, db, "brute-force", "Case A")
+	_, alertB, caseB := openAlertCase(t, service, db, "brute-force", "Case B")
+	alertBBefore := loadAlertState(t, db, alertB)
+	if err := db.Exec(fmt.Sprintf(`
+		CREATE FUNCTION revoke_close_permission() RETURNS trigger AS $$
+		BEGIN
+			DELETE FROM user_roles WHERE user_id = '%s';
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql`, analyst)).Error; err != nil {
+		t.Fatalf("create revoke function: %v", err)
+	}
+	if err := db.Exec(fmt.Sprintf(`
+		CREATE TRIGGER revoke_close_permission AFTER UPDATE ON cases
+		FOR EACH ROW WHEN (NEW.id = '%s' AND NEW.status = 'CLOSED')
+		EXECUTE FUNCTION revoke_close_permission()`, caseA.ID)).Error; err != nil {
+		t.Fatalf("create revoke trigger: %v", err)
+	}
+
+	results, err := service.BulkClose(context.Background(), testActor(analyst), BulkCloseRequest{
+		Cases: []BulkCloseCase{
+			{ID: caseA.ID, Version: caseA.Version},
+			{ID: caseB.ID, Version: caseB.Version},
+		},
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonAuthorizedActivity,
+		Conclusion:    "Bulk close.",
+	})
+	if err != nil {
+		t.Fatalf("BulkClose: %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("results = %d, want 2", len(results))
+	}
+	if results[0].Status != BulkStatusClosed || results[0].Case == nil ||
+		results[0].Case.Status != StatusClosed {
+		t.Errorf("result A = %+v, want CLOSED with its summary", results[0])
+	}
+	if results[1].Status != BulkStatusForbidden || results[1].Case != nil {
+		t.Errorf("result B = %+v, want FORBIDDEN without a summary", results[1])
+	}
+
+	afterB := loadCaseCloseState(t, db, caseB.ID)
+	if afterB.Status != StatusOpen || afterB.Version != caseB.Version {
+		t.Errorf("case B = %q version %d, want OPEN version %d",
+			afterB.Status, afterB.Version, caseB.Version)
+	}
+	alertBAfter := loadAlertState(t, db, alertB)
+	if alertBAfter.Status != "OPEN" || alertBAfter.Version != alertBBefore.Version {
+		t.Errorf("alert B = %q version %d, want OPEN version %d",
+			alertBAfter.Status, alertBAfter.Version, alertBBefore.Version)
+	}
+}
+
+func TestBulkCloseKeepsRequestOrder(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	caseA := insertCase(t, db, caseFixture{Title: "Case A"})
+	caseB := insertCase(t, db, caseFixture{Title: "Case B"})
+	caseC := insertCase(t, db, caseFixture{Title: "Case C"})
+
+	results, err := service.BulkClose(context.Background(), testActor(analyst), BulkCloseRequest{
+		Cases: []BulkCloseCase{
+			{ID: caseC.ID, Version: caseC.Version},
+			{ID: caseA.ID, Version: caseA.Version},
+			{ID: caseB.ID, Version: caseB.Version},
+		},
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonAuthorizedActivity,
+		Conclusion:    "Bulk close.",
+	})
+	if err != nil {
+		t.Fatalf("BulkClose: %v", err)
+	}
+	want := []string{caseC.ID, caseA.ID, caseB.ID}
+	if len(results) != len(want) {
+		t.Fatalf("results = %d, want %d", len(results), len(want))
+	}
+	for index, result := range results {
+		if result.CaseID != want[index] || result.Status != BulkStatusClosed {
+			t.Errorf("result %d = %s/%s, want %s/%s",
+				index, result.CaseID, result.Status, want[index], BulkStatusClosed)
+		}
+	}
+}
