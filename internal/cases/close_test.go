@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
 	"gorm.io/gorm"
@@ -17,14 +20,30 @@ import (
 
 // alertState is the alert data close assertions read.
 type alertState struct {
-	Status  string `gorm:"column:status"`
-	Version int    `gorm:"column:version"`
+	Status          string  `gorm:"column:status"`
+	Version         int     `gorm:"column:version"`
+	EvidenceCount   int     `gorm:"column:evidence_count"`
+	PreviousAlertID *string `gorm:"column:previous_alert_id"`
 }
 
 // caseAlertDisposition is the pair case_alerts carries for one alert.
 type caseAlertDisposition struct {
 	Outcome       *string `gorm:"column:outcome"`
 	ClosureReason *string `gorm:"column:closure_reason"`
+}
+
+// pausingHooks delegates to the case service, but EvidenceAdded first
+// signals paused and blocks until release is closed.
+type pausingHooks struct {
+	*Service
+	paused  chan struct{}
+	release chan struct{}
+}
+
+func (hooks *pausingHooks) EvidenceAdded(ctx context.Context, tx *gorm.DB, alertID string, lastEventAt time.Time, added int) error {
+	close(hooks.paused)
+	<-hooks.release
+	return hooks.Service.EvidenceAdded(ctx, tx, alertID, lastEventAt, added)
 }
 
 const unknownCaseID = "019ac000-0000-7000-8000-00000000ffff"
@@ -62,13 +81,41 @@ func closeAudits(t *testing.T, db *gorm.DB, caseID string) []audit.Event {
 func loadAlertState(t *testing.T, db *gorm.DB, alertID string) alertState {
 	t.Helper()
 	var state alertState
-	err := db.Raw(
-		"SELECT status, version FROM alerts WHERE id = ?", alertID,
-	).Scan(&state).Error
+	err := db.Raw(`
+		SELECT status, version, evidence_count, previous_alert_id::text AS previous_alert_id
+		FROM alerts WHERE id = ?`, alertID).Scan(&state).Error
 	if err != nil {
 		t.Fatalf("load alert %q: %v", alertID, err)
 	}
 	return state
+}
+
+// waitForBlockedLock waits until PostgreSQL reports an ungranted lock held by
+// a backend of this test's database, so a lock-order test acts only while one
+// transaction really waits on another. A row-lock wait shows as a
+// transactionid lock with no database, so the waiting backend names the
+// database.
+func waitForBlockedLock(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var blocked int64
+		if err := db.Raw(`
+			SELECT count(*) FROM pg_locks
+			JOIN pg_stat_activity ON pg_stat_activity.pid = pg_locks.pid
+			WHERE NOT pg_locks.granted
+			  AND pg_stat_activity.datname = current_database()`,
+		).Scan(&blocked).Error; err != nil {
+			t.Fatalf("count blocked locks: %v", err)
+		}
+		if blocked >= 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no blocked lock appeared within 10 seconds")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func loadCaseCloseState(t *testing.T, db *gorm.DB, caseID string) caseRow {
@@ -772,5 +819,339 @@ func TestBulkCloseKeepsRequestOrder(t *testing.T) {
 			t.Errorf("result %d = %s/%s, want %s/%s",
 				index, result.CaseID, result.Status, want[index], BulkStatusClosed)
 		}
+	}
+}
+
+func mergePolicy() alerts.Policy {
+	return alerts.Policy{Mode: alerts.ModeMerge, CoalesceWindow: 15 * time.Minute, MaxAlertSpan: time.Hour}
+}
+
+func TestCloseAfterEvidenceMergeKeepsVersion(t *testing.T) {
+	service, db := newTestService(t, 50)
+	writer := &alerts.Service{Hooks: service}
+	policy := mergePolicy()
+	runID := insertDetectionRun(t, db, "brute-force")
+	ensureEnabledRuntime(t, db, "brute-force")
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	identity := "identity-close-after-merge"
+
+	firstEventAt := testNow.Add(-10 * time.Minute)
+	created := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", identity, "doc-1", firstEventAt))
+	if created.Action != alerts.ActionCreated {
+		t.Fatalf("first apply = %+v, want a created alert", created)
+	}
+	opened := loadCaseForAlert(t, db, created.AlertID)
+	assigned, err := service.Assign(context.Background(), testActor(analyst), opened.ID, &analyst, opened.Version)
+	if err != nil {
+		t.Fatalf("Assign: %v", err)
+	}
+
+	merged := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", identity, "doc-2", testNow.Add(-5*time.Minute)))
+	if merged.Action != alerts.ActionMerged || merged.AlertID != created.AlertID {
+		t.Fatalf("second apply = %+v, want a merge into %q", merged, created.AlertID)
+	}
+	afterMerge := loadCaseForAlert(t, db, created.AlertID)
+	if afterMerge.Version != assigned.Version {
+		t.Fatalf("case version after the merge = %d, want %d unchanged",
+			afterMerge.Version, assigned.Version)
+	}
+
+	detail, err := service.Close(context.Background(), testActor(analyst), opened.ID,
+		newCloseRequest(assigned.Version))
+	if err != nil {
+		t.Fatalf("Close after a merge: %v", err)
+	}
+	if detail.Status != StatusClosed || detail.Version != assigned.Version+1 {
+		t.Errorf("detail = %q version %d, want CLOSED version %d",
+			detail.Status, detail.Version, assigned.Version+1)
+	}
+}
+
+func TestBulkCloseActiveCases(t *testing.T) {
+	service, db := newTestService(t, 50)
+	writer := &alerts.Service{Hooks: service}
+	policy := mergePolicy()
+	runID := insertDetectionRun(t, db, "brute-force")
+	ensureEnabledRuntime(t, db, "brute-force")
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+
+	firstEventAt := testNow.Add(-10 * time.Minute)
+	first := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", "identity-bulk-a", "doc-a1", firstEventAt))
+	second := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", "identity-bulk-b", "doc-b1", firstEventAt))
+	if first.Action != alerts.ActionCreated || second.Action != alerts.ActionCreated {
+		t.Fatalf("creates = %+v/%+v, want two created alerts", first, second)
+	}
+	firstCase := loadCaseForAlert(t, db, first.AlertID)
+	secondCase := loadCaseForAlert(t, db, second.AlertID)
+
+	laterEventAt := testNow.Add(-5 * time.Minute)
+	mergedFirst := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", "identity-bulk-a", "doc-a2", laterEventAt))
+	mergedSecond := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", "identity-bulk-b", "doc-b2", laterEventAt))
+	if mergedFirst.Action != alerts.ActionMerged || mergedSecond.Action != alerts.ActionMerged {
+		t.Fatalf("merges = %+v/%+v, want two merges", mergedFirst, mergedSecond)
+	}
+
+	results, err := service.BulkClose(context.Background(), testActor(analyst), BulkCloseRequest{
+		Cases: []BulkCloseCase{
+			{ID: firstCase.ID, Version: firstCase.Version},
+			{ID: secondCase.ID, Version: secondCase.Version},
+		},
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonAuthorizedActivity,
+		Conclusion:    "Bulk closed after merges.",
+	})
+	if err != nil {
+		t.Fatalf("BulkClose: %v", err)
+	}
+	want := []struct {
+		caseID  string
+		version int
+	}{
+		{firstCase.ID, firstCase.Version + 1},
+		{secondCase.ID, secondCase.Version + 1},
+	}
+	if len(results) != len(want) {
+		t.Fatalf("results = %d, want %d", len(results), len(want))
+	}
+	for index, result := range results {
+		if result.CaseID != want[index].caseID || result.Status != BulkStatusClosed {
+			t.Errorf("result %d = %s/%s, want %s/%s",
+				index, result.CaseID, result.Status, want[index].caseID, BulkStatusClosed)
+		}
+		if result.Case == nil || result.Case.Status != StatusClosed ||
+			result.Case.Version != want[index].version {
+			t.Errorf("result %d case = %+v, want CLOSED version %d",
+				index, result.Case, want[index].version)
+		}
+	}
+}
+
+func TestEvidenceAfterCloseOpensLinkedCase(t *testing.T) {
+	service, db := newTestService(t, 50)
+	writer := &alerts.Service{Hooks: service}
+	policy := mergePolicy()
+	runID := insertDetectionRun(t, db, "brute-force")
+	ensureEnabledRuntime(t, db, "brute-force")
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	identity := "identity-recurrence"
+
+	firstEventAt := testNow.Add(-10 * time.Minute)
+	created := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", identity, "doc-1", firstEventAt))
+	if created.Action != alerts.ActionCreated {
+		t.Fatalf("first apply = %+v, want a created alert", created)
+	}
+	closedCase := loadCaseForAlert(t, db, created.AlertID)
+	closed, err := service.Close(context.Background(), testActor(analyst), closedCase.ID,
+		newCloseRequest(closedCase.Version))
+	if err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closedAlert := loadAlertState(t, db, created.AlertID)
+	if closedAlert.Status != "CLOSED" {
+		t.Fatalf("alert status after close = %q, want CLOSED", closedAlert.Status)
+	}
+
+	recurrence := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", identity, "doc-2", firstEventAt.Add(5*time.Minute)))
+	if recurrence.Action != alerts.ActionCreated || recurrence.AlertID == "" ||
+		recurrence.AlertID == created.AlertID {
+		t.Fatalf("recurrence apply = %+v, want a new alert", recurrence)
+	}
+
+	recurrenceAlert := loadAlertState(t, db, recurrence.AlertID)
+	if recurrenceAlert.Status != "OPEN" {
+		t.Errorf("recurrence alert status = %q, want OPEN", recurrenceAlert.Status)
+	}
+	if recurrenceAlert.PreviousAlertID == nil || *recurrenceAlert.PreviousAlertID != created.AlertID {
+		t.Errorf("recurrence alert previous = %v, want %q", recurrenceAlert.PreviousAlertID, created.AlertID)
+	}
+	recurrenceCase := loadCaseForAlert(t, db, recurrence.AlertID)
+	if recurrenceCase.ID == closedCase.ID {
+		t.Fatalf("recurrence opened no new case, got %q", recurrenceCase.ID)
+	}
+	if recurrenceCase.PreviousCaseID == nil || *recurrenceCase.PreviousCaseID != closedCase.ID {
+		t.Errorf("recurrence case previous = %v, want %q", recurrenceCase.PreviousCaseID, closedCase.ID)
+	}
+
+	newDetail, err := service.Get(context.Background(), recurrenceCase.ID)
+	if err != nil {
+		t.Fatalf("Get new case: %v", err)
+	}
+	if !slices.ContainsFunc(newDetail.LinkedCases, func(linked LinkedCase) bool {
+		return linked.ID == closedCase.ID
+	}) {
+		t.Errorf("new case linked cases = %+v, want the closed %q", newDetail.LinkedCases, closedCase.ID)
+	}
+	closedDetail, err := service.Get(context.Background(), closedCase.ID)
+	if err != nil {
+		t.Fatalf("Get closed case: %v", err)
+	}
+	if !slices.ContainsFunc(closedDetail.LinkedCases, func(linked LinkedCase) bool {
+		return linked.ID == recurrenceCase.ID
+	}) {
+		t.Errorf("closed case linked cases = %+v, want the new %q", closedDetail.LinkedCases, recurrenceCase.ID)
+	}
+
+	closedAlertAgain := loadAlertState(t, db, created.AlertID)
+	if closedAlertAgain.EvidenceCount != closedAlert.EvidenceCount ||
+		closedAlertAgain.Version != closedAlert.Version {
+		t.Errorf("closed alert = %d evidence version %d, want %d/%d unchanged",
+			closedAlertAgain.EvidenceCount, closedAlertAgain.Version,
+			closedAlert.EvidenceCount, closedAlert.Version)
+	}
+	closedCaseAgain := loadCaseForAlert(t, db, created.AlertID)
+	if closedCaseAgain.Version != closed.Version {
+		t.Errorf("closed case version = %d, want %d unchanged", closedCaseAgain.Version, closed.Version)
+	}
+}
+
+func TestCloseBesideRunningMerge(t *testing.T) {
+	service, db := newTestService(t, 50)
+	writer := &alerts.Service{Hooks: service}
+	policy := mergePolicy()
+	runID := insertDetectionRun(t, db, "brute-force")
+	ensureEnabledRuntime(t, db, "brute-force")
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	identity := "identity-lock-order"
+	firstEventAt := testNow.Add(-10 * time.Minute)
+	laterEventAt := testNow.Add(-5 * time.Minute)
+
+	created := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", identity, "doc-1", firstEventAt))
+	if created.Action != alerts.ActionCreated {
+		t.Fatalf("first apply = %+v, want a created alert", created)
+	}
+	opened := loadCaseForAlert(t, db, created.AlertID)
+
+	hooks := &pausingHooks{Service: service, paused: make(chan struct{}), release: make(chan struct{})}
+	mergeWriter := &alerts.Service{Hooks: hooks}
+	mergeErrors := make(chan error, 1)
+	go func() {
+		mergeErrors <- db.Transaction(func(tx *gorm.DB) error {
+			_, err := mergeWriter.Apply(context.Background(), tx, policy,
+				alertProposal(runID, "brute-force", identity, "doc-2", laterEventAt))
+			return err
+		})
+	}()
+	select {
+	case <-hooks.paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the merge did not reach EvidenceAdded")
+	}
+
+	type closeOutcome struct {
+		detail CaseDetail
+		err    error
+	}
+	closed := make(chan closeOutcome, 1)
+	go func() {
+		detail, err := service.Close(context.Background(), testActor(analyst), opened.ID,
+			newCloseRequest(opened.Version))
+		closed <- closeOutcome{detail: detail, err: err}
+	}()
+
+	waitForBlockedLock(t, db)
+	close(hooks.release)
+
+	if err := <-mergeErrors; err != nil {
+		t.Fatalf("merge beside close: %v", err)
+	}
+	result := <-closed
+	if result.err != nil {
+		t.Fatalf("Close beside a merge: %v", result.err)
+	}
+	if result.detail.Status != StatusClosed {
+		t.Errorf("status = %q, want CLOSED", result.detail.Status)
+	}
+	caseAfter := loadCaseForAlert(t, db, created.AlertID)
+	if caseAfter.Status != StatusClosed {
+		t.Errorf("case status = %q, want CLOSED", caseAfter.Status)
+	}
+	if !caseAfter.LastEventAt.Equal(laterEventAt) {
+		t.Errorf("case last event = %v, want the merged %v", caseAfter.LastEventAt, laterEventAt)
+	}
+	alertAfter := loadAlertState(t, db, created.AlertID)
+	if alertAfter.Status != "CLOSED" {
+		t.Errorf("alert status = %q, want CLOSED", alertAfter.Status)
+	}
+}
+
+func TestRunBesideOpenClose(t *testing.T) {
+	service, db := newTestService(t, 50)
+	writer := &alerts.Service{Hooks: service}
+	policy := mergePolicy()
+	runID := insertDetectionRun(t, db, "brute-force")
+	ensureEnabledRuntime(t, db, "brute-force")
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	identity := "identity-open-close"
+	firstEventAt := testNow.Add(-10 * time.Minute)
+	laterEventAt := testNow.Add(-5 * time.Minute)
+
+	created := applyAlertProposal(t, db, writer, policy,
+		alertProposal(runID, "brute-force", identity, "doc-1", firstEventAt))
+	if created.Action != alerts.ActionCreated {
+		t.Fatalf("first apply = %+v, want a created alert", created)
+	}
+	opened := loadCaseForAlert(t, db, created.AlertID)
+
+	tx := db.Begin()
+	if tx.Error != nil {
+		t.Fatalf("begin close transaction: %v", tx.Error)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			tx.Rollback()
+		}
+	}()
+	request := newCloseRequest(opened.Version)
+	if _, err := service.closeCase(tx, testActor(analyst), opened.ID, request, request.Conclusion); err != nil {
+		t.Fatalf("hold the close open: %v", err)
+	}
+
+	type runOutcome struct {
+		outcome alerts.Outcome
+		err     error
+	}
+	runs := make(chan runOutcome, 1)
+	go func() {
+		var outcome alerts.Outcome
+		err := db.Transaction(func(runTx *gorm.DB) error {
+			var applyErr error
+			outcome, applyErr = writer.Apply(context.Background(), runTx, policy,
+				alertProposal(runID, "brute-force", identity, "doc-2", laterEventAt))
+			return applyErr
+		})
+		runs <- runOutcome{outcome: outcome, err: err}
+	}()
+
+	waitForBlockedLock(t, db)
+	if err := tx.Commit().Error; err != nil {
+		t.Fatalf("commit the close: %v", err)
+	}
+	committed = true
+
+	result := <-runs
+	if result.err != nil {
+		t.Fatalf("run beside the open close: %v", result.err)
+	}
+	if result.outcome.Action != alerts.ActionCreated {
+		t.Fatalf("run outcome = %+v, want a created alert", result.outcome)
+	}
+	recurrenceAlert := loadAlertState(t, db, result.outcome.AlertID)
+	if recurrenceAlert.PreviousAlertID == nil || *recurrenceAlert.PreviousAlertID != created.AlertID {
+		t.Errorf("recurrence previous alert = %v, want %q",
+			recurrenceAlert.PreviousAlertID, created.AlertID)
+	}
+	recurrenceCase := loadCaseForAlert(t, db, result.outcome.AlertID)
+	if recurrenceCase.PreviousCaseID == nil || *recurrenceCase.PreviousCaseID != opened.ID {
+		t.Errorf("recurrence previous case = %v, want %q", recurrenceCase.PreviousCaseID, opened.ID)
 	}
 }
