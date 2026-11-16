@@ -15,6 +15,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 )
 
@@ -1153,5 +1154,61 @@ func TestRunBesideOpenClose(t *testing.T) {
 	recurrenceCase := loadCaseForAlert(t, db, result.outcome.AlertID)
 	if recurrenceCase.PreviousCaseID == nil || *recurrenceCase.PreviousCaseID != opened.ID {
 		t.Errorf("recurrence previous case = %v, want %q", recurrenceCase.PreviousCaseID, opened.ID)
+	}
+}
+
+func expectCheckViolation(t *testing.T, err error) {
+	t.Helper()
+	var pgError *pgconn.PgError
+	if !errors.As(err, &pgError) {
+		t.Fatalf("error = %v, want a PostgreSQL check violation", err)
+	}
+	if pgError.Code != "23514" {
+		t.Fatalf("SQLSTATE = %q (%s), want 23514", pgError.Code, pgError.Message)
+	}
+}
+
+func TestCaseCloseSchemaChecks(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	_, _, opened := openAlertCase(t, service, db, "brute-force", "Brute force")
+
+	tests := []struct {
+		name      string
+		statement string
+		arguments []any
+	}{
+		{"unknown closure reason", "UPDATE cases SET closure_reason = 'MAYBE' WHERE id = ?", []any{opened.ID}},
+		{"closed without close fields", "UPDATE cases SET status = 'CLOSED' WHERE id = ?", []any{opened.ID}},
+		{"unknown disposition outcome", "UPDATE case_alerts SET outcome = 'BENIGN' WHERE case_id = ?", []any{opened.ID}},
+		{"unknown disposition reason", "UPDATE case_alerts SET closure_reason = 'MAYBE' WHERE case_id = ?", []any{opened.ID}},
+		{"empty conclusion", "UPDATE cases SET conclusion = '' WHERE id = ?", []any{opened.ID}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := db.Transaction(func(tx *gorm.DB) error {
+				return tx.Exec(test.statement, test.arguments...).Error
+			})
+			expectCheckViolation(t, err)
+		})
+	}
+
+	open := loadCaseCloseState(t, db, opened.ID)
+	if open.Status != StatusOpen || open.Outcome != nil ||
+		open.ClosureReason != nil || open.Conclusion != nil {
+		t.Errorf("open case = %q outcome %v reason %v conclusion %v, want it open and unset",
+			open.Status, open.Outcome, open.ClosureReason, open.Conclusion)
+	}
+
+	closed, err := service.Close(context.Background(), testActor(analyst), opened.ID,
+		newCloseRequest(opened.Version))
+	if err != nil {
+		t.Fatalf("Close with every field set: %v", err)
+	}
+	if closed.Status != StatusClosed || closed.Outcome == nil || *closed.Outcome != OutcomeAccepted ||
+		closed.ClosureReason == nil || *closed.ClosureReason != ClosureReasonOther ||
+		closed.ClosedAt == nil {
+		t.Errorf("closed case = %q outcome %v reason %v closed at %v, want every field set",
+			closed.Status, closed.Outcome, closed.ClosureReason, closed.ClosedAt)
 	}
 }

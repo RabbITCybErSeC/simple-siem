@@ -748,7 +748,10 @@ func TestEvidenceAddedMovesFirstEventBack(t *testing.T) {
 func TestEvidenceAddedChangesNothingForClosedCase(t *testing.T) {
 	service, db := newTestService(t, 50)
 	_, alertID, before := openAlertCase(t, service, db, "brute-force", "Brute force")
-	if err := db.Exec("UPDATE cases SET status = ? WHERE id = ?", StatusClosed, before.ID).Error; err != nil {
+	if err := db.Exec(
+		"UPDATE cases SET status = ?, outcome = ?, closure_reason = ?, closed_at = now() WHERE id = ?",
+		StatusClosed, OutcomeAccepted, ClosureReasonOther, before.ID,
+	).Error; err != nil {
 		t.Fatalf("close case: %v", err)
 	}
 	eventsBefore := countRows(t, db, "event_outbox WHERE type = 'case.evidence_added'")
@@ -1055,6 +1058,17 @@ func insertCase(t *testing.T, db *gorm.DB, fixture caseFixture) caseRow {
 	}
 	if fixture.CreatedAt.IsZero() {
 		fixture.CreatedAt = testNow
+	}
+	if fixture.Status == StatusClosed {
+		if fixture.Outcome == nil {
+			fixture.Outcome = stringPointer(OutcomeAccepted)
+		}
+		if fixture.ClosureReason == nil {
+			fixture.ClosureReason = stringPointer(ClosureReasonOther)
+		}
+		if fixture.ClosedAt == nil {
+			fixture.ClosedAt = timePointer(testNow)
+		}
 	}
 
 	var stored caseRow
@@ -3060,16 +3074,18 @@ func TestHistogramRequiresRange(t *testing.T) {
 func insertBulkCases(t *testing.T, db *gorm.DB, count int, status string, lastEventAt time.Time) {
 	t.Helper()
 	err := db.Exec(`
-		INSERT INTO cases (title, status, severity, detection_id, first_event_at,
-		                   last_event_at, closed_at, created_at)
+		INSERT INTO cases (title, status, severity, detection_id, outcome, closure_reason,
+		                   first_event_at, last_event_at, closed_at, created_at)
 		SELECT 'Bulk ' || series, ?, 'HIGH', 'bulk',
+		       CASE WHEN ? = 'CLOSED' THEN 'ACCEPTED' END,
+		       CASE WHEN ? = 'CLOSED' THEN 'OTHER' END,
 		       ?::timestamptz - make_interval(mins => series::int),
 		       ?::timestamptz - make_interval(mins => series::int),
 		       CASE WHEN ? = 'CLOSED'
 		            THEN ?::timestamptz - make_interval(mins => series::int) END,
 		       ?::timestamptz - make_interval(mins => series::int)
 		FROM generate_series(1, ?) AS series`,
-		status, lastEventAt, lastEventAt, status, lastEventAt, lastEventAt, count).Error
+		status, status, status, lastEventAt, lastEventAt, status, lastEventAt, lastEventAt, count).Error
 	if err != nil {
 		t.Fatalf("insert %d %s cases: %v", count, status, err)
 	}

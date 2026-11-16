@@ -753,11 +753,15 @@ func insertCaseRow(t *testing.T, db *gorm.DB, seed caseSeed) (string, int64) {
 	}
 	err := db.Raw(`
 		INSERT INTO cases (title, status, severity, detection_id, assignee_user_id,
+		                   outcome, closure_reason,
 		                   first_event_at, last_event_at, version, closed_at)
-		VALUES (?, ?, 'HIGH', 'brute-force', ?, now() - interval '10 minutes', now(), ?,
+		VALUES (?, ?, 'HIGH', 'brute-force', ?,
+		        CASE WHEN ? = 'CLOSED' THEN 'ACCEPTED' END,
+		        CASE WHEN ? = 'CLOSED' THEN 'OTHER' END,
+		        now() - interval '10 minutes', now(), ?,
 		        CASE WHEN ? = 'CLOSED' THEN now() ELSE NULL END)
 		RETURNING id::text AS id, case_number`,
-		seed.Title, seed.Status, seed.AssigneeID, version, seed.Status).Scan(&inserted).Error
+		seed.Title, seed.Status, seed.AssigneeID, seed.Status, seed.Status, version, seed.Status).Scan(&inserted).Error
 	if err != nil {
 		t.Fatalf("insert case %q: %v", seed.Title, err)
 	}
