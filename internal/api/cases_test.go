@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
 	"gorm.io/gorm"
@@ -898,4 +900,132 @@ func assertJSONKeys(t *testing.T, value map[string]any, want []string) {
 	if !slices.Equal(got, want) {
 		t.Errorf("JSON keys = %v, want %v", got, want)
 	}
+}
+
+// ageSession makes the session due for a slide, so the next authenticated
+// request updates it and fires the slide trigger.
+func ageSession(t *testing.T, database *gorm.DB, sessionID string) {
+	t.Helper()
+	if err := database.Exec(
+		"UPDATE sessions SET last_used_at = now() - interval '2 minutes' WHERE id = ?", sessionID,
+	).Error; err != nil {
+		t.Fatalf("age session: %v", err)
+	}
+}
+
+// revokeRoleOnSessionSlide deletes the analyst's roles when their session
+// slides. The request loads its permissions before the slide, so
+// requirePermission still passes while the service's own check fails.
+func revokeRoleOnSessionSlide(t *testing.T, database *gorm.DB, analystID string) {
+	t.Helper()
+	err := database.Exec(`
+		CREATE FUNCTION revoke_role_on_session_slide() RETURNS trigger AS $$
+		BEGIN
+			DELETE FROM user_roles WHERE user_id = NEW.user_id;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql`).Error
+	if err != nil {
+		t.Fatalf("create session slide function: %v", err)
+	}
+	err = database.Exec(fmt.Sprintf(`
+		CREATE TRIGGER revoke_role_on_session_slide AFTER UPDATE ON sessions
+		FOR EACH ROW WHEN (NEW.user_id = '%s')
+		EXECUTE FUNCTION revoke_role_on_session_slide()`, analystID)).Error
+	if err != nil {
+		t.Fatalf("create session slide trigger: %v", err)
+	}
+}
+
+func permissionDenials(t *testing.T, database *gorm.DB, route string) []audit.Event {
+	t.Helper()
+	events, _, err := audit.List(context.Background(), database, audit.Filter{
+		EventName: "simple_siem.auth.permission_denied",
+		TargetID:  route,
+	}, 1, 100)
+	if err != nil {
+		t.Fatalf("read permission denials: %v", err)
+	}
+	return events
+}
+
+func expectPermissionDenial(t *testing.T, events []audit.Event, actorID, route, method string) {
+	t.Helper()
+	if len(events) != 1 {
+		t.Fatalf("permission denials = %d, want 1", len(events))
+	}
+	event := events[0]
+	if event.ActorType != "USER" || event.ActorID == nil || *event.ActorID != actorID {
+		t.Errorf("denial actor = %s/%v, want USER/%q", event.ActorType, event.ActorID, actorID)
+	}
+	if event.TargetType != "ROUTE" || event.TargetID != route || event.Action != method {
+		t.Errorf("denial target = %s/%s %s, want ROUTE/%s %s",
+			event.TargetType, event.TargetID, event.Action, route, method)
+	}
+	required, ok := event.Changes["required"].([]any)
+	if !ok || len(required) != 1 || required[0] != "case:close" {
+		t.Errorf("denial required = %v, want [case:close]", event.Changes["required"])
+	}
+}
+
+func TestCloseServiceForbiddenIsAudited(t *testing.T) {
+	router, service, database, _ := newAPIRouter(t)
+	admin, _ := apiAdmin(t, router, service)
+	analystID, analystToken := caseAnalystLogin(t, router, service, admin)
+	caseID, _ := insertCaseRow(t, database, caseSeed{Title: "Denied close"})
+	actor, err := service.Authenticate(context.Background(), analystToken)
+	if err != nil {
+		t.Fatalf("Authenticate analyst: %v", err)
+	}
+	ageSession(t, database, actor.SessionID)
+	revokeRoleOnSessionSlide(t, database, analystID)
+
+	response := caseRequest(router, http.MethodPost, "/api/v1/cases/"+caseID+"/close",
+		`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Denied.","version":1}`,
+		analystToken)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("POST close = %d, want 403: %s", response.Code, response.Body)
+	}
+	assertErrorCode(t, response, "FORBIDDEN", "")
+
+	const route = "/api/v1/cases/:caseId/close"
+	expectPermissionDenial(t, permissionDenials(t, database, route), analystID, route, http.MethodPost)
+}
+
+func TestBulkCloseServiceForbiddenIsAudited(t *testing.T) {
+	router, service, database, _ := newAPIRouter(t)
+	admin, _ := apiAdmin(t, router, service)
+	analystID, analystToken := caseAnalystLogin(t, router, service, admin)
+	firstID, _ := insertCaseRow(t, database, caseSeed{Title: "Denied bulk one"})
+	secondID, _ := insertCaseRow(t, database, caseSeed{Title: "Denied bulk two"})
+	actor, err := service.Authenticate(context.Background(), analystToken)
+	if err != nil {
+		t.Fatalf("Authenticate analyst: %v", err)
+	}
+	ageSession(t, database, actor.SessionID)
+	revokeRoleOnSessionSlide(t, database, analystID)
+
+	body := fmt.Sprintf(
+		`{"cases":[{"id":%q,"version":1},{"id":%q,"version":1}],`+
+			`"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Denied."}`,
+		firstID, secondID)
+	response := caseRequest(router, http.MethodPost, "/api/v1/cases/bulk-close", body, analystToken)
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST bulk-close = %d, want 200: %s", response.Code, response.Body)
+	}
+	var payload struct {
+		Results []map[string]any `json:"results"`
+	}
+	decodeJSON(t, response, &payload)
+	if len(payload.Results) != 2 {
+		t.Fatalf("results = %d, want 2", len(payload.Results))
+	}
+	for index, result := range payload.Results {
+		if result["status"] != "FORBIDDEN" || result["case"] != nil {
+			t.Errorf("result %d = %v, want FORBIDDEN with a null case", index, result)
+		}
+	}
+
+	const route = "/api/v1/cases/bulk-close"
+	expectPermissionDenial(t, permissionDenials(t, database, route), analystID, route, http.MethodPost)
 }

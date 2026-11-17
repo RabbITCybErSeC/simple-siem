@@ -47,7 +47,7 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	users := userHandler{service: dependencies.Auth, logger: dependencies.Logger}
 	account := accountHandler{service: dependencies.Auth, logger: dependencies.Logger, policy: policy}
 	auditEvents := auditHandler{database: dependencies.AuditDatabase, logger: dependencies.Logger}
-	caseHandlers := caseHandler{service: dependencies.Cases, logger: dependencies.Logger}
+	caseHandlers := caseHandler{service: dependencies.Cases, auth: dependencies.Auth, logger: dependencies.Logger}
 	v1 := router.Group("/api/v1")
 	v1.GET("/auth/providers", authentication.providers)
 	v1.POST("/auth/login", authentication.login)

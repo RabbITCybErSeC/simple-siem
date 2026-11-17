@@ -38,6 +38,7 @@ var (
 // routes.
 type caseHandler struct {
 	service *cases.Service
+	auth    *auth.Service
 	logger  *slog.Logger
 }
 
@@ -178,6 +179,7 @@ func (handler caseHandler) assign(c *gin.Context) {
 }
 
 func (handler caseHandler) close(c *gin.Context) {
+	actor := c.MustGet(ActorKey).(auth.Actor)
 	caseID, ok := pathUUID(c, "caseId", "case not found")
 	if !ok {
 		return
@@ -207,6 +209,10 @@ func (handler caseHandler) close(c *gin.Context) {
 		Version:           version,
 	})
 	if err != nil {
+		if errors.Is(err, cases.ErrForbidden) {
+			denyPermission(c, handler.auth, handler.logger, actor, "case:close")
+			return
+		}
 		writeCaseError(c, handler.logger, err)
 		return
 	}
@@ -214,6 +220,7 @@ func (handler caseHandler) close(c *gin.Context) {
 }
 
 func (handler caseHandler) bulkClose(c *gin.Context) {
+	actor := c.MustGet(ActorKey).(auth.Actor)
 	var request bulkCloseRequest
 	if !decodeJSONBodyLimit(c, &request, maxCaseCloseBodyBytes) {
 		return
@@ -236,6 +243,11 @@ func (handler caseHandler) bulkClose(c *gin.Context) {
 	if err != nil {
 		writeCaseError(c, handler.logger, err)
 		return
+	}
+	if slices.ContainsFunc(results, func(result cases.BulkCloseResult) bool {
+		return result.Status == cases.BulkStatusForbidden
+	}) {
+		recordPermissionDenial(c, handler.auth, handler.logger, actor, "case:close")
 	}
 	c.JSON(http.StatusOK, bulkCloseResponse{Results: results})
 }

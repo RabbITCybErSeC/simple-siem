@@ -190,6 +190,8 @@ func TestCloseValidation(t *testing.T) {
 		{"nul conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\x00closed" }), "conclusion"},
 		{"bell conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\x07closed" }), "conclusion"},
 		{"invalid utf8 conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\xffclosed" }), "conclusion"},
+		{"nel conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\u0085closed" }), "conclusion"},
+		{"csi conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\u009bclosed" }), "conclusion"},
 		{"too many dispositions", modify(func(request *CloseRequest) {
 			request.AlertDispositions = closeDispositions(MaxAlertDispositions + 1)
 		}), "alertDispositions"},
@@ -1113,7 +1115,7 @@ func TestRunBesideOpenClose(t *testing.T) {
 		}
 	}()
 	request := newCloseRequest(opened.Version)
-	if _, err := service.closeCase(tx, testActor(analyst), opened.ID, request, request.Conclusion); err != nil {
+	if err := service.closeCase(tx, testActor(analyst), opened.ID, request, request.Conclusion); err != nil {
 		t.Fatalf("hold the close open: %v", err)
 	}
 
@@ -1210,5 +1212,94 @@ func TestCaseCloseSchemaChecks(t *testing.T) {
 		closed.ClosedAt == nil {
 		t.Errorf("closed case = %q outcome %v reason %v closed at %v, want every field set",
 			closed.Status, closed.Outcome, closed.ClosureReason, closed.ClosedAt)
+	}
+}
+
+const uppercaseCaseID = "019ac000-0000-7000-8000-00000000000a"
+
+const uppercaseAlertID = "019ac000-0000-7000-8000-00000000000b"
+
+func insertCaseWithID(t *testing.T, db *gorm.DB, caseID, title string) caseRow {
+	t.Helper()
+	stored := insertCase(t, db, caseFixture{Title: title})
+	if err := db.Exec("UPDATE cases SET id = ? WHERE id = ?", caseID, stored.ID).Error; err != nil {
+		t.Fatalf("set case %q id: %v", title, err)
+	}
+	stored.ID = caseID
+	return stored
+}
+
+func TestCloseAcceptsUppercaseDispositionID(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	_, _, opened := openAlertCase(t, service, db, "brute-force", "Brute force")
+	alertB := insertAlertRecord(t, db, alertFixture{DetectionID: "brute-force", Summary: "Second alert"})
+	if err := db.Exec("UPDATE alerts SET id = ? WHERE id = ?", uppercaseAlertID, alertB).Error; err != nil {
+		t.Fatalf("set alert id: %v", err)
+	}
+	linkCaseAlert(t, db, opened.ID, uppercaseAlertID)
+
+	_, err := service.Close(context.Background(), testActor(analyst), opened.ID, CloseRequest{
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonOther,
+		Conclusion:    "Uppercase disposition.",
+		AlertDispositions: []AlertDisposition{{
+			AlertID:       strings.ToUpper(uppercaseAlertID),
+			Outcome:       OutcomeAccepted,
+			ClosureReason: ClosureReasonFalsePositive,
+		}},
+		Version: opened.Version,
+	})
+	if err != nil {
+		t.Fatalf("Close with an uppercase disposition id: %v", err)
+	}
+	disposition := loadCaseAlertDisposition(t, db, opened.ID, uppercaseAlertID)
+	if disposition.Outcome == nil || *disposition.Outcome != OutcomeAccepted ||
+		disposition.ClosureReason == nil || *disposition.ClosureReason != ClosureReasonFalsePositive {
+		t.Errorf("alert B disposition = %v/%v, want ACCEPTED/FALSE_POSITIVE",
+			disposition.Outcome, disposition.ClosureReason)
+	}
+}
+
+func TestBulkCloseRejectsSameIDInTwoCases(t *testing.T) {
+	service, db := newTestService(t, 50)
+	stored := insertCaseWithID(t, db, uppercaseCaseID, "Same id twice")
+
+	_, err := service.BulkClose(context.Background(), testActor(unknownCaseID), BulkCloseRequest{
+		Cases: []BulkCloseCase{
+			{ID: stored.ID, Version: stored.Version},
+			{ID: strings.ToUpper(stored.ID), Version: stored.Version},
+		},
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonOther,
+		Conclusion:    "Bulk close.",
+	})
+	expectValidationError(t, err, "cases")
+	after := loadCaseCloseState(t, db, stored.ID)
+	if after.Status != StatusOpen {
+		t.Errorf("case status = %q, want OPEN", after.Status)
+	}
+	expectNoCloseWrites(t, db)
+}
+
+func TestBulkCloseEchoesCanonicalID(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	stored := insertCaseWithID(t, db, uppercaseCaseID, "Canonical echo")
+
+	results, err := service.BulkClose(context.Background(), testActor(analyst), BulkCloseRequest{
+		Cases:         []BulkCloseCase{{ID: strings.ToUpper(stored.ID), Version: stored.Version}},
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonOther,
+		Conclusion:    "Bulk close.",
+	})
+	if err != nil {
+		t.Fatalf("BulkClose: %v", err)
+	}
+	if len(results) != 1 || results[0].Status != BulkStatusClosed {
+		t.Fatalf("results = %+v, want one CLOSED result", results)
+	}
+	if results[0].CaseID != stored.ID {
+		t.Errorf("result case id = %q, want the canonical %q", results[0].CaseID, stored.ID)
 	}
 }

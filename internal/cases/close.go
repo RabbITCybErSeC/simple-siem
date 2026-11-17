@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
@@ -26,15 +27,20 @@ func (service *Service) Close(ctx context.Context, actor Actor, caseID string, r
 	if err != nil {
 		return CaseDetail{}, err
 	}
-	if err := validateDispositions(request.AlertDispositions); err != nil {
+	dispositions, err := validateDispositions(request.AlertDispositions)
+	if err != nil {
 		return CaseDetail{}, err
 	}
+	request.AlertDispositions = dispositions
 
 	var detail CaseDetail
 	err = service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var closeErr error
-		detail, closeErr = service.closeCase(tx, actor, caseID, request, conclusion)
-		return closeErr
+		if err := service.closeCase(tx, actor, caseID, request, conclusion); err != nil {
+			return err
+		}
+		var loadErr error
+		detail, loadErr = loadCaseDetail(tx, "cases.id = ?", caseID)
+		return loadErr
 	})
 	if err != nil {
 		return CaseDetail{}, err
@@ -48,12 +54,13 @@ func (service *Service) BulkClose(ctx context.Context, actor Actor, request Bulk
 	if err != nil {
 		return nil, err
 	}
-	if err := validateBulkCases(request.Cases); err != nil {
+	bulkCases, err := validateBulkCases(request.Cases)
+	if err != nil {
 		return nil, err
 	}
 
-	results := make([]BulkCloseResult, 0, len(request.Cases))
-	for _, bulkCase := range request.Cases {
+	results := make([]BulkCloseResult, 0, len(bulkCases))
+	for _, bulkCase := range bulkCases {
 		result := BulkCloseResult{CaseID: bulkCase.ID}
 		closeRequest := CloseRequest{
 			Outcome:       request.Outcome,
@@ -61,17 +68,17 @@ func (service *Service) BulkClose(ctx context.Context, actor Actor, request Bulk
 			Conclusion:    request.Conclusion,
 			Version:       bulkCase.Version,
 		}
-		var detail CaseDetail
 		closeErr := service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			var caseErr error
-			detail, caseErr = service.closeCase(tx, actor, bulkCase.ID, closeRequest, conclusion)
-			return caseErr
+			return service.closeCase(tx, actor, bulkCase.ID, closeRequest, conclusion)
 		})
 		switch {
 		case closeErr == nil:
 			result.Status = BulkStatusClosed
-			summary := detail.CaseSummary
-			result.Case = &summary
+			summary, summaryErr := service.bulkCaseSummary(ctx, bulkCase.ID)
+			if summaryErr != nil {
+				return nil, summaryErr
+			}
+			result.Case = summary
 		case errors.Is(closeErr, ErrVersionConflict) || errors.Is(closeErr, ErrCaseClosed):
 			result.Status = BulkStatusVersionConflict
 			if errors.Is(closeErr, ErrCaseClosed) {
@@ -112,7 +119,7 @@ func (service *Service) bulkCaseSummary(ctx context.Context, caseID string) (*Ca
 // closeCase closes one case inside tx. Alerts are locked before the case row
 // because an alert application locks the alert and then the case; the reverse
 // order would deadlock.
-func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, request CloseRequest, conclusion string) (CaseDetail, error) {
+func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, request CloseRequest, conclusion string) error {
 	var allowed bool
 	err := tx.Raw(`
 		SELECT EXISTS (
@@ -124,10 +131,10 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 			  AND role_permissions.permission = 'case:close'
 		)`, actor.UserID).Scan(&allowed).Error
 	if err != nil {
-		return CaseDetail{}, fmt.Errorf("check close actor: %w", err)
+		return fmt.Errorf("check close actor: %w", err)
 	}
 	if !allowed {
-		return CaseDetail{}, ErrForbidden
+		return ErrForbidden
 	}
 
 	var alertIDs []string
@@ -135,11 +142,11 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 		"SELECT alert_id::text AS alert_id FROM case_alerts WHERE case_id = ? ORDER BY alert_id", caseID,
 	).Scan(&alertIDs).Error
 	if err != nil {
-		return CaseDetail{}, fmt.Errorf("read case alerts: %w", err)
+		return fmt.Errorf("read case alerts: %w", err)
 	}
 
 	if _, err := alerts.Close(tx, alertIDs); err != nil {
-		return CaseDetail{}, err
+		return err
 	}
 
 	var current caseRow
@@ -149,21 +156,21 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 		WHERE id = ?
 		FOR UPDATE`, caseID).Scan(&current).Error
 	if err != nil {
-		return CaseDetail{}, fmt.Errorf("lock case: %w", err)
+		return fmt.Errorf("lock case: %w", err)
 	}
 	if current.ID == "" {
-		return CaseDetail{}, ErrCaseNotFound
+		return ErrCaseNotFound
 	}
 	if !transitionAllowed(current.Status, StatusClosed, TriggerClose) {
-		return CaseDetail{}, ErrCaseClosed
+		return ErrCaseClosed
 	}
 	if current.Version != request.Version {
-		return CaseDetail{}, ErrVersionConflict
+		return ErrVersionConflict
 	}
 
 	for _, disposition := range request.AlertDispositions {
 		if !slices.Contains(alertIDs, disposition.AlertID) {
-			return CaseDetail{}, invalid("alertDispositions", "alert %q is not one of the case's alerts", disposition.AlertID)
+			return invalid("alertDispositions", "alert %q is not one of the case's alerts", disposition.AlertID)
 		}
 	}
 
@@ -182,7 +189,7 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 		request.Outcome, request.ClosureReason, conclusion, actor.UserID, caseID,
 	).Error
 	if err != nil {
-		return CaseDetail{}, fmt.Errorf("close case: %w", err)
+		return fmt.Errorf("close case: %w", err)
 	}
 
 	err = tx.Exec(
@@ -190,7 +197,7 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 		request.Outcome, request.ClosureReason, caseID,
 	).Error
 	if err != nil {
-		return CaseDetail{}, fmt.Errorf("set case alert dispositions: %w", err)
+		return fmt.Errorf("set case alert dispositions: %w", err)
 	}
 	overrides := make([]map[string]any, 0, len(request.AlertDispositions))
 	for _, disposition := range request.AlertDispositions {
@@ -199,7 +206,7 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 			disposition.Outcome, disposition.ClosureReason, caseID, disposition.AlertID,
 		).Error
 		if err != nil {
-			return CaseDetail{}, fmt.Errorf("set alert disposition: %w", err)
+			return fmt.Errorf("set alert disposition: %w", err)
 		}
 		overrides = append(overrides, map[string]any{
 			"alertId":       disposition.AlertID,
@@ -217,7 +224,7 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 		"overrides":     overrides,
 	}
 	if err := audit.Record(tx, userCaseAuditEvent(actor, caseID, eventCaseClosed, "close", changes)); err != nil {
-		return CaseDetail{}, err
+		return err
 	}
 
 	if err := outbox.Record(tx, userCaseEvent(outbox.TypeCaseClosed, caseID, actor.UserID, map[string]any{
@@ -228,10 +235,10 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 		"alertCount":    len(alertIDs),
 		"link":          service.caseLink(current.CaseNumber),
 	})); err != nil {
-		return CaseDetail{}, err
+		return err
 	}
 
-	return loadCaseDetail(tx, "cases.id = ?", caseID)
+	return nil
 }
 
 // validateCloseInput checks the outcome, reason, and conclusion every close
@@ -256,7 +263,7 @@ func validateCloseInput(outcome, closureReason, conclusion string) (string, erro
 		if character == '\t' || character == '\n' || character == '\r' {
 			continue
 		}
-		if character < 0x20 || character == 0x7f {
+		if unicode.IsControl(character) {
 			return "", invalid("conclusion", "conclusion must not hold control characters")
 		}
 	}
@@ -276,47 +283,59 @@ func validClosureReason(reason string) bool {
 	}
 }
 
-// validateDispositions checks the per-alert overrides of one close.
-func validateDispositions(dispositions []AlertDisposition) error {
+// validateDispositions checks the per-alert overrides of one close and returns
+// them with their alert ids in the database's canonical lower-case form.
+func validateDispositions(dispositions []AlertDisposition) ([]AlertDisposition, error) {
 	if len(dispositions) > MaxAlertDispositions {
-		return invalid("alertDispositions", "alertDispositions accepts at most %d items", MaxAlertDispositions)
+		return nil, invalid("alertDispositions", "alertDispositions accepts at most %d items", MaxAlertDispositions)
 	}
-	seen := make(map[string]struct{}, len(dispositions))
-	for _, disposition := range dispositions {
+	normalized := make([]AlertDisposition, len(dispositions))
+	for index, disposition := range dispositions {
+		disposition.AlertID = strings.ToLower(disposition.AlertID)
+		normalized[index] = disposition
+	}
+	seen := make(map[string]struct{}, len(normalized))
+	for _, disposition := range normalized {
 		if !audit.ValidID(disposition.AlertID) {
-			return invalid("alertDispositions", "alert ids must be UUIDs")
+			return nil, invalid("alertDispositions", "alert ids must be UUIDs")
 		}
 		if _, duplicate := seen[disposition.AlertID]; duplicate {
-			return invalid("alertDispositions", "alert %q is listed twice", disposition.AlertID)
+			return nil, invalid("alertDispositions", "alert %q is listed twice", disposition.AlertID)
 		}
 		seen[disposition.AlertID] = struct{}{}
 		if _, ok := validOutcomes[disposition.Outcome]; !ok {
-			return invalid("alertDispositions", "outcome %q is not MALICIOUS or ACCEPTED", disposition.Outcome)
+			return nil, invalid("alertDispositions", "outcome %q is not MALICIOUS or ACCEPTED", disposition.Outcome)
 		}
 		if !validClosureReason(disposition.ClosureReason) {
-			return invalid("alertDispositions", "closureReason %q is not a client closure reason", disposition.ClosureReason)
+			return nil, invalid("alertDispositions", "closureReason %q is not a client closure reason", disposition.ClosureReason)
 		}
 	}
-	return nil
+	return normalized, nil
 }
 
-// validateBulkCases checks the case list of one bulk close.
-func validateBulkCases(bulkCases []BulkCloseCase) error {
+// validateBulkCases checks the case list of one bulk close and returns it with
+// its ids in the database's canonical lower-case form.
+func validateBulkCases(bulkCases []BulkCloseCase) ([]BulkCloseCase, error) {
 	if len(bulkCases) < 1 || len(bulkCases) > MaxBulkCloseCases {
-		return invalid("cases", "cases must hold 1 to %d items", MaxBulkCloseCases)
+		return nil, invalid("cases", "cases must hold 1 to %d items", MaxBulkCloseCases)
 	}
-	seen := make(map[string]struct{}, len(bulkCases))
-	for _, bulkCase := range bulkCases {
+	normalized := make([]BulkCloseCase, len(bulkCases))
+	for index, bulkCase := range bulkCases {
+		bulkCase.ID = strings.ToLower(bulkCase.ID)
+		normalized[index] = bulkCase
+	}
+	seen := make(map[string]struct{}, len(normalized))
+	for _, bulkCase := range normalized {
 		if !audit.ValidID(bulkCase.ID) {
-			return invalid("cases", "case ids must be UUIDs")
+			return nil, invalid("cases", "case ids must be UUIDs")
 		}
 		if _, duplicate := seen[bulkCase.ID]; duplicate {
-			return invalid("cases", "case %q is listed twice", bulkCase.ID)
+			return nil, invalid("cases", "case %q is listed twice", bulkCase.ID)
 		}
 		seen[bulkCase.ID] = struct{}{}
 		if bulkCase.Version < 1 {
-			return invalid("cases", "each version must be at least 1")
+			return nil, invalid("cases", "each version must be at least 1")
 		}
 	}
-	return nil
+	return normalized, nil
 }
