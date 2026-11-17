@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log/slog"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
 	"gorm.io/gorm"
@@ -48,6 +49,7 @@ type Dependencies struct {
 	Logger         *slog.Logger
 	Auth           *auth.Service
 	Cases          *cases.Service
+	Alerts         *alerts.Reader // alert read routes
 	Web            fs.FS
 	TrustedProxies []string
 	PublicURL      string
