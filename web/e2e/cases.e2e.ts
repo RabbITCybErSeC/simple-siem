@@ -1,6 +1,7 @@
 import type { Locator, Page } from "@playwright/test";
-import { FIXTURE_NOW } from "./support/cases.ts";
+import { addCase, seedCases } from "./support/seed.ts";
 import {
+  BROWSER_HEADERS,
   expect,
   expectNoSideScroll,
   openCases,
@@ -12,6 +13,8 @@ import {
 
 type Rgba = [number, number, number, number];
 
+test.use({ caseFixture: false });
+
 interface ScopeColour {
   label: string;
   checked: boolean;
@@ -20,14 +23,58 @@ interface ScopeColour {
   groupBackground: string;
 }
 
-test.beforeEach(async ({ page }) => {
-  await page.clock.install({ time: FIXTURE_NOW });
-});
+interface CaseCountsResponse {
+  status: Record<"OPEN" | "IN_PROGRESS" | "CLOSED" | "ALL", number>;
+  scope: Record<"mine" | "unassigned" | "all", number>;
+  cap: number;
+}
 
-function listRequests(api: { caseRequests: () => string[] }) {
-  return api
-    .caseRequests()
-    .filter((request) => request.startsWith("/api/v1/cases?"));
+const DAY_MILLISECONDS = 24 * 60 * 60 * 1000;
+
+const INTERVAL_MILLISECONDS: Record<string, number> = {
+  m: 60_000,
+  h: 3_600_000,
+  d: DAY_MILLISECONDS,
+  w: 7 * DAY_MILLISECONDS,
+};
+
+function listRequests(page: Page): string[] {
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/v1/cases") {
+      requests.push(`${url.pathname}?${url.searchParams.toString()}`);
+    }
+  });
+  return requests;
+}
+
+async function readCounts(page: Page): Promise<CaseCountsResponse> {
+  const response = await page.request.get(
+    "/api/v1/cases/counts?status=OPEN&from=now-24h&to=now&timeField=lastEventAt",
+    { headers: BROWSER_HEADERS },
+  );
+  expect(response.status(), "read the case counts").toBe(200);
+  return (await response.json()) as CaseCountsResponse;
+}
+
+function countLabel(value: number, cap: number): string {
+  return value >= cap
+    ? `${cap.toLocaleString("en-US")}+`
+    : value.toLocaleString("en-US");
+}
+
+function intervalMilliseconds(interval: string): number {
+  const match = /^(\d+)([mhdw])$/.exec(interval);
+  const unit = match === null ? undefined : INTERVAL_MILLISECONDS[match[2]];
+  if (match === null || unit === undefined) {
+    throw new Error(`unknown histogram interval ${interval}`);
+  }
+  return Number(match[1]) * unit;
+}
+
+function toSecondIso(date: Date): string {
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 function openCasesTable(page: Page) {
@@ -158,8 +205,8 @@ function effectiveBackground(option: ScopeColour): Rgba {
 
 test("shows my open cases, counts, and the trend chart", async ({
   page,
-  api,
 }) => {
+  const requests = listRequests(page);
   const table = await openCases(page);
 
   await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
@@ -168,12 +215,30 @@ test("shows my open cases, counts, and the trend chart", async ({
     page.getByText("Open work ignores the time range."),
   ).toBeVisible();
   await expect(page.locator(".recharts-wrapper")).toBeVisible();
-  await expect(page.getByRole("tab", { name: "Open 120" })).toBeVisible();
-  await expect(page.getByRole("tab", { name: "In progress 60" })).toBeVisible();
-  await expect(page.getByRole("radio", { name: "Mine 55" })).toBeVisible();
-  await expect(page.getByRole("radio", { name: "Unassigned 30" })).toBeVisible();
 
-  const request = listRequests(api)[0];
+  const counts = await readCounts(page);
+  await expect(
+    page.getByRole("tab", {
+      name: `Open ${countLabel(counts.status.OPEN, counts.cap)}`,
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("tab", {
+      name: `In progress ${countLabel(counts.status.IN_PROGRESS, counts.cap)}`,
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("radio", {
+      name: `Mine ${countLabel(counts.scope.mine, counts.cap)}`,
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("radio", {
+      name: `Unassigned ${countLabel(counts.scope.unassigned, counts.cap)}`,
+    }),
+  ).toBeVisible();
+
+  const request = requests.find((item) => item.startsWith("/api/v1/cases?"));
   expect(request).toBeDefined();
   const parameters = new URLSearchParams(request?.split("?")[1]);
   expect(parameters.get("status")).toBe("OPEN");
@@ -324,71 +389,113 @@ test("applies a time range from the picker with the keyboard", async ({
 });
 
 test("drags across the chart to set an absolute range", async ({ page }) => {
+  const histogramResponse = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/v1/cases/histogram",
+  );
   await signIn(page);
   await page.goto("/cases");
   await expect(openCasesTable(page)).toBeVisible();
-  await expect(page.locator(".recharts-wrapper")).toBeVisible();
+  const chart = page.locator(".recharts-wrapper");
+  await expect(chart).toBeVisible();
 
-  const plot = page.locator(".recharts-wrapper");
-  const plotBox = await plot.boundingBox();
-  if (plotBox === null) {
+  const histogram = (await (await histogramResponse).json()) as {
+    interval: string;
+  };
+  const tickMilliseconds = intervalMilliseconds(histogram.interval);
+
+  const chartBox = await chart.boundingBox();
+  if (chartBox === null) {
     throw new Error("chart has no bounds");
   }
-  const tick = (label: string) => page.getByText(label, { exact: true });
-  const start = await tick("13:00").boundingBox();
-  const end = await tick("14:00").boundingBox();
-  if (start === null || end === null) {
-    throw new Error("chart ticks have no bounds");
+  const ticks = page.locator(".recharts-cartesian-axis-tick-value");
+  await expect(ticks.first()).toBeVisible();
+  const visibleTicks: { label: string; x: number }[] = [];
+  for (let index = 0; index < (await ticks.count()); index += 1) {
+    const tick = ticks.nth(index);
+    const label = (await tick.textContent())?.trim() ?? "";
+    const box = await tick.boundingBox();
+    if (label === "" || box === null) {
+      continue;
+    }
+    const x = box.x + box.width / 2;
+    if (x > chartBox.x && x < chartBox.x + chartBox.width) {
+      visibleTicks.push({ label, x });
+    }
   }
-  const y = plotBox.y + plotBox.height / 2;
+  if (visibleTicks.length < 2) {
+    throw new Error("chart has fewer than two visible tick labels");
+  }
+  const firstTick = visibleTicks[0];
+  const lastTick = visibleTicks[visibleTicks.length - 1];
+  const y = chartBox.y + chartBox.height / 2;
+  const tooltip = page.locator(".recharts-tooltip-wrapper");
 
-  await page.mouse.move(start.x + start.width / 2, y);
-  await expect(page.locator(".recharts-tooltip-wrapper")).toContainText(
-    "2026-11-08T13:00:00",
-  );
+  async function bucketStartAt(x: number): Promise<string> {
+    await page.mouse.move(x, y);
+    await expect(tooltip).toContainText(
+      /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/,
+    );
+    const text = (await tooltip.textContent()) ?? "";
+    const match = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/.exec(text);
+    if (match === null) {
+      throw new Error(`tooltip has no bucket start: ${text}`);
+    }
+    return match[1];
+  }
+
+  const firstBucket = await bucketStartAt(firstTick.x);
+  const lastBucket = await bucketStartAt(lastTick.x);
+  expect(
+    Date.parse(lastBucket),
+    `the ${lastTick.label} tick is after the ${firstTick.label} tick`,
+  ).toBeGreaterThan(Date.parse(firstBucket));
+
+  await page.mouse.move(firstTick.x, y);
   await page.mouse.down();
-  await page.mouse.move(end.x + end.width / 2, y, { steps: 5 });
-  await expect(page.locator(".recharts-tooltip-wrapper")).toContainText(
-    "2026-11-08T14:00:00",
-  );
+  await page.mouse.move(lastTick.x, y, { steps: 5 });
+  await expect(tooltip).toContainText(lastBucket);
   await page.mouse.up();
 
+  const expectedTo = toSecondIso(
+    new Date(Date.parse(lastBucket) + tickMilliseconds),
+  );
   await expect
     .poll(() => new URL(page.url()).searchParams.get("from"))
-    .toBe("2026-11-08T13:00:00Z");
+    .toBe(firstBucket);
   await expect
     .poll(() => new URL(page.url()).searchParams.get("to"))
-    .toBe("2026-11-08T14:30:00Z");
+    .toBe(expectedTo);
 });
 
 test("announces a new case without moving the visible rows", async ({
   page,
-  api,
 }) => {
   await signIn(page);
-  await page.goto("/cases?refresh=30s");
-  const table = openCasesTable(page);
-  await expect(table.locator("tbody tr")).toHaveCount(50);
-
+  await page.clock.install();
+  await page.goto("/cases?refresh=30s&scope=all&tab=all");
+  const table = page.getByRole("table", { name: "Cases: All, All" });
   const rows = table.locator("tbody tr");
+  await expect(rows.first()).toBeVisible();
+  const rowCount = await rows.count();
   const firstNumber = (await rows.first().locator("td:nth-child(2)").textContent())
     ?.trim();
   await rows.first().focus();
 
-  api.addCase({ title: "Refresh arrival" });
+  await addCase("Refresh arrival", "HIGH");
   await page.clock.runFor(30_000);
 
   const banner = page.getByRole("status");
   await expect(banner).toContainText("1 new or updated case");
   await expect(page.getByText("Refresh arrival")).toBeHidden();
-  await expect(rows).toHaveCount(50);
+  await expect(rows).toHaveCount(rowCount);
   await expect(rows.first()).toBeFocused();
 
   await banner.getByRole("button", { name: "Show" }).click();
 
   await expect(page.getByText("Refresh arrival")).toBeVisible();
   await expect(banner).toBeHidden();
-  await expect(rows).toHaveCount(50);
+  await expect(rows).toHaveCount(Math.min(rowCount + 1, 50));
   const focusedRow = page.locator("tbody tr:focus");
   await expect(focusedRow).toHaveCount(1);
   expect((await focusedRow.locator("td:nth-child(2)").textContent())?.trim()).toBe(
@@ -396,21 +503,20 @@ test("announces a new case without moving the visible rows", async ({
   );
 });
 
-test("pauses refresh while the command palette is open", async ({
-  page,
-  api,
-}) => {
+test("pauses refresh while the command palette is open", async ({ page }) => {
+  const requests = listRequests(page);
   await signIn(page);
+  await page.clock.install();
   await page.goto("/cases?refresh=30s");
   await expect(openCasesTable(page).locator("tbody tr")).toHaveCount(50);
 
   await page.keyboard.press("Control+k");
   await expect(page.getByPlaceholder("Type a command…")).toBeVisible();
-  const before = api.caseRequests().length;
+  const before = requests.length;
 
   await page.clock.runFor(30_000);
 
-  expect(api.caseRequests()).toHaveLength(before);
+  expect(requests).toHaveLength(before);
 });
 
 test("the header and filter controls share one rendered height", async ({
@@ -535,10 +641,11 @@ test("the split keeps the timeline inside the detail pane", async ({ page }) => 
 });
 
 test("the split panes scroll on their own", async ({ page }) => {
+  const evidenceCase = seedCases("manyEvidence")[0];
   await storeSidebar(page, true);
   await page.setViewportSize(VIEWPORTS.wide);
   await signIn(page);
-  await page.goto("/cases/7?scope=all&view=timeline");
+  await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
   await expect(page.getByRole("list", { name: "Timeline" })).toBeVisible();
 
   const queuePane = page.locator("[data-case-list]");
