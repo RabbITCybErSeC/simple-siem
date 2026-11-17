@@ -28,6 +28,8 @@ const (
 
 	advisoryLockStatement   = "SELECT pg_try_advisory_lock(hashtextextended('pipeline:' || $1, 0))"
 	advisoryUnlockStatement = "SELECT pg_advisory_unlock(hashtextextended('pipeline:' || $1, 0))"
+	manualLockStatement     = "SELECT pg_try_advisory_lock(hashtextextended('manual-pipeline-run:' || $1, 0))"
+	manualUnlockStatement   = "SELECT pg_advisory_unlock(hashtextextended('manual-pipeline-run:' || $1, 0))"
 )
 
 // ValidateFiles checks the Phase 1 pipeline shape and loads every mapping so
@@ -108,17 +110,22 @@ func phaseOneShape(pipeline config.Pipeline) (phaseOnePipeline, bool) {
 
 // Run executes one pipeline once and leaves one run record behind. The
 // returned error is non-nil only when no run record could be written.
-func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, error) {
+func (runner *Runner) Run(ctx context.Context, pipelineID string, options RunOptions) (RunResult, error) {
 	pipeline, found := runner.pipeline(pipelineID)
 	if !found {
-		return RunResult{}, fmt.Errorf("unknown pipeline %q", pipelineID)
+		return RunResult{}, fmt.Errorf("%w %q", ErrUnknownPipeline, pipelineID)
 	}
 	shape, ok := phaseOneShape(pipeline)
 	if !ok {
 		return RunResult{}, fmt.Errorf("pipeline %q: %s", pipeline.ID, phaseOneShapeMessage)
 	}
+	trigger := TriggerScheduled
+	if options.Window != nil {
+		trigger = TriggerManual
+	}
+	scheduled := trigger == TriggerScheduled
 
-	connection, acquired, err := runner.acquireLock(ctx, pipeline.ID)
+	connection, acquired, err := runner.acquireLock(ctx, advisoryLockStatement, pipeline.ID)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline %q: %w", pipeline.ID, err)
 	}
@@ -126,9 +133,9 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, er
 		_ = connection.Close()
 	}()
 	if !acquired {
-		return runner.recordSkipped(ctx, pipeline, shape)
+		return runner.recordSkipped(ctx, pipeline, shape, trigger, options.RunID)
 	}
-	defer runner.releaseLock(connection, pipeline.ID)
+	defer runner.releaseLock(connection, advisoryUnlockStatement, pipeline.ID)
 
 	variables, err := pipeline.ResolveVariables(nil)
 	if err != nil {
@@ -141,7 +148,8 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, er
 	retention, lateness := outputDurations(runner.Files, shape.Output)
 	eventTimeSource := instance.Defaults.FetchTimeField == instance.Defaults.TimeField
 
-	start, err := runner.startRun(ctx, pipeline, shape, retention, lateness, eventTimeSource)
+	start, err := runner.startRun(ctx, pipeline, shape, retention, lateness, eventTimeSource,
+		trigger, options.RunID, options.Window)
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline %q: %w", pipeline.ID, err)
 	}
@@ -151,10 +159,7 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, er
 	defer cancel()
 
 	failRun := func(cause error) (RunResult, error) {
-		result.Status, result.Error = failureStatus(ctx, runContext, timeout)
-		if result.Status == StatusFailed {
-			result.Error = sanitizedError(cause)
-		}
+		result.Status, result.Error = failureStatus(ctx, runContext, timeout, cause)
 		if err := runner.finishRun(ctx, result, nil, ""); err != nil {
 			return result, err
 		}
@@ -162,10 +167,9 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, er
 	}
 
 	if !window.Start.Before(window.End) {
-		result.Status, result.Error = failureStatus(ctx, runContext, timeout)
-		if result.Status == StatusFailed {
+		result.Status, result.Error = failureStatus(ctx, runContext, timeout, nil)
+		if !contextEnded(ctx, runContext) {
 			result.Status = StatusOK
-			result.Error = ""
 		}
 		if err := runner.finishRun(ctx, result, nil, ""); err != nil {
 			return result, err
@@ -222,6 +226,11 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, er
 		if converter.FailsClosed(batch.counts, maxQuarantineRatio) {
 			failedClosed = &quarantineError{quarantined: batch.counts.Quarantined, total: batch.read()}
 			return failedClosed
+		}
+		// A manual window must not move the fetch watermark; a zero watermark
+		// leaves it in place in the store.
+		if !scheduled {
+			batch.lastFetchTime = time.Time{}
 		}
 		if err := runner.commitBatch(runContext, shape.Dataset, result.RunID, batch); err != nil {
 			return err
@@ -281,9 +290,9 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, er
 
 	result.Truncated = fetchStatus.Truncated
 	fetchFailures := fetchErrorRows(fetchStatus.Errors)
-	contextStatus, contextMessage := failureStatus(ctx, runContext, timeout)
+	contextStatus, contextMessage := failureStatus(ctx, runContext, timeout, fetchErr)
 	switch {
-	case contextStatus != StatusFailed:
+	case contextEnded(ctx, runContext):
 		result.Status, result.Error = contextStatus, contextMessage
 	case failedClosed != nil:
 		result.Status = StatusFailed
@@ -300,16 +309,13 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, er
 		result.Error = fetchFailureMessage(fetchStatus, fetchErr)
 	}
 
-	if result.Status == StatusOK {
+	if result.Status == StatusOK && scheduled {
 		if err := runner.commitWatermark(runContext, shape.Dataset, result.RunID, window.End); err != nil {
-			result.Status, result.Error = failureStatus(ctx, runContext, timeout)
-			if result.Status == StatusFailed {
-				result.Error = sanitizedError(err)
-			}
+			result.Status, result.Error = failureStatus(ctx, runContext, timeout, err)
 		}
 	}
 
-	if result.Status == StatusPartial {
+	if result.Status == StatusPartial && scheduled {
 		watermark, err := runner.fetchWatermark(ctx, shape.Dataset)
 		if err != nil {
 			runner.logger().Warn("pipeline run: read the fetch watermark", "dataset", shape.Dataset, "error", err)
@@ -321,7 +327,7 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, er
 	if result.RecordsRead >= 100 && result.RecordsUnmapped == result.RecordsRead {
 		result.Warnings = append(result.Warnings, "ALL_UNMAPPED")
 	}
-	if result.Status != StatusCanceled && result.Status != StatusTimedOut {
+	if scheduled && result.Status != StatusCanceled && result.Status != StatusTimedOut {
 		runner.expireDataset(ctx, shape.Dataset, now, &result)
 	}
 
@@ -335,7 +341,8 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string) (RunResult, er
 // inserts the RUNNING run record against one database clock reading. Its writes
 // survive the run's cancellation: the lock is already held.
 func (runner *Runner) startRun(ctx context.Context, pipeline config.Pipeline, shape phaseOnePipeline,
-	retention, lateness time.Duration, eventTimeSource bool) (runStart, error) {
+	retention, lateness time.Duration, eventTimeSource bool, trigger Trigger, runID string,
+	window *Window) (runStart, error) {
 	var start runStart
 
 	// The store's watermark read uses its own connection, so registration has
@@ -361,7 +368,11 @@ func (runner *Runner) startRun(ctx context.Context, pipeline config.Pipeline, sh
 			return err
 		}
 		start.watermark = watermark.FetchWatermark
-		start.window = computeWindow(start.now, watermark, pipeline.Schedule, retention, lateness, eventTimeSource)
+		if trigger == TriggerManual {
+			start.window = runWindow{Start: window.Start, End: window.End}
+		} else {
+			start.window = computeWindow(start.now, watermark, pipeline.Schedule, retention, lateness, eventTimeSource)
+		}
 
 		// The lock proves no other run of this pipeline is alive, so every
 		// earlier RUNNING row belongs to a process that ended mid-run.
@@ -370,9 +381,11 @@ func (runner *Runner) startRun(ctx context.Context, pipeline config.Pipeline, sh
 		}
 
 		row := runRow{
+			ID:          runID,
 			PipelineID:  pipeline.ID,
 			Dataset:     shape.Dataset,
 			Status:      string(StatusRunning),
+			Trigger:     string(trigger),
 			WindowStart: &start.window.Start,
 			WindowEnd:   &start.window.End,
 			FetchErrors: []fetchErrorRow{},
@@ -388,6 +401,7 @@ func (runner *Runner) startRun(ctx context.Context, pipeline config.Pipeline, sh
 		start.result = RunResult{
 			RunID:       row.ID,
 			Status:      StatusRunning,
+			Trigger:     trigger,
 			WindowStart: start.window.Start,
 			WindowEnd:   start.window.End,
 			Warnings:    []string{},
@@ -419,10 +433,11 @@ func markAbandonedRuns(transaction *gorm.DB, pipelineID string) error {
 
 // recordSkipped writes the run record of a pipeline whose lock is held. It
 // registers the dataset first so the record's foreign key always holds.
-func (runner *Runner) recordSkipped(ctx context.Context, pipeline config.Pipeline, shape phaseOnePipeline) (RunResult, error) {
+func (runner *Runner) recordSkipped(ctx context.Context, pipeline config.Pipeline, shape phaseOnePipeline,
+	trigger Trigger, runID string) (RunResult, error) {
 	const message = "another run of this pipeline is in progress"
 	retention, lateness := outputDurations(runner.Files, shape.Output)
-	result := RunResult{Status: StatusSkipped, Error: message, Warnings: []string{}}
+	result := RunResult{Status: StatusSkipped, Trigger: trigger, Error: message, Warnings: []string{}}
 	finishedAt := time.Now().UTC()
 
 	var row runRow
@@ -431,9 +446,11 @@ func (runner *Runner) recordSkipped(ctx context.Context, pipeline config.Pipelin
 			return err
 		}
 		row = runRow{
+			ID:          runID,
 			PipelineID:  pipeline.ID,
 			Dataset:     shape.Dataset,
 			Status:      string(StatusSkipped),
+			Trigger:     string(trigger),
 			Error:       dataset.OptionalText(message),
 			FetchErrors: []fetchErrorRow{},
 			Warnings:    []string{},
@@ -448,9 +465,9 @@ func (runner *Runner) recordSkipped(ctx context.Context, pipeline config.Pipelin
 	return result, nil
 }
 
-// acquireLock reserves one pooled connection and tries the pipeline's advisory
-// lock on it. The caller holds the lock until it releases the connection.
-func (runner *Runner) acquireLock(ctx context.Context, pipelineID string) (*sql.Conn, bool, error) {
+// acquireLock reserves one pooled connection and tries an advisory lock on it.
+// The caller holds the lock until it releases the connection.
+func (runner *Runner) acquireLock(ctx context.Context, statement, pipelineID string) (*sql.Conn, bool, error) {
 	sqlDatabase, err := runner.Database.DB()
 	if err != nil {
 		return nil, false, fmt.Errorf("read the connection pool: %w", err)
@@ -460,7 +477,7 @@ func (runner *Runner) acquireLock(ctx context.Context, pipelineID string) (*sql.
 		return nil, false, fmt.Errorf("reserve a connection: %w", err)
 	}
 	var acquired bool
-	if err := connection.QueryRowContext(ctx, advisoryLockStatement, pipelineID).Scan(&acquired); err != nil {
+	if err := connection.QueryRowContext(ctx, statement, pipelineID).Scan(&acquired); err != nil {
 		_ = connection.Close()
 		return nil, false, fmt.Errorf("take the run lock: %w", err)
 	}
@@ -469,11 +486,11 @@ func (runner *Runner) acquireLock(ctx context.Context, pipelineID string) (*sql.
 
 // releaseLock unlocks the advisory lock. A connection that cannot be unlocked
 // is closed instead of returning to the pool still holding the lock.
-func (runner *Runner) releaseLock(connection *sql.Conn, pipelineID string) {
+func (runner *Runner) releaseLock(connection *sql.Conn, unlockStatement, pipelineID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), finishTimeout)
 	defer cancel()
 
-	if _, err := connection.ExecContext(ctx, advisoryUnlockStatement, pipelineID); err == nil {
+	if _, err := connection.ExecContext(ctx, unlockStatement, pipelineID); err == nil {
 		return
 	}
 	runner.logger().Warn("pipeline run lock release failed; closing the connection",
@@ -719,15 +736,26 @@ func detach(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 // failureStatus is the one place a run's contexts decide its failed outcome: a
-// canceled parent is CANCELED, the run deadline is TIMED_OUT, and anything else
-// is a plain FAILED the caller fills in with its cause.
-func failureStatus(ctx, runContext context.Context, timeout time.Duration) (RunStatus, string) {
+// shutdown cause is a FAILED run with its own message, a canceled parent is
+// CANCELED, the run deadline is TIMED_OUT, and anything else is a plain FAILED
+// with the caller's cause.
+func failureStatus(ctx, runContext context.Context, timeout time.Duration, cause error) (RunStatus, string) {
 	switch {
+	case errors.Is(context.Cause(ctx), ErrServerShutdown):
+		return StatusFailed, ErrServerShutdown.Error()
 	case errors.Is(ctx.Err(), context.Canceled):
 		return StatusCanceled, "run canceled"
 	case errors.Is(runContext.Err(), context.DeadlineExceeded):
 		return StatusTimedOut, fmt.Sprintf("run timed out after %s", timeout)
-	default:
+	case cause == nil:
 		return StatusFailed, ""
+	default:
+		return StatusFailed, sanitizedError(cause)
 	}
+}
+
+// contextEnded reports whether the parent context or the run deadline decided
+// the run's outcome.
+func contextEnded(ctx, runContext context.Context) bool {
+	return ctx.Err() != nil || runContext.Err() != nil
 }

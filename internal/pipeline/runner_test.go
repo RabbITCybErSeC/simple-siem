@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher"
+	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"gorm.io/gorm"
 )
 
@@ -581,6 +583,17 @@ func loadRunRow(t *testing.T, database *gorm.DB, runID string) runRow {
 	return row
 }
 
+// loadRunTrigger reads the trigger with raw SQL, independently of the row
+// struct's mapping.
+func loadRunTrigger(t *testing.T, database *gorm.DB, runID string) string {
+	t.Helper()
+	var trigger string
+	if err := database.Raw("SELECT trigger FROM pipeline_runs WHERE id = ?", runID).Scan(&trigger).Error; err != nil {
+		t.Fatalf("read run trigger: %v", err)
+	}
+	return trigger
+}
+
 func datasetFetchWatermark(t *testing.T, database *gorm.DB) time.Time {
 	t.Helper()
 	watermark, err := dataset.NewPostgresStore(database).Watermark(context.Background(), testDataset)
@@ -604,6 +617,88 @@ func countRunRows(t *testing.T, database *gorm.DB) int {
 	var count int
 	if err := database.Raw("SELECT count(*) FROM pipeline_runs").Scan(&count).Error; err != nil {
 		t.Fatalf("count run rows: %v", err)
+	}
+	return count
+}
+
+func newRunID(t *testing.T, database *gorm.DB) string {
+	t.Helper()
+	var id string
+	if err := database.Raw("SELECT uuidv7()::text").Scan(&id).Error; err != nil {
+		t.Fatalf("reserve run id: %v", err)
+	}
+	return id
+}
+
+func holdAdvisoryLock(t *testing.T, database *gorm.DB, statement, id string) *sql.Conn {
+	t.Helper()
+	ctx := context.Background()
+	sqlDatabase, err := database.DB()
+	if err != nil {
+		t.Fatalf("connection pool: %v", err)
+	}
+	connection, err := sqlDatabase.Conn(ctx)
+	if err != nil {
+		t.Fatalf("reserve connection: %v", err)
+	}
+	var acquired bool
+	if err := connection.QueryRowContext(ctx, statement, id).Scan(&acquired); err != nil {
+		_ = connection.Close()
+		t.Fatalf("take the lock: %v", err)
+	}
+	if !acquired {
+		_ = connection.Close()
+		t.Fatal("lock was not acquired")
+	}
+	return connection
+}
+
+func releaseAdvisoryLock(t *testing.T, connection *sql.Conn, statement, id string) {
+	t.Helper()
+	if _, err := connection.ExecContext(context.Background(), statement, id); err != nil {
+		t.Errorf("release the lock: %v", err)
+	}
+	_ = connection.Close()
+}
+
+func datasetWatermarks(t *testing.T, database *gorm.DB) dataset.Watermark {
+	t.Helper()
+	watermark, err := dataset.NewPostgresStore(database).Watermark(context.Background(), testDataset)
+	if err != nil {
+		t.Fatalf("read watermark: %v", err)
+	}
+	return watermark
+}
+
+func setDatasetWatermarks(t *testing.T, database *gorm.DB, fetch, datasetWatermark time.Time) {
+	t.Helper()
+	err := database.Exec("UPDATE datasets SET fetch_watermark = ?, dataset_watermark = ? WHERE name = ?",
+		fetch, datasetWatermark, testDataset).Error
+	if err != nil {
+		t.Fatalf("set watermarks: %v", err)
+	}
+}
+
+func seedDatasetRecord(t *testing.T, store dataset.Store, database *gorm.DB, record dataset.Record) {
+	t.Helper()
+	ctx := context.Background()
+	runID := newRunID(t, database)
+	err := database.WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+		return store.WriteBatch(ctx, transaction, testDataset, dataset.Batch{
+			RunID:   runID,
+			Records: []dataset.Record{record},
+		})
+	})
+	if err != nil {
+		t.Fatalf("seed dataset record %q: %v", record.Key.DocumentID, err)
+	}
+}
+
+func datasetDocumentCount(t *testing.T, database *gorm.DB, documentID string) int {
+	t.Helper()
+	var count int
+	if err := database.Raw("SELECT count(*) FROM dataset_events WHERE document_id = ?", documentID).Scan(&count).Error; err != nil {
+		t.Fatalf("count document %q: %v", documentID, err)
 	}
 	return count
 }
@@ -669,7 +764,7 @@ func TestRunBatches(t *testing.T) {
 				files.System.Runner.BatchSize = 2
 			})
 
-			result, err := runner.Run(context.Background(), testPipelineID)
+			result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 			if err != nil {
 				t.Fatalf("Run() error = %v", err)
 			}
@@ -686,6 +781,15 @@ func TestRunBatches(t *testing.T) {
 				t.Errorf("stored events/quarantine = %d/%d, want 5/0", events, quarantine)
 			}
 			row := loadRunRow(t, database, result.RunID)
+			if row.Trigger != string(TriggerScheduled) {
+				t.Errorf("row trigger = %q, want SCHEDULED", row.Trigger)
+			}
+			if trigger := loadRunTrigger(t, database, result.RunID); trigger != string(TriggerScheduled) {
+				t.Errorf("stored trigger = %q, want SCHEDULED", trigger)
+			}
+			if result.Trigger != TriggerScheduled {
+				t.Errorf("result trigger = %q, want SCHEDULED", result.Trigger)
+			}
 			if row.BatchesCommitted != test.wantBatches {
 				t.Errorf("BatchesCommitted = %d, want %d", row.BatchesCommitted, test.wantBatches)
 			}
@@ -717,7 +821,7 @@ func TestRunFailedKeepsLastCommittedBatch(t *testing.T) {
 		files.System.Runner.BatchSize = 5
 	})
 
-	result, err := runner.Run(context.Background(), testPipelineID)
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -761,7 +865,7 @@ func TestRunFailsClosed(t *testing.T) {
 		files.System.Runner.BatchSize = 200
 	})
 
-	result, err := runner.Run(context.Background(), testPipelineID)
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -794,7 +898,7 @@ func TestRunQuarantineAndLateRecords(t *testing.T) {
 	fake := &scriptedFetcher{pages: [][]fetcher.SourceRecord{page}}
 	runner, database := newRunner(t, fake)
 
-	result, err := runner.Run(context.Background(), testPipelineID)
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -823,7 +927,7 @@ func TestRunAllUnmappedWarning(t *testing.T) {
 		files.System.Runner.BatchSize = 100
 	})
 
-	result, err := runner.Run(context.Background(), testPipelineID)
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -851,7 +955,7 @@ func TestRunTimeout(t *testing.T) {
 		files.Pipelines[0].Schedule.Timeout = config.Duration(50 * time.Millisecond)
 	})
 
-	result, err := runner.Run(context.Background(), testPipelineID)
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -861,6 +965,9 @@ func TestRunTimeout(t *testing.T) {
 	row := loadRunRow(t, database, result.RunID)
 	if row.Status != string(StatusTimedOut) || row.FinishedAt == nil {
 		t.Errorf("row status/finished = %q/%v, want TIMED_OUT with a finish time", row.Status, row.FinishedAt)
+	}
+	if trigger := loadRunTrigger(t, database, result.RunID); trigger != string(TriggerScheduled) {
+		t.Errorf("stored trigger = %q, want SCHEDULED", trigger)
 	}
 }
 
@@ -875,7 +982,7 @@ func TestRunCanceled(t *testing.T) {
 		cancel()
 	}()
 
-	result, err := runner.Run(ctx, testPipelineID)
+	result, err := runner.Run(ctx, testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -885,6 +992,9 @@ func TestRunCanceled(t *testing.T) {
 	row := loadRunRow(t, database, result.RunID)
 	if row.Status != string(StatusCanceled) || row.FinishedAt == nil {
 		t.Errorf("row status/finished = %q/%v, want CANCELED with a finish time", row.Status, row.FinishedAt)
+	}
+	if trigger := loadRunTrigger(t, database, result.RunID); trigger != string(TriggerScheduled) {
+		t.Errorf("stored trigger = %q, want SCHEDULED", trigger)
 	}
 }
 
@@ -898,7 +1008,7 @@ func TestRunCanceledBeforeFetch(t *testing.T) {
 		return fake, nil
 	}
 
-	result, err := runner.Run(ctx, testPipelineID)
+	result, err := runner.Run(ctx, testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -921,21 +1031,27 @@ func TestFailureStatus(t *testing.T) {
 	defer cancelExpired()
 	canceled, cancelParent := context.WithCancel(context.Background())
 	cancelParent()
+	shutdown, cancelShutdown := context.WithCancelCause(context.Background())
+	cancelShutdown(ErrServerShutdown)
+	plainFailure := errors.New("the fetch failed")
 
 	tests := []struct {
 		name       string
 		ctx        context.Context
 		runContext context.Context
+		cause      error
 		wantStatus RunStatus
 		wantError  string
 	}{
 		{name: "still running", ctx: live, runContext: live, wantStatus: StatusFailed},
+		{name: "plain failure", ctx: live, runContext: live, cause: plainFailure, wantStatus: StatusFailed, wantError: "the fetch failed"},
 		{name: "run deadline", ctx: live, runContext: expired, wantStatus: StatusTimedOut, wantError: "run timed out after 2m0s"},
 		{name: "parent canceled", ctx: canceled, runContext: live, wantStatus: StatusCanceled, wantError: "run canceled"},
+		{name: "server shutdown", ctx: shutdown, runContext: live, wantStatus: StatusFailed, wantError: "interrupted by server shutdown"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			status, message := failureStatus(test.ctx, test.runContext, timeout)
+			status, message := failureStatus(test.ctx, test.runContext, timeout, test.cause)
 			if status != test.wantStatus || message != test.wantError {
 				t.Errorf("failureStatus() = %q, %q; want %q, %q",
 					status, message, test.wantStatus, test.wantError)
@@ -949,27 +1065,10 @@ func TestRunConcurrentSkip(t *testing.T) {
 	runner, database := newRunner(t, fake)
 
 	ctx := context.Background()
-	sqlDatabase, err := database.DB()
-	if err != nil {
-		t.Fatalf("connection pool: %v", err)
-	}
-	connection, err := sqlDatabase.Conn(ctx)
-	if err != nil {
-		t.Fatalf("reserve connection: %v", err)
-	}
-	defer func() {
-		_, _ = connection.ExecContext(ctx, advisoryUnlockStatement, testPipelineID)
-		_ = connection.Close()
-	}()
-	var acquired bool
-	if err := connection.QueryRowContext(ctx, advisoryLockStatement, testPipelineID).Scan(&acquired); err != nil {
-		t.Fatalf("take the lock: %v", err)
-	}
-	if !acquired {
-		t.Fatal("lock was not acquired")
-	}
+	connection := holdAdvisoryLock(t, database, advisoryLockStatement, testPipelineID)
+	defer releaseAdvisoryLock(t, connection, advisoryUnlockStatement, testPipelineID)
 
-	result, err := runner.Run(ctx, testPipelineID)
+	result, err := runner.Run(ctx, testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -985,6 +1084,9 @@ func TestRunConcurrentSkip(t *testing.T) {
 	}
 	if row.FinishedAt == nil {
 		t.Error("FinishedAt = nil, want a SKIPPED row with a finish time")
+	}
+	if trigger := loadRunTrigger(t, database, result.RunID); trigger != string(TriggerScheduled) {
+		t.Errorf("stored trigger = %q, want SCHEDULED", trigger)
 	}
 }
 
@@ -1004,7 +1106,7 @@ func TestRunMarksAbandonedRunFailed(t *testing.T) {
 		t.Fatalf("insert the abandoned run: %v", err)
 	}
 
-	result, err := runner.Run(context.Background(), testPipelineID)
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -1044,7 +1146,7 @@ func TestRunNoProgressWarning(t *testing.T) {
 	})
 	registerDatasetWithWatermark(t, database, watermark)
 
-	result, err := runner.Run(context.Background(), testPipelineID)
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -1069,7 +1171,7 @@ func TestRunRecordsGap(t *testing.T) {
 	runner, database := newRunner(t, fake)
 	registerDatasetWithWatermark(t, database, watermark)
 
-	result, err := runner.Run(context.Background(), testPipelineID)
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -1103,7 +1205,7 @@ func TestRunEmptyWindow(t *testing.T) {
 	// add the second bump an empty batch would.
 	versionBefore := datasetVersion(t, database)
 
-	result, err := runner.Run(context.Background(), testPipelineID)
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -1121,13 +1223,201 @@ func TestRunEmptyWindow(t *testing.T) {
 	}
 }
 
+func TestRunManualWindow(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	window := Window{Start: now.Add(-3 * time.Hour), End: now.Add(-2 * time.Hour)}
+	eventTime := now.Add(-5 * time.Minute)
+	fetchTime := window.Start.Add(30 * time.Minute)
+	fake := &scriptedFetcher{pages: [][]fetcher.SourceRecord{{
+		sourceRecord("manual-1", fetchTime, loginPayload(t, eventTime)),
+	}}}
+	runner, database := newRunner(t, fake)
+	registerDatasetWithWatermark(t, database, now.Add(-time.Hour))
+	fetchWatermark := now.Add(-30 * time.Minute)
+	datasetWatermark := now.Add(-40 * time.Minute)
+	setDatasetWatermarks(t, database, fetchWatermark, datasetWatermark)
+	oldTime := now.Add(-47 * time.Hour)
+	seedDatasetRecord(t, runner.Store, database, dataset.Record{
+		Key:       dataset.SourceKey{FetcherInstanceID: "elastic-dev", Index: "auth-1", DocumentID: "old-before-run"},
+		EventTime: oldTime,
+		Event:     udm.Event{Metadata: udm.Metadata{EventTimestamp: oldTime, EventType: udm.EventTypeGenericEvent}},
+	})
+	runID := newRunID(t, database)
+
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{RunID: runID, Window: &window})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Status != StatusOK {
+		t.Fatalf("Status = %q, want OK; error = %q", result.Status, result.Error)
+	}
+	if result.Trigger != TriggerManual {
+		t.Errorf("result trigger = %q, want MANUAL", result.Trigger)
+	}
+	if result.RunID != runID {
+		t.Errorf("RunID = %q, want the preassigned %q", result.RunID, runID)
+	}
+	if !fake.request.Window.Start.Equal(window.Start) || !fake.request.Window.End.Equal(window.End) {
+		t.Errorf("fetch window = [%s, %s), want [%s, %s)",
+			fake.request.Window.Start, fake.request.Window.End, window.Start, window.End)
+	}
+	if count := datasetDocumentCount(t, database, "manual-1"); count != 1 {
+		t.Errorf("manual records stored = %d, want 1", count)
+	}
+	if count := datasetDocumentCount(t, database, "old-before-run"); count != 1 {
+		t.Errorf("expired record count = %d, want 1: a manual run must not expire", count)
+	}
+	watermarks := datasetWatermarks(t, database)
+	if !watermarks.FetchWatermark.Equal(fetchWatermark) {
+		t.Errorf("fetch watermark = %s, want the unchanged %s", watermarks.FetchWatermark, fetchWatermark)
+	}
+	if !watermarks.DatasetWatermark.Equal(datasetWatermark) {
+		t.Errorf("dataset watermark = %s, want the unchanged %s", watermarks.DatasetWatermark, datasetWatermark)
+	}
+	row := loadRunRow(t, database, runID)
+	if row.ID != runID {
+		t.Errorf("row id = %q, want %q", row.ID, runID)
+	}
+	if row.Trigger != string(TriggerManual) {
+		t.Errorf("row trigger = %q, want MANUAL", row.Trigger)
+	}
+	if trigger := loadRunTrigger(t, database, runID); trigger != string(TriggerManual) {
+		t.Errorf("stored trigger = %q, want MANUAL", trigger)
+	}
+	if row.WindowStart == nil || !row.WindowStart.Equal(window.Start) ||
+		row.WindowEnd == nil || !row.WindowEnd.Equal(window.End) {
+		t.Errorf("row window = [%v, %v), want [%s, %s)", row.WindowStart, row.WindowEnd, window.Start, window.End)
+	}
+}
+
+func TestRunManualPartialHasNoProgressWarning(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	window := Window{Start: now.Add(-3 * time.Hour), End: now.Add(-2 * time.Hour)}
+	fetchTime := now.Add(-4 * time.Hour)
+	fake := &scriptedFetcher{
+		pages:  [][]fetcher.SourceRecord{{sourceRecord("old-1", fetchTime, loginPayload(t, now.Add(-5*time.Minute)))}},
+		status: fetcher.FetchStatus{Status: fetcher.StatusPartial, Truncated: true},
+	}
+	runner, database := newRunner(t, fake)
+	registerDatasetWithWatermark(t, database, now.Add(-time.Hour))
+
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{Window: &window})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Status != StatusPartial {
+		t.Fatalf("Status = %q, want PARTIAL", result.Status)
+	}
+	if slices.Contains(result.Warnings, "NO_PROGRESS") {
+		t.Errorf("Warnings = %v, want no NO_PROGRESS on a manual run", result.Warnings)
+	}
+}
+
+func TestRunManualSkipped(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	window := Window{Start: now.Add(-2 * time.Hour), End: now.Add(-time.Hour)}
+	fake := &scriptedFetcher{}
+	runner, database := newRunner(t, fake)
+	runID := newRunID(t, database)
+	connection := holdAdvisoryLock(t, database, advisoryLockStatement, testPipelineID)
+	defer releaseAdvisoryLock(t, connection, advisoryUnlockStatement, testPipelineID)
+
+	result, err := runner.Run(context.Background(), testPipelineID, RunOptions{RunID: runID, Window: &window})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Status != StatusSkipped {
+		t.Errorf("Status = %q, want SKIPPED", result.Status)
+	}
+	if result.RunID != runID {
+		t.Errorf("RunID = %q, want the preassigned %q", result.RunID, runID)
+	}
+	if result.Trigger != TriggerManual {
+		t.Errorf("result trigger = %q, want MANUAL", result.Trigger)
+	}
+	if fake.calls != 0 {
+		t.Errorf("fetch calls = %d, want 0", fake.calls)
+	}
+	row := loadRunRow(t, database, runID)
+	if row.ID != runID || row.Trigger != string(TriggerManual) {
+		t.Errorf("row id/trigger = %q/%q, want %q/MANUAL", row.ID, row.Trigger, runID)
+	}
+	if trigger := loadRunTrigger(t, database, runID); trigger != string(TriggerManual) {
+		t.Errorf("stored trigger = %q, want MANUAL", trigger)
+	}
+}
+
+func TestRunManualCanceled(t *testing.T) {
+	tests := []struct {
+		name       string
+		cause      error
+		wantStatus RunStatus
+		wantError  string
+	}{
+		{
+			name:       "server shutdown",
+			cause:      ErrServerShutdown,
+			wantStatus: StatusFailed,
+			wantError:  "interrupted by server shutdown",
+		},
+		{
+			name:       "plain cancel",
+			wantStatus: StatusCanceled,
+			wantError:  "run canceled",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			window := Window{Start: now.Add(-2 * time.Hour), End: now.Add(-time.Hour)}
+			fake := &scriptedFetcher{block: true, started: make(chan struct{})}
+			runner, database := newRunner(t, fake)
+			fetchWatermark := now.Add(-30 * time.Minute)
+			registerDatasetWithWatermark(t, database, fetchWatermark)
+			setDatasetWatermarks(t, database, fetchWatermark, now.Add(-40*time.Minute))
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			go func() {
+				<-fake.started
+				cancel(test.cause)
+			}()
+			runID := newRunID(t, database)
+
+			result, err := runner.Run(ctx, testPipelineID, RunOptions{RunID: runID, Window: &window})
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if result.Status != test.wantStatus {
+				t.Errorf("Status = %q, want %q (not RUNNING, not %q)", result.Status, test.wantStatus, StatusCanceled)
+			}
+			if result.Error != test.wantError {
+				t.Errorf("Error = %q, want %q", result.Error, test.wantError)
+			}
+			row := loadRunRow(t, database, runID)
+			if row.Status != string(test.wantStatus) || row.FinishedAt == nil {
+				t.Errorf("row status/finished = %q/%v, want %q with a finish time", row.Status, row.FinishedAt, test.wantStatus)
+			}
+			if row.Error == nil || *row.Error != test.wantError {
+				t.Errorf("row error = %v, want %q", row.Error, test.wantError)
+			}
+			if got := datasetWatermarks(t, database).FetchWatermark; !got.Equal(fetchWatermark) {
+				t.Errorf("fetch watermark = %s, want the unchanged %s", got, fetchWatermark)
+			}
+		})
+	}
+}
+
 func TestRunUnknownPipeline(t *testing.T) {
 	fake := &scriptedFetcher{}
 	runner, database := newRunner(t, fake)
 
-	_, err := runner.Run(context.Background(), "missing")
-	if err == nil || !strings.Contains(err.Error(), `unknown pipeline "missing"`) {
-		t.Fatalf("Run() error = %v, want an unknown pipeline error", err)
+	_, err := runner.Run(context.Background(), "missing", RunOptions{})
+	if err == nil || !errors.Is(err, ErrUnknownPipeline) {
+		t.Fatalf("Run() error = %v, want ErrUnknownPipeline", err)
+	}
+	if !strings.Contains(err.Error(), `unknown pipeline "missing"`) {
+		t.Fatalf("Run() error = %v, want it to keep the unknown pipeline message", err)
 	}
 	if count := countRunRows(t, database); count != 0 {
 		t.Errorf("run rows = %d, want 0", count)
@@ -1143,7 +1433,7 @@ func TestRunRequiredVariable(t *testing.T) {
 		files.Pipelines[0].Fetchers[0].Inputs["user"] = config.Input{Variable: "user"}
 	})
 
-	_, err := runner.Run(context.Background(), testPipelineID)
+	_, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err == nil || !strings.Contains(err.Error(), `required variable "user" is not set`) {
 		t.Fatalf("Run() error = %v, want the missing required variable", err)
 	}

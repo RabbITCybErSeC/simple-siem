@@ -238,7 +238,7 @@ func runPipeline(ctx context.Context, args []string, getenv func(string) string,
 		},
 		Logger: logger,
 	}
-	result, err := runner.Run(ctx, pipelineID)
+	result, err := runner.Run(ctx, pipelineID, pipeline.RunOptions{})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
 		return 1

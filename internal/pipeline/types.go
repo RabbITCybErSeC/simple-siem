@@ -4,8 +4,11 @@
 package pipeline
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
@@ -30,6 +33,7 @@ type Runner struct {
 type RunResult struct {
 	RunID              string
 	Status             RunStatus
+	Trigger            Trigger
 	WindowStart        time.Time
 	WindowEnd          time.Time
 	RecordsRead        int
@@ -55,12 +59,82 @@ const (
 	StatusSkipped  RunStatus = "SKIPPED"
 )
 
+// Trigger says what chose a run's window.
+type Trigger string
+
+const (
+	TriggerScheduled Trigger = "SCHEDULED"
+	TriggerManual    Trigger = "MANUAL"
+)
+
+// Window is a half-open fetch-time range [Start, End).
+type Window struct {
+	Start time.Time
+	End   time.Time
+}
+
+// RunOptions: the zero value is today's scheduled run.
+type RunOptions struct {
+	RunID  string  // optional preassigned run id (a uuidv7 from the database)
+	Window *Window // explicit window: a manual backfill run
+}
+
+var (
+	ErrUnknownPipeline = errors.New("unknown pipeline")
+	ErrRunInProgress   = errors.New("a manual run of this pipeline is in progress")
+	ErrServerShutdown  = errors.New("interrupted by server shutdown")
+)
+
+// WindowError is a manual window the pipeline cannot run; Message is safe to
+// return to the client.
+type WindowError struct {
+	Message string
+}
+
+func (failure WindowError) Error() string {
+	return failure.Message
+}
+
+// RunSummary is the newest run of a pipeline, for GET /pipelines.
+type RunSummary struct {
+	ID             string
+	Status         RunStatus
+	Trigger        Trigger
+	RecordsWritten int
+	StartedAt      time.Time
+	FinishedAt     *time.Time
+}
+
+// lastRunRow is one row of the newest-run probe.
+type lastRunRow struct {
+	ID             string     `gorm:"column:id"`
+	PipelineID     string     `gorm:"column:pipeline_id"`
+	Status         string     `gorm:"column:status"`
+	Trigger        string     `gorm:"column:trigger"`
+	RecordsWritten int        `gorm:"column:records_written"`
+	StartedAt      time.Time  `gorm:"column:started_at"`
+	FinishedAt     *time.Time `gorm:"column:finished_at"`
+}
+
+// ManualRuns starts manual backfill runs in the background and owns their
+// lifetime: one per pipeline across replicas, canceled only by Shutdown.
+type ManualRuns struct {
+	Runner *Runner
+
+	runContext context.Context
+	cancel     context.CancelCauseFunc
+	waiter     sync.WaitGroup
+	mutex      sync.Mutex
+	shutdown   bool
+}
+
 // runRow is one pipeline_runs row.
 type runRow struct {
 	ID                 string          `gorm:"column:id;default:uuidv7()"`
 	PipelineID         string          `gorm:"column:pipeline_id"`
 	Dataset            string          `gorm:"column:dataset"`
 	Status             string          `gorm:"column:status"`
+	Trigger            string          `gorm:"column:trigger;default:SCHEDULED"`
 	WindowStart        *time.Time      `gorm:"column:window_start"`
 	WindowEnd          *time.Time      `gorm:"column:window_end"`
 	GapStart           *time.Time      `gorm:"column:gap_start"`
