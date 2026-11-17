@@ -490,3 +490,44 @@ func Status(tx *gorm.DB, detectionID string) (RuntimeStatus, error) {
 	}
 	return RuntimeStatus(runtime.Status), nil
 }
+
+// Close locks the given alerts in id order and moves the OPEN ones to
+// CLOSED, in the caller's transaction. It returns the ids it changed, in id
+// order; a CLOSED or unknown id is skipped. It writes no audit event: an
+// alert closes only through its case, whose close event records it.
+func Close(tx *gorm.DB, alertIDs []string) ([]string, error) {
+	if len(alertIDs) == 0 {
+		return nil, nil
+	}
+
+	var rows []struct {
+		ID     string `gorm:"column:id"`
+		Status string `gorm:"column:status"`
+	}
+	err := tx.Raw(`
+		SELECT id::text AS id, status
+		FROM alerts
+		WHERE id IN ?
+		ORDER BY id
+		FOR UPDATE`, alertIDs).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("close alerts: %w", err)
+	}
+
+	openIDs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if row.Status == "OPEN" {
+			openIDs = append(openIDs, row.ID)
+		}
+	}
+	if len(openIDs) == 0 {
+		return nil, nil
+	}
+	if err := tx.Exec(
+		"UPDATE alerts SET status = 'CLOSED', updated_at = now(), version = version + 1 WHERE id IN ?",
+		openIDs,
+	).Error; err != nil {
+		return nil, fmt.Errorf("close alerts: %w", err)
+	}
+	return openIDs, nil
+}

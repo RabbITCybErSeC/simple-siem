@@ -245,9 +245,18 @@ func requirePermission(service *auth.Service, logger *slog.Logger, permissions .
 
 // denyPermission audits and answers one refused permission check. The route
 // middleware and the handler-level checks share it so every refusal has the
-// same body and audit event. The client can cancel its request; the denial
-// must still be recorded, but not indefinitely.
+// same body and audit event.
 func denyPermission(c *gin.Context, service *auth.Service, logger *slog.Logger, actor auth.Actor, permissions ...string) {
+	recordPermissionDenial(c, service, logger, actor, permissions...)
+	c.Header("Cache-Control", "no-store")
+	c.AbortWithStatusJSON(http.StatusForbidden, errorResponse{
+		Error: errorDetail{Code: codeForbidden, Message: "permission denied"},
+	})
+}
+
+// recordPermissionDenial audits one refused permission check. The client can
+// cancel its request; the denial must still be recorded, but not indefinitely.
+func recordPermissionDenial(c *gin.Context, service *auth.Service, logger *slog.Logger, actor auth.Actor, permissions ...string) {
 	denialContext, cancel := context.WithTimeout(
 		context.WithoutCancel(c.Request.Context()), permissionDenialTimeout,
 	)
@@ -262,10 +271,6 @@ func denyPermission(c *gin.Context, service *auth.Service, logger *slog.Logger, 
 			"error", err,
 		)
 	}
-	c.Header("Cache-Control", "no-store")
-	c.AbortWithStatusJSON(http.StatusForbidden, errorResponse{
-		Error: errorDetail{Code: codeForbidden, Message: "permission denied"},
-	})
 }
 
 // internalError keeps database and configuration details out of responses while

@@ -123,13 +123,14 @@ func TestAlertCreatedOpensCase(t *testing.T) {
 	}
 
 	want := map[string]any{
-		"caseId":      stored.ID,
-		"caseNumber":  float64(stored.CaseNumber),
-		"title":       "Brute force",
-		"severity":    string(alerts.SeverityHigh),
-		"detectionId": "brute-force",
-		"alertId":     alertID,
-		"link":        testPublicURL + "/cases/" + strconv.FormatInt(stored.CaseNumber, 10),
+		"caseId":         stored.ID,
+		"caseNumber":     float64(stored.CaseNumber),
+		"title":          "Brute force",
+		"severity":       string(alerts.SeverityHigh),
+		"detectionId":    "brute-force",
+		"alertId":        alertID,
+		"link":           testPublicURL + "/cases/" + strconv.FormatInt(stored.CaseNumber, 10),
+		"previousCaseId": nil,
 	}
 	if payload := decodeObject(t, event.Payload); !reflect.DeepEqual(payload, want) {
 		t.Errorf("case.created payload = %v, want %v", payload, want)
@@ -305,6 +306,180 @@ func TestAlertCreatedSkipsOnCallUsersWhoCannotTakeTheCase(t *testing.T) {
 	}
 }
 
+func TestRecurrenceInheritsAssignee(t *testing.T) {
+	service, db := newTestService(t, 50)
+	alice := createUser(t, db, "alice@example.com", "ANALYST")
+	createUser(t, db, "bob@example.com", "ANALYST")
+	if err := db.Exec("UPDATE users SET on_call = false WHERE id = ?", alice).Error; err != nil {
+		t.Fatalf("take Alice off call: %v", err)
+	}
+	closedCase, closedAlert := closedCaseWithAlert(t, db, caseFixture{
+		Title: "Closed", AssigneeID: &alice,
+	})
+	rotationBefore := loadRotation(t, db)
+
+	_, _, recurrence := runRecurrence(t, service, db, closedAlert, "brute-force", "Recurrence")
+
+	if recurrence.Status != StatusOpen {
+		t.Errorf("recurrence status = %q, want %q", recurrence.Status, StatusOpen)
+	}
+	if recurrence.AssigneeUserID == nil || *recurrence.AssigneeUserID != alice {
+		t.Errorf("recurrence assignee = %v, want Alice %q", recurrence.AssigneeUserID, alice)
+	}
+	if recurrence.PreviousCaseID == nil || *recurrence.PreviousCaseID != closedCase.ID {
+		t.Errorf("recurrence previous case = %v, want %q", recurrence.PreviousCaseID, closedCase.ID)
+	}
+	if !reflect.DeepEqual(loadRotation(t, db), rotationBefore) {
+		t.Errorf("on-call rotation moved for an inherited assignee")
+	}
+
+	assignedOutbox := outboxEventsOfType(t, db, outbox.TypeCaseAssigned)
+	if len(assignedOutbox) != 1 {
+		t.Fatalf("outbox has %d case.assigned rows, want 1", len(assignedOutbox))
+	}
+	wantPayload := map[string]any{
+		"caseId":         recurrence.ID,
+		"caseNumber":     float64(recurrence.CaseNumber),
+		"assigneeId":     alice,
+		"onCall":         false,
+		"recurrence":     true,
+		"previousCaseId": closedCase.ID,
+		"link":           testPublicURL + "/cases/" + strconv.FormatInt(recurrence.CaseNumber, 10),
+	}
+	if payload := decodeObject(t, assignedOutbox[0].Payload); !reflect.DeepEqual(payload, wantPayload) {
+		t.Errorf("case.assigned payload = %v, want %v", payload, wantPayload)
+	}
+
+	createdOutbox := outboxEventsOfType(t, db, outbox.TypeCaseCreated)
+	if len(createdOutbox) != 1 {
+		t.Fatalf("outbox has %d case.created rows, want 1", len(createdOutbox))
+	}
+	if payload := decodeObject(t, createdOutbox[0].Payload); payload["previousCaseId"] != closedCase.ID {
+		t.Errorf("case.created previousCaseId = %v, want %q", payload["previousCaseId"], closedCase.ID)
+	}
+
+	audits, _, err := audit.List(context.Background(), db,
+		audit.Filter{TargetType: "CASE", TargetID: recurrence.ID}, 1, 100)
+	if err != nil {
+		t.Fatalf("read recurrence audit events: %v", err)
+	}
+	linked, ok := findAuditEvent(audits, eventCaseRecurrenceLinked)
+	if !ok {
+		t.Fatalf("no %s audit event", eventCaseRecurrenceLinked)
+	}
+	expectSystemCaseEvent(t, linked, "link_recurrence")
+	if want := map[string]any{"previousCaseId": closedCase.ID}; !reflect.DeepEqual(linked.Changes, want) {
+		t.Errorf("recurrence_linked changes = %v, want %v", linked.Changes, want)
+	}
+	assigned, ok := findAuditEvent(audits, eventCaseAssigned)
+	if !ok {
+		t.Fatalf("no inherited %s audit event", eventCaseAssigned)
+	}
+	if want := map[string]any{"assigneeId": alice, "recurrence": true}; !reflect.DeepEqual(assigned.Changes, want) {
+		t.Errorf("assigned changes = %v, want %v", assigned.Changes, want)
+	}
+}
+
+func TestRecurrenceFallsBackToOnCall(t *testing.T) {
+	service, db := newTestService(t, 50)
+	alice := createUser(t, db, "alice@example.com", "ANALYST")
+	bob := createUser(t, db, "bob@example.com", "ANALYST")
+	if err := db.Exec("UPDATE users SET status = 'DISABLED' WHERE id = ?", alice).Error; err != nil {
+		t.Fatalf("disable Alice: %v", err)
+	}
+	closedCase, closedAlert := closedCaseWithAlert(t, db, caseFixture{
+		Title: "Closed", AssigneeID: &alice,
+	})
+
+	_, _, recurrence := runRecurrence(t, service, db, closedAlert, "brute-force", "Recurrence")
+
+	if recurrence.AssigneeUserID == nil || *recurrence.AssigneeUserID != bob {
+		t.Errorf("recurrence assignee = %v, want Bob %q through on-call", recurrence.AssigneeUserID, bob)
+	}
+	if recurrence.PreviousCaseID == nil || *recurrence.PreviousCaseID != closedCase.ID {
+		t.Errorf("recurrence previous case = %v, want %q", recurrence.PreviousCaseID, closedCase.ID)
+	}
+	if rotation := loadRotation(t, db); rotation == nil || *rotation != bob {
+		t.Errorf("rotation last user = %v, want %q", rotation, bob)
+	}
+}
+
+func TestRecurrenceUnassignedWithoutOnCall(t *testing.T) {
+	service, db := newTestService(t, 50)
+	closedCase, closedAlert := closedCaseWithAlert(t, db, caseFixture{Title: "Closed"})
+
+	_, _, recurrence := runRecurrence(t, service, db, closedAlert, "brute-force", "Recurrence")
+
+	if recurrence.AssigneeUserID != nil {
+		t.Errorf("recurrence assignee = %q, want none", *recurrence.AssigneeUserID)
+	}
+	if recurrence.PreviousCaseID == nil || *recurrence.PreviousCaseID != closedCase.ID {
+		t.Errorf("recurrence previous case = %v, want %q", recurrence.PreviousCaseID, closedCase.ID)
+	}
+	if events := outboxEventsOfType(t, db, outbox.TypeCaseAssigned); len(events) != 0 {
+		t.Errorf("outbox has %d case.assigned rows, want 0", len(events))
+	}
+}
+
+func TestSplitDoesNotLinkCase(t *testing.T) {
+	service, db := newTestService(t, 50)
+	bob := createUser(t, db, "bob@example.com", "ANALYST")
+	openCase := insertCase(t, db, caseFixture{Title: "Open"})
+	previousAlert := insertAlertRecord(t, db, alertFixture{
+		DetectionID: "brute-force", Summary: "Split alert", Status: "OPEN",
+	})
+	linkCaseAlert(t, db, openCase.ID, previousAlert)
+
+	_, _, split := runRecurrence(t, service, db, previousAlert, "brute-force", "Split")
+
+	if split.PreviousCaseID != nil {
+		t.Errorf("split previous case = %q, want none", *split.PreviousCaseID)
+	}
+	if split.AssigneeUserID == nil || *split.AssigneeUserID != bob {
+		t.Errorf("split assignee = %v, want Bob %q through the rotation", split.AssigneeUserID, bob)
+	}
+	audits, _, err := audit.List(context.Background(), db,
+		audit.Filter{TargetType: "CASE", TargetID: split.ID}, 1, 100)
+	if err != nil {
+		t.Fatalf("read split audit events: %v", err)
+	}
+	if _, ok := findAuditEvent(audits, eventCaseRecurrenceLinked); ok {
+		t.Errorf("split wrote a %s audit event", eventCaseRecurrenceLinked)
+	}
+}
+
+func TestRecurrenceCountsTowardGuardrail(t *testing.T) {
+	service, db := newTestService(t, 1)
+	openAlertCase(t, service, db, "noisy", "First")
+	_, closedAlert := closedCaseWithAlert(t, db, caseFixture{Title: "Closed", DetectionID: "noisy"})
+
+	outcome, _, recurrence := runRecurrence(t, service, db, closedAlert, "noisy", "Recurrence")
+
+	if !outcome.GuardrailTripped {
+		t.Errorf("recurrence did not trip the guardrail")
+	}
+	if recurrence.PreviousCaseID == nil || *recurrence.PreviousCaseID == "" {
+		t.Errorf("recurrence previous case = %v, want the closed case", recurrence.PreviousCaseID)
+	}
+}
+
+func TestRecurrenceFromAlertWithoutCase(t *testing.T) {
+	service, db := newTestService(t, 50)
+	bob := createUser(t, db, "bob@example.com", "ANALYST")
+	previousAlert := insertAlertRecord(t, db, alertFixture{
+		DetectionID: "brute-force", Summary: "Orphan alert", Status: "CLOSED",
+	})
+
+	_, _, recurrence := runRecurrence(t, service, db, previousAlert, "brute-force", "Orphan recurrence")
+
+	if recurrence.PreviousCaseID != nil {
+		t.Errorf("recurrence previous case = %q, want none", *recurrence.PreviousCaseID)
+	}
+	if recurrence.AssigneeUserID == nil || *recurrence.AssigneeUserID != bob {
+		t.Errorf("recurrence assignee = %v, want Bob %q through the rotation", recurrence.AssigneeUserID, bob)
+	}
+}
+
 func TestOnCallRotationIsSerialized(t *testing.T) {
 	service, db := newTestService(t, 50)
 	firstUser := createUser(t, db, "first@example.com", "ANALYST")
@@ -446,8 +621,11 @@ func TestEvidenceAddedMovesLastEventForward(t *testing.T) {
 	if !after.LastEventAt.Equal(later) {
 		t.Errorf("case last event = %v, want %v", after.LastEventAt, later)
 	}
-	if after.Version != before.Version+1 {
-		t.Errorf("case version = %d, want %d", after.Version, before.Version+1)
+	if after.Version != before.Version {
+		t.Errorf("case version = %d, want %d unchanged", after.Version, before.Version)
+	}
+	if !after.LastActivityAt.After(before.LastActivityAt) {
+		t.Errorf("case last activity = %v, want later than %v", after.LastActivityAt, before.LastActivityAt)
 	}
 
 	events := outboxEventsOfType(t, db, outbox.TypeCaseEvidenceAdded)
@@ -476,8 +654,50 @@ func TestEvidenceAddedKeepsLastEventWhenEvidenceIsOlder(t *testing.T) {
 	if !after.LastEventAt.Equal(before.LastEventAt) {
 		t.Errorf("case last event moved back to %v, want it to stay at %v", after.LastEventAt, before.LastEventAt)
 	}
-	if after.Version != before.Version+1 {
-		t.Errorf("case version = %d, want %d", after.Version, before.Version+1)
+	if after.Version != before.Version {
+		t.Errorf("case version = %d, want %d unchanged", after.Version, before.Version)
+	}
+	if !after.LastActivityAt.After(before.LastActivityAt) {
+		t.Errorf("case last activity = %v, want later than %v", after.LastActivityAt, before.LastActivityAt)
+	}
+}
+
+func TestEvidenceAddedActivityMovesForwardInLongRun(t *testing.T) {
+	service, db := newTestService(t, 50)
+	_, alertID, opened := openAlertCase(t, service, db, "brute-force", "Brute force")
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+
+	run := db.Begin()
+	if run.Error != nil {
+		t.Fatalf("begin the long run: %v", run.Error)
+	}
+	defer run.Rollback()
+	var runClock time.Time
+	if err := run.Raw("SELECT now()").Scan(&runClock).Error; err != nil {
+		t.Fatalf("fix the run's clock: %v", err)
+	}
+
+	assigned, err := service.Assign(context.Background(), Actor{
+		UserID: analyst, SessionID: testSessionID,
+	}, opened.ID, &analyst, opened.Version)
+	if err != nil {
+		t.Fatalf("assign during the run: %v", err)
+	}
+
+	if err := service.EvidenceAdded(context.Background(), run, alertID, testLastEventAt.Add(time.Hour), 1); err != nil {
+		t.Fatalf("EvidenceAdded in the long run: %v", err)
+	}
+	if err := run.Commit().Error; err != nil {
+		t.Fatalf("commit the long run: %v", err)
+	}
+
+	after := loadCaseForAlert(t, db, alertID)
+	if !after.LastActivityAt.After(assigned.LastActivityAt) {
+		t.Errorf("case last activity = %v, want later than the assign's %v (run clock %v)",
+			after.LastActivityAt, assigned.LastActivityAt, runClock)
+	}
+	if after.Version != assigned.Version {
+		t.Errorf("case version = %d, want the assign's %d", after.Version, assigned.Version)
 	}
 }
 
@@ -528,7 +748,10 @@ func TestEvidenceAddedMovesFirstEventBack(t *testing.T) {
 func TestEvidenceAddedChangesNothingForClosedCase(t *testing.T) {
 	service, db := newTestService(t, 50)
 	_, alertID, before := openAlertCase(t, service, db, "brute-force", "Brute force")
-	if err := db.Exec("UPDATE cases SET status = ? WHERE id = ?", StatusClosed, before.ID).Error; err != nil {
+	if err := db.Exec(
+		"UPDATE cases SET status = ?, outcome = ?, closure_reason = ?, closed_at = now() WHERE id = ?",
+		StatusClosed, OutcomeAccepted, ClosureReasonOther, before.ID,
+	).Error; err != nil {
 		t.Fatalf("close case: %v", err)
 	}
 	eventsBefore := countRows(t, db, "event_outbox WHERE type = 'case.evidence_added'")
@@ -611,6 +834,37 @@ func runAlertCreated(t *testing.T, service *Service, db *gorm.DB, alert alerts.N
 	return outcome
 }
 
+// closedCaseWithAlert seeds the closed case and alert a recurrence links to.
+func closedCaseWithAlert(t *testing.T, db *gorm.DB, fixture caseFixture) (caseRow, string) {
+	t.Helper()
+	fixture.Status = StatusClosed
+	if fixture.Title == "" {
+		fixture.Title = "Closed case"
+	}
+	if fixture.DetectionID == "" {
+		fixture.DetectionID = "det-closed"
+	}
+	closedCase := insertCase(t, db, fixture)
+	closedAlert := insertAlertRecord(t, db, alertFixture{
+		DetectionID: fixture.DetectionID, Summary: fixture.Title, Status: StatusClosed,
+	})
+	linkCaseAlert(t, db, closedCase.ID, closedAlert)
+	return closedCase, closedAlert
+}
+
+// runRecurrence opens the alert that follows previousAlertID and returns its
+// outcome and case.
+func runRecurrence(t *testing.T, service *Service, db *gorm.DB, previousAlertID, detectionID, title string) (alerts.CaseOutcome, string, caseRow) {
+	t.Helper()
+	alertID := insertAlertRecord(t, db, alertFixture{
+		DetectionID: detectionID, Summary: title, Status: "OPEN",
+	})
+	recurrence := newAlert(alertID, detectionID, title)
+	recurrence.PreviousAlertID = &previousAlertID
+	outcome := runAlertCreated(t, service, db, recurrence)
+	return outcome, alertID, loadCaseForAlert(t, db, alertID)
+}
+
 func runEvidenceAdded(t *testing.T, service *Service, db *gorm.DB, alertID string, lastEventAt time.Time, added int) {
 	t.Helper()
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -627,7 +881,8 @@ func loadCaseForAlert(t *testing.T, db *gorm.DB, alertID string) caseRow {
 	err := db.Raw(`
 		SELECT cases.id::text AS id, cases.case_number, cases.title, cases.status,
 		       cases.severity, cases.detection_id, cases.assignee_user_id::text AS assignee_user_id,
-		       cases.first_event_at, cases.last_event_at, cases.version
+		       cases.first_event_at, cases.last_event_at, cases.last_activity_at,
+		       cases.previous_case_id::text AS previous_case_id, cases.version
 		FROM cases
 		JOIN case_alerts ON case_alerts.case_id = cases.id
 		WHERE case_alerts.alert_id = ?`, alertID).Scan(&stored).Error
@@ -803,6 +1058,17 @@ func insertCase(t *testing.T, db *gorm.DB, fixture caseFixture) caseRow {
 	}
 	if fixture.CreatedAt.IsZero() {
 		fixture.CreatedAt = testNow
+	}
+	if fixture.Status == StatusClosed {
+		if fixture.Outcome == nil {
+			fixture.Outcome = stringPointer(OutcomeAccepted)
+		}
+		if fixture.ClosureReason == nil {
+			fixture.ClosureReason = stringPointer(ClosureReasonOther)
+		}
+		if fixture.ClosedAt == nil {
+			fixture.ClosedAt = timePointer(testNow)
+		}
 	}
 
 	var stored caseRow
@@ -1851,6 +2117,74 @@ func TestTimelineEvidenceUDM(t *testing.T) {
 	}
 }
 
+func TestTimelineRedactsUDM(t *testing.T) {
+	service, db := newTestService(t, 50)
+	_, alertID, detail := openAlertCase(t, service, db, "brute-force", "Redaction")
+	createTestDataset(t, db, "aaa_logs")
+	eventTime := testNow.Add(-time.Hour)
+	hash := insertEvidence(t, db, alertID, "evt-secret", eventTime)
+	insertDatasetEvent(t, db, "aaa_logs", eventTime, hash,
+		`{"additional":{"api_key":"s1","private-key":"s2","user":"u1"},`+
+			`"network":{"http":{"Authorization":"Bearer s3"}}}`)
+
+	entries := timelineAll(t, service, detail.ID, KindEvidence, 50)
+	if len(entries) != 1 {
+		t.Fatalf("evidence entries = %d, want 1", len(entries))
+	}
+	var udm map[string]any
+	if err := json.Unmarshal(entries[0].UDM, &udm); err != nil {
+		t.Fatalf("decode redacted UDM: %v", err)
+	}
+	additional, ok := udm["additional"].(map[string]any)
+	if !ok {
+		t.Fatalf("UDM additional = %T, want an object", udm["additional"])
+	}
+	if additional["api_key"] != "[REDACTED]" || additional["private-key"] != "[REDACTED]" {
+		t.Errorf("UDM additional = %v, want both secrets redacted", additional)
+	}
+	if additional["user"] != "u1" {
+		t.Errorf("UDM additional.user = %v, want u1", additional["user"])
+	}
+	network, ok := udm["network"].(map[string]any)
+	if !ok {
+		t.Fatalf("UDM network = %T, want an object", udm["network"])
+	}
+	httpFields, ok := network["http"].(map[string]any)
+	if !ok {
+		t.Fatalf("UDM network.http = %T, want an object", network["http"])
+	}
+	if httpFields["Authorization"] != "[REDACTED]" {
+		t.Errorf("UDM network.http.Authorization = %v, want redacted", httpFields["Authorization"])
+	}
+
+	encoded, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatalf("encode evidence page: %v", err)
+	}
+	for _, secret := range []string{"s1", "s2", "s3"} {
+		if strings.Contains(string(encoded), secret) {
+			t.Errorf("evidence page contains the secret %q: %s", secret, encoded)
+		}
+	}
+}
+
+func TestTimelineNonObjectUDMIsNull(t *testing.T) {
+	service, db := newTestService(t, 50)
+	_, alertID, detail := openAlertCase(t, service, db, "brute-force", "Non-object")
+	createTestDataset(t, db, "aaa_logs")
+	eventTime := testNow.Add(-time.Hour)
+	hash := insertEvidence(t, db, alertID, "evt-array", eventTime)
+	insertDatasetEvent(t, db, "aaa_logs", eventTime, hash, `[1,2]`)
+
+	entries := timelineAll(t, service, detail.ID, KindEvidence, 50)
+	if len(entries) != 1 {
+		t.Fatalf("evidence entries = %d, want 1", len(entries))
+	}
+	if string(entries[0].UDM) != "null" {
+		t.Errorf("non-object UDM = %s, want null", entries[0].UDM)
+	}
+}
+
 func TestTimelineActivityOnly(t *testing.T) {
 	service, db := newTestService(t, 50)
 	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
@@ -1938,6 +2272,70 @@ func TestTimelineActivityDetailsFromAllowlist(t *testing.T) {
 	if entries[1].Action != "STATUS_CHANGED" || len(changed) != 2 ||
 		changed["from"] != StatusOpen || changed["to"] != StatusInProgress {
 		t.Errorf("STATUS_CHANGED details = %v, want only from and to", changed)
+	}
+}
+
+func TestTimelineRecurrenceLinked(t *testing.T) {
+	service, db := newTestService(t, 50)
+	closedCase, closedAlert := closedCaseWithAlert(t, db, caseFixture{Title: "Closed"})
+	_, _, recurrence := runRecurrence(t, service, db, closedAlert, "brute-force", "Recurrence")
+
+	entries := timelineAll(t, service, recurrence.ID, KindActivity, 50)
+	var linked TimelineEntry
+	found := false
+	for _, entry := range entries {
+		if entry.Action == "RECURRENCE_LINKED" {
+			linked, found = entry, true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("no RECURRENCE_LINKED entry in %+v", entries)
+	}
+	if string(linked.Actor) != "null" {
+		t.Errorf("RECURRENCE_LINKED actor = %s, want null", linked.Actor)
+	}
+	want := map[string]any{
+		"caseId":     closedCase.ID,
+		"caseNumber": float64(closedCase.CaseNumber),
+	}
+	if details := entryDetails(t, linked); !reflect.DeepEqual(details, want) {
+		t.Errorf("RECURRENCE_LINKED details = %v, want %v", details, want)
+	}
+}
+
+func TestTimelineClosedAction(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	closedAt := testNow
+	detail := insertCase(t, db, caseFixture{
+		Title: "Closed", Status: StatusClosed, Outcome: stringPointer(OutcomeAccepted),
+		ClosureReason: stringPointer(ClosureReasonOther), ClosedAt: &closedAt, ClosedBy: &analyst,
+	})
+	insertCaseAudit(t, db, detail.ID, "simple_siem.case.closed", "USER", &analyst, testNow,
+		map[string]any{
+			"from": StatusInProgress, "to": StatusClosed, "outcome": OutcomeAccepted,
+			"closureReason": ClosureReasonOther, "alertCount": 1, "extra": "x",
+		})
+
+	entries := timelineAll(t, service, detail.ID, KindActivity, 50)
+	if len(entries) != 1 {
+		t.Fatalf("activity entries = %d, want 1", len(entries))
+	}
+	entry := entries[0]
+	if entry.Action != "CLOSED" {
+		t.Errorf("action = %q, want CLOSED", entry.Action)
+	}
+	var actor CaseAssignee
+	if err := json.Unmarshal(entry.Actor, &actor); err != nil {
+		t.Fatalf("decode CLOSED actor: %v", err)
+	}
+	if actor.ID != analyst {
+		t.Errorf("CLOSED actor = %+v, want %q", actor, analyst)
+	}
+	want := map[string]any{"outcome": OutcomeAccepted, "closureReason": ClosureReasonOther}
+	if details := entryDetails(t, entry); !reflect.DeepEqual(details, want) {
+		t.Errorf("CLOSED details = %v, want %v", details, want)
 	}
 }
 
@@ -2676,16 +3074,18 @@ func TestHistogramRequiresRange(t *testing.T) {
 func insertBulkCases(t *testing.T, db *gorm.DB, count int, status string, lastEventAt time.Time) {
 	t.Helper()
 	err := db.Exec(`
-		INSERT INTO cases (title, status, severity, detection_id, first_event_at,
-		                   last_event_at, closed_at, created_at)
+		INSERT INTO cases (title, status, severity, detection_id, outcome, closure_reason,
+		                   first_event_at, last_event_at, closed_at, created_at)
 		SELECT 'Bulk ' || series, ?, 'HIGH', 'bulk',
+		       CASE WHEN ? = 'CLOSED' THEN 'ACCEPTED' END,
+		       CASE WHEN ? = 'CLOSED' THEN 'OTHER' END,
 		       ?::timestamptz - make_interval(mins => series::int),
 		       ?::timestamptz - make_interval(mins => series::int),
 		       CASE WHEN ? = 'CLOSED'
 		            THEN ?::timestamptz - make_interval(mins => series::int) END,
 		       ?::timestamptz - make_interval(mins => series::int)
 		FROM generate_series(1, ?) AS series`,
-		status, lastEventAt, lastEventAt, status, lastEventAt, lastEventAt, count).Error
+		status, status, status, lastEventAt, lastEventAt, status, lastEventAt, lastEventAt, count).Error
 	if err != nil {
 		t.Fatalf("insert %d %s cases: %v", count, status, err)
 	}
@@ -2734,8 +3134,12 @@ func TestAlertWriterOpensAndMovesCase(t *testing.T) {
 	if !moved.LastEventAt.Equal(laterEventAt) {
 		t.Errorf("case last event after the retrigger = %v, want %v", moved.LastEventAt, laterEventAt)
 	}
-	if moved.Version <= opened.Version {
-		t.Errorf("case version = %d after a retrigger, want more than %d", moved.Version, opened.Version)
+	if moved.Version != opened.Version {
+		t.Errorf("case version = %d after a retrigger, want %d unchanged", moved.Version, opened.Version)
+	}
+	if !moved.LastActivityAt.After(opened.LastActivityAt) {
+		t.Errorf("case last activity = %v after a retrigger, want later than %v",
+			moved.LastActivityAt, opened.LastActivityAt)
 	}
 }
 
