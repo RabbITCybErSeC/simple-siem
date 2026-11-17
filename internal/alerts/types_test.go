@@ -279,7 +279,7 @@ func newAlertRow(detectionID, identityHash string) alertRow {
 
 func insertRun(t *testing.T, db *gorm.DB, detectionID string) string {
 	t.Helper()
-	runID, err := insertRunRow(db, detectionID, "")
+	runID, err := insertRunRow(db, detectionID, "", testEventTime)
 	if err != nil {
 		t.Fatalf("insert detection run: %v", err)
 	}
@@ -287,16 +287,16 @@ func insertRun(t *testing.T, db *gorm.DB, detectionID string) string {
 }
 
 func insertRunWithMode(db *gorm.DB, detectionID, mode string) error {
-	_, err := insertRunRow(db, detectionID, mode)
+	_, err := insertRunRow(db, detectionID, mode, testEventTime)
 	return err
 }
 
-// insertRunRow inserts one detection_runs row. An empty mode leaves the column
-// at its database default.
-func insertRunRow(db *gorm.DB, detectionID, mode string) (string, error) {
+// insertRunRow inserts one detection_runs row in the window that starts at
+// windowStart. An empty mode leaves the column at its database default.
+func insertRunRow(db *gorm.DB, detectionID, mode string, windowStart time.Time) (string, error) {
 	columns := "detection_id, detection_version, status, window_start, window_end, revision, started_at"
 	values := "?, '2026.11.14', 'OK', ?, ?, 1, ?"
-	arguments := []any{detectionID, testEventTime, testEventTime.Add(time.Hour), testEventTime}
+	arguments := []any{detectionID, windowStart, windowStart.Add(time.Hour), windowStart}
 	if mode != "" {
 		columns += ", mode"
 		values += ", ?"

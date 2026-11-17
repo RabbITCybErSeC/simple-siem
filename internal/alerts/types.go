@@ -3,6 +3,7 @@ package alerts
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
@@ -200,4 +201,195 @@ type runtimeRow struct {
 
 func (runtimeRow) TableName() string {
 	return "detection_runtime"
+}
+
+// Alert list values the reader accepts.
+const (
+	sortLastEventAtDesc = "lastEventAt:desc"
+	sortCreatedAtAsc    = "createdAt:asc"
+
+	timeFieldLastEventAt  = "lastEventAt"
+	timeFieldFirstEventAt = "firstEventAt"
+	timeFieldCreatedAt    = "createdAt"
+
+	redactedValue = "[REDACTED]"
+)
+
+// ErrAlertNotFound is returned when an alert id names no alert.
+var ErrAlertNotFound = errors.New("alert not found")
+
+// Reader serves the read-only alert routes.
+type Reader struct {
+	Database *gorm.DB
+}
+
+// ListFilter is the parsed filter of an alert list. Zero values are absent.
+// From and To are the resolved UTC times; the expressions are the raw time
+// values exactly as sent, empty when absent, and feed the cursor hash so a
+// relative range keeps paging.
+type ListFilter struct {
+	Statuses       []string
+	Severities     []string
+	DetectionIDs   []string
+	Outcomes       []string
+	Query          string
+	FromExpression string
+	ToExpression   string
+	From           *time.Time
+	To             *time.Time
+	TimeField      string // lastEventAt (default) | firstEventAt | createdAt
+	Sort           string // lastEventAt:desc (default) | createdAt:asc
+	Limit          *int
+	Cursor         string
+}
+
+// CaseReference is the case an alert belongs to.
+type CaseReference struct {
+	ID         string `json:"id"`
+	CaseNumber int64  `json:"caseNumber"`
+}
+
+// AlertSummary is one list item: the case-alerts item plus its case.
+type AlertSummary struct {
+	ID               string         `json:"id"`
+	Title            string         `json:"title"`
+	Severity         string         `json:"severity"`
+	Status           string         `json:"status"`
+	DetectionID      string         `json:"detectionId"`
+	DetectionVersion string         `json:"detectionVersion"`
+	EvidenceCount    int            `json:"evidenceCount"`
+	OccurrenceCount  int            `json:"occurrenceCount"`
+	FirstEventAt     time.Time      `json:"firstEventAt"`
+	LastEventAt      time.Time      `json:"lastEventAt"`
+	Outcome          *string        `json:"outcome"`
+	ClosureReason    *string        `json:"closureReason"`
+	Case             *CaseReference `json:"case"`
+}
+
+// AlertDetail is one alert with its identity, subject, and links.
+type AlertDetail struct {
+	AlertSummary
+	AlertIdentityHash     string             `json:"alertIdentityHash"`
+	IdentitySchemaVersion int                `json:"identitySchemaVersion"`
+	Identity              map[string]*string `json:"identity"`
+	Coalescing            bool               `json:"coalescing"`
+	Subject               udm.Event          `json:"subject"`
+	Details               map[string]string  `json:"details"`
+	LastDetectionRunID    *string            `json:"lastDetectionRunId"`
+	LinkedAlertIDs        []string           `json:"linkedAlertIds"` // never null; [] when none
+	CreatedAt             time.Time          `json:"createdAt"`
+	UpdatedAt             time.Time          `json:"updatedAt"`
+}
+
+// Occurrence is one alert occurrence.
+type Occurrence struct {
+	ID               string    `json:"id"`
+	DetectionRunID   string    `json:"detectionRunId"`
+	NewEvidenceCount int       `json:"newEvidenceCount"`
+	FirstEventAt     time.Time `json:"firstEventAt"`
+	LastEventAt      time.Time `json:"lastEventAt"`
+	ObservedAt       time.Time `json:"observedAt"`
+}
+
+// EvidenceItem is one evidence row with the UDM the dataset cache held.
+type EvidenceItem struct {
+	ID                string     `json:"id"` // "ev_" + hex(source_key_hash)
+	EventTime         time.Time  `json:"eventTime"`
+	ObservedAt        time.Time  `json:"observedAt"`
+	SourceID          string     `json:"sourceId"` // document_id
+	FetcherInstanceID string     `json:"fetcherInstanceId"`
+	SourceIndex       string     `json:"sourceIndex"`
+	Dataset           *string    `json:"dataset"` // null when the event left the cache
+	UDM               *udm.Event `json:"udm"`     // null when the event left the cache
+}
+
+// Page is one cursor page; Limit is the limit applied.
+type Page[Item any] struct {
+	Items      []Item
+	NextCursor *string
+	Limit      int
+}
+
+// alertSummaryRow is one alerts row joined with its case and disposition.
+type alertSummaryRow struct {
+	ID               string    `gorm:"column:id"`
+	Title            string    `gorm:"column:title"`
+	Severity         string    `gorm:"column:severity"`
+	Status           string    `gorm:"column:status"`
+	DetectionID      string    `gorm:"column:detection_id"`
+	DetectionVersion string    `gorm:"column:detection_version"`
+	EvidenceCount    int       `gorm:"column:evidence_count"`
+	OccurrenceCount  int       `gorm:"column:occurrence_count"`
+	FirstEventAt     time.Time `gorm:"column:first_event_at"`
+	LastEventAt      time.Time `gorm:"column:last_event_at"`
+	CreatedAt        time.Time `gorm:"column:created_at"`
+	Outcome          *string   `gorm:"column:outcome"`
+	ClosureReason    *string   `gorm:"column:closure_reason"`
+	CaseID           *string   `gorm:"column:case_id"`
+	CaseNumber       *int64    `gorm:"column:case_number"`
+}
+
+// occurrencePageRow is one alert_occurrences row of a page.
+type occurrencePageRow struct {
+	ID               string    `gorm:"column:id"`
+	DetectionRunID   string    `gorm:"column:detection_run_id"`
+	NewEvidenceCount int       `gorm:"column:new_evidence_count"`
+	FirstEventAt     time.Time `gorm:"column:first_event_at"`
+	LastEventAt      time.Time `gorm:"column:last_event_at"`
+	ObservedAt       time.Time `gorm:"column:observed_at"`
+}
+
+// evidencePageRow is one alert_evidence row of a page with its cached event.
+type evidencePageRow struct {
+	ID                string    `gorm:"column:id"`
+	EventTime         time.Time `gorm:"column:event_time"`
+	ObservedAt        time.Time `gorm:"column:observed_at"`
+	SourceID          string    `gorm:"column:source_id"`
+	FetcherInstanceID string    `gorm:"column:fetcher_instance_id"`
+	SourceIndex       string    `gorm:"column:source_index"`
+	SourceKeyHash     []byte    `gorm:"column:source_key_hash"`
+	Dataset           *string   `gorm:"column:dataset"`
+	Event             []byte    `gorm:"column:event"`
+}
+
+// alertDetailRow is one alerts row with its summary join, the newest
+// occurrence's run, and the linked alert ids.
+type alertDetailRow struct {
+	ID                    string             `gorm:"column:id"`
+	Title                 string             `gorm:"column:title"`
+	Severity              string             `gorm:"column:severity"`
+	Status                string             `gorm:"column:status"`
+	DetectionID           string             `gorm:"column:detection_id"`
+	DetectionVersion      string             `gorm:"column:detection_version"`
+	EvidenceCount         int                `gorm:"column:evidence_count"`
+	OccurrenceCount       int                `gorm:"column:occurrence_count"`
+	FirstEventAt          time.Time          `gorm:"column:first_event_at"`
+	LastEventAt           time.Time          `gorm:"column:last_event_at"`
+	CreatedAt             time.Time          `gorm:"column:created_at"`
+	Outcome               *string            `gorm:"column:outcome"`
+	ClosureReason         *string            `gorm:"column:closure_reason"`
+	CaseID                *string            `gorm:"column:case_id"`
+	CaseNumber            *int64             `gorm:"column:case_number"`
+	AlertIdentityHash     string             `gorm:"column:alert_identity_hash"`
+	IdentitySchemaVersion int                `gorm:"column:identity_schema_version"`
+	Identity              map[string]*string `gorm:"column:identity;serializer:json"`
+	Coalescing            bool               `gorm:"column:coalescing"`
+	Subject               udm.Event          `gorm:"column:subject;serializer:json"`
+	Details               map[string]string  `gorm:"column:details;serializer:json"`
+	LastDetectionRunID    *string            `gorm:"column:last_detection_run_id"`
+	LinkedAlertIDs        []string           `gorm:"column:linked_alert_ids;serializer:json"`
+	UpdatedAt             time.Time          `gorm:"column:updated_at"`
+}
+
+// alertHashInput is the canonical filter a list cursor's hash covers.
+type alertHashInput struct {
+	Statuses       []string `json:"statuses"`
+	Severities     []string `json:"severities"`
+	DetectionIDs   []string `json:"detectionIds"`
+	Outcomes       []string `json:"outcomes"`
+	Query          string   `json:"query"`
+	FromExpression string   `json:"fromExpression"`
+	ToExpression   string   `json:"toExpression"`
+	TimeField      string   `json:"timeField"`
+	Sort           string   `json:"sort"`
 }
