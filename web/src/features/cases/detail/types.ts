@@ -27,7 +27,6 @@ export interface LinkedCase {
 }
 
 export interface CaseDetail extends CaseSummary {
-  lastActivityAt: string;
   closedBy: CaseAssignee | null;
   conclusion: string | null;
   alertCount: number;
@@ -137,6 +136,13 @@ export type BulkCloseStatus =
   | "NOT_FOUND"
   | "FORBIDDEN";
 
+export interface BulkCloseResult {
+  caseId: string;
+  status: BulkCloseStatus;
+  /** The updated summary for CLOSED, the current one for conflicts, null otherwise. */
+  case: CaseSummary | null;
+}
+
 export interface BulkCloseResponse {
-  results: { caseId: string; status: BulkCloseStatus }[];
+  results: BulkCloseResult[];
 }

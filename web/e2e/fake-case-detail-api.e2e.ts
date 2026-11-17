@@ -570,11 +570,19 @@ test("bulk close reports each case's result in request order", async ({
     request,
   );
   expect(response.status).toBe(200);
-  expect(response.body.results).toEqual([
+  expect(
+    response.body.results.map((result) => ({
+      caseId: result.caseId,
+      status: result.status,
+    })),
+  ).toEqual([
     { caseId: chosen[0].id, status: "CLOSED" },
     { caseId: chosen[1].id, status: "VERSION_CONFLICT" },
     { caseId: chosen[2].id, status: "CLOSED" },
   ]);
+  expect(response.body.results[0].case?.status).toBe("CLOSED");
+  expect(response.body.results[1].case?.version).toBe(before[1].version + 1);
+  expect(response.body.results[2].case?.status).toBe("CLOSED");
 
   const closed = await caseDetail(page, chosen[0].id);
   expect(closed.status).toBe("CLOSED");

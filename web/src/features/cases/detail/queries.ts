@@ -49,7 +49,7 @@ export function useAssignCase() {
       apiRequest<CaseDetail>("PATCH", `/cases/${caseId}`, request),
     onSuccess: (detail, variables) => {
       queryClient.setQueryData(caseQueryKey(variables.caseNumber), detail);
-      mergeCaseIntoQueue(queryClient, detail);
+      replaceQueueRow(queryClient, caseSummaryOf(detail));
       void queryClient.invalidateQueries({ queryKey: ["cases", "counts"] });
       void queryClient.invalidateQueries({ queryKey: ["cases", "histogram"] });
       void queryClient.invalidateQueries({
@@ -91,7 +91,7 @@ export function useCloseCase() {
       apiRequest<CaseDetail>("POST", `/cases/${caseId}/close`, request),
     onSuccess: (detail, variables) => {
       queryClient.setQueryData(caseQueryKey(variables.caseNumber), detail);
-      mergeCaseIntoQueue(queryClient, detail);
+      replaceQueueRow(queryClient, caseSummaryOf(detail));
       void queryClient.invalidateQueries({ queryKey: ["cases", "counts"] });
       void queryClient.invalidateQueries({ queryKey: ["cases", "histogram"] });
       void queryClient.invalidateQueries({
@@ -110,58 +110,25 @@ export function useBulkCloseCases() {
   return useMutation({
     mutationFn: ({ request }: BulkCloseVariables) =>
       apiRequest<BulkCloseResponse>("POST", "/cases/bulk-close", request),
-    onSuccess: (response, { request, caseNumbers }) => {
-      // Keep the closed rows closed at once; the GETs below replace them with
-      // the server's version and closedAt, so the next refresh tick sees the
-      // analyst's own change as already loaded.
-      const closedIds = new Set(
-        response.results
-          .filter((result) => result.status === "CLOSED")
-          .map((result) => result.caseId),
-      );
-      updateQueuePages(queryClient, (item) =>
-        closedIds.has(item.id)
-          ? {
-              ...item,
-              status: "CLOSED",
-              outcome: request.outcome,
-              closureReason: request.closureReason,
-            }
-          : item,
-      );
-
-      const refreshIds = response.results
-        .filter(
-          (result) =>
-            result.status === "CLOSED" ||
-            result.status === "VERSION_CONFLICT",
-        )
-        .map((result) => result.caseId);
-      const refreshing = new Set(refreshIds);
-      void Promise.allSettled(
-        refreshIds.map(async (caseId) => {
-          try {
-            const detail = await get<CaseDetail>(`/cases/${caseId}`);
-            mergeCaseIntoQueue(queryClient, detail);
-            const caseNumber = caseNumbers[caseId];
-            if (caseNumber !== undefined) {
-              queryClient.setQueryData(caseQueryKey(caseNumber), detail);
-            }
-          } catch {
-            // The local patch keeps the queue usable; refetch an open detail.
-            const caseNumber = caseNumbers[caseId];
-            if (caseNumber !== undefined) {
-              void queryClient.invalidateQueries({
-                queryKey: ["case", caseNumber],
-              });
-            }
-          }
-        }),
-      );
+    onSuccess: (response, { caseNumbers }) => {
+      // One cache write for the whole response: a returned summary is what the
+      // server holds now (updated for CLOSED, current for a conflict). A result
+      // without a summary leaves its row untouched.
+      const updated = new Map<string, CaseSummary>();
+      for (const result of response.results) {
+        if (result.case !== null) {
+          updated.set(result.caseId, result.case);
+        }
+      }
+      updateQueuePages(queryClient, (item) => updated.get(item.id) ?? item);
 
       void queryClient.invalidateQueries({ queryKey: ["cases", "counts"] });
       void queryClient.invalidateQueries({ queryKey: ["cases", "histogram"] });
-      for (const { id } of request.cases) {
+      for (const result of response.results) {
+        if (result.status === "NOT_FOUND" || result.status === "FORBIDDEN") {
+          continue;
+        }
+        const id = result.caseId;
         void queryClient.invalidateQueries({
           queryKey: ["case", id, "alerts"],
         });
@@ -169,7 +136,8 @@ export function useBulkCloseCases() {
           queryKey: ["case", id, "timeline"],
         });
         const caseNumber = caseNumbers[id];
-        if (caseNumber !== undefined && !refreshing.has(id)) {
+        if (caseNumber !== undefined) {
+          // The summary is not the detail, so an open detail still refetches.
           void queryClient.invalidateQueries({
             queryKey: ["case", caseNumber],
           });
@@ -231,9 +199,9 @@ export function cachedCaseVersions(
   return versions;
 }
 
-function mergeCaseIntoQueue(queryClient: QueryClient, detail: CaseDetail) {
+function replaceQueueRow(queryClient: QueryClient, summary: CaseSummary) {
   updateQueuePages(queryClient, (item) =>
-    item.id === detail.id ? caseSummaryOf(detail) : item,
+    item.id === summary.id ? summary : item,
   );
 }
 
@@ -269,6 +237,7 @@ function caseSummaryOf(detail: CaseDetail): CaseSummary {
     firstEventAt: detail.firstEventAt,
     lastEventAt: detail.lastEventAt,
     createdAt: detail.createdAt,
+    lastActivityAt: detail.lastActivityAt,
     closedAt: detail.closedAt,
     version: detail.version,
   };

@@ -53,6 +53,7 @@ export interface CaseSummary {
   firstEventAt: string;
   lastEventAt: string;
   createdAt: string;
+  lastActivityAt: string;
   closedAt: string | null;
   version: number;
 }

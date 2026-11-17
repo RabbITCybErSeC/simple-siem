@@ -10,7 +10,6 @@ import type {
   AssignRequest,
   BulkCloseRequest,
   BulkCloseResponse,
-  BulkCloseStatus,
   CaseAlertsResponse,
   CaseDetail,
   CaseTimelineResponse,
@@ -327,6 +326,17 @@ function generateCases(): CaseSummary[] {
     const closedAt = closed
       ? lastEventAt + random() * (now - lastEventAt)
       : null;
+    // The latest timeline activity: the case's own write (assigned or status)
+    // or its close, whichever came last.
+    const writeAt = assignee === null
+      ? Number.NEGATIVE_INFINITY
+      : createdAt + (status === "IN_PROGRESS" ? 120_000 : 60_000);
+    const lastActivityAt = Math.max(
+      createdAt,
+      lastEventAt,
+      closedAt ?? Number.NEGATIVE_INFINITY,
+      writeAt,
+    );
 
     cases.push({
       id: `case_${caseNumber}`,
@@ -342,6 +352,7 @@ function generateCases(): CaseSummary[] {
       firstEventAt: iso(firstEventAt),
       lastEventAt: iso(lastEventAt),
       createdAt: iso(createdAt),
+      lastActivityAt: iso(lastActivityAt),
       closedAt: closedAt === null ? null : iso(closedAt),
       version: 1,
     });
@@ -357,6 +368,7 @@ function generateCases(): CaseSummary[] {
   oldOpen.lastEventAt = iso(oldLastEventAt);
   oldOpen.firstEventAt = iso(oldLastEventAt - 2 * 60 * 60 * 1000);
   oldOpen.createdAt = iso(oldLastEventAt - 60 * 60 * 1000);
+  oldOpen.lastActivityAt = oldOpen.lastEventAt;
 
   return cases;
 }
@@ -730,19 +742,6 @@ function compareTimelineEntries(
   return difference !== 0 ? difference : left.id.localeCompare(right.id);
 }
 
-function latestActivityAt(fallback: string, entries: TimelineEntry[]): string {
-  let latest = fallback;
-  for (const entry of entries) {
-    if (
-      entry.kind === "ACTIVITY" &&
-      Date.parse(entry.at) > Date.parse(latest)
-    ) {
-      latest = entry.at;
-    }
-  }
-  return latest;
-}
-
 export class CaseFixtureRoutes {
   readonly violations: string[];
   private readonly cases: CaseSummary[] = generateCases();
@@ -772,6 +771,7 @@ export class CaseFixtureRoutes {
       firstEventAt: now,
       lastEventAt: now,
       createdAt: now,
+      lastActivityAt: now,
       closedAt: null,
       version: 1,
       ...partial,
@@ -809,12 +809,14 @@ export class CaseFixtureRoutes {
       throw new Error(`no fixture case ${id}`);
     }
     const existing = this.cases[index];
+    const now = this.now.toISOString();
     const updated: CaseSummary = {
       ...existing,
       ...partial,
       id: existing.id,
       caseNumber: existing.caseNumber,
-      lastEventAt: this.now.toISOString(),
+      lastEventAt: now,
+      lastActivityAt: now,
       version: existing.version + 1,
     };
     this.cases[index] = updated;
@@ -872,7 +874,9 @@ export class CaseFixtureRoutes {
   }
 
   bumpVersion(id: string): void {
-    this.requireCase(id).version += 1;
+    const item = this.requireCase(id);
+    item.version += 1;
+    item.lastActivityAt = this.now.toISOString();
   }
 
   caseRequests(): string[] {
@@ -1035,10 +1039,8 @@ export class CaseFixtureRoutes {
 
   private detailFor(item: CaseSummary): CaseDetail {
     const history = this.historyFor(item);
-    const timeline = this.timelineFor(item);
     return {
       ...item,
-      lastActivityAt: latestActivityAt(item.lastEventAt, timeline),
       closedBy: history.closedBy,
       conclusion: history.conclusion,
       alertCount: this.alertsFor(item).length,
@@ -1276,10 +1278,12 @@ export class CaseFixtureRoutes {
   ): void {
     const count = (this.activityIds.get(item.id) ?? 0) + 1;
     this.activityIds.set(item.id, count);
+    const at = this.now.toISOString();
+    item.lastActivityAt = at;
     this.historyTimeline(item).push({
       id: `tl_${item.caseNumber}_write_${String(count).padStart(2, "0")}`,
       kind: "ACTIVITY",
-      at: this.now.toISOString(),
+      at,
       actor: entry.actor,
       action: entry.action,
       details: entry.details,
@@ -1489,19 +1493,27 @@ export class CaseFixtureRoutes {
     }
 
     const request = parseBulkCloseRequest(this.readBody(route));
-    const results: { caseId: string; status: BulkCloseStatus }[] = [];
+    const results: BulkCloseResponse["results"] = [];
     for (const requested of request.cases) {
       const item = this.findCaseById(requested.id);
       if (item === undefined) {
-        results.push({ caseId: requested.id, status: "NOT_FOUND" });
+        results.push({ caseId: requested.id, status: "NOT_FOUND", case: null });
         continue;
       }
       if (requested.version !== item.version) {
-        results.push({ caseId: item.id, status: "VERSION_CONFLICT" });
+        results.push({
+          caseId: item.id,
+          status: "VERSION_CONFLICT",
+          case: { ...item },
+        });
         continue;
       }
       if (item.status === "CLOSED") {
-        results.push({ caseId: item.id, status: "STATE_CONFLICT" });
+        results.push({
+          caseId: item.id,
+          status: "STATE_CONFLICT",
+          case: { ...item },
+        });
         continue;
       }
       this.applyClose(
@@ -1511,7 +1523,11 @@ export class CaseFixtureRoutes {
         request.conclusion,
         [],
       );
-      results.push({ caseId: item.id, status: "CLOSED" });
+      results.push({
+        caseId: item.id,
+        status: "CLOSED",
+        case: { ...item },
+      });
     }
 
     const response: BulkCloseResponse = { results };
