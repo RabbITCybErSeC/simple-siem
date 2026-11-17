@@ -1,11 +1,24 @@
+import type { Page } from "@playwright/test";
 import {
   expect,
-  openCases,
   signIn,
   storeSidebar,
   test,
   VIEWPORTS,
 } from "./support/test.ts";
+
+// The shared openCases helper waits for 50 fixture rows; the real queue shows
+// fewer in its default 24-hour range, so wait for the first seeded row.
+async function openCasesPage(page: Page): Promise<void> {
+  await signIn(page);
+  await page.goto("/cases");
+  await expect(
+    page
+      .getByRole("table", { name: "Cases: Open, Mine" })
+      .locator("tbody tr")
+      .first(),
+  ).toBeVisible();
+}
 
 test("palette opens without a CSP violation and locks scroll", async ({
   page,
@@ -189,7 +202,7 @@ test("the sidebar is a rail on a phone and restores the stored state at 1440", a
   await page.setViewportSize(VIEWPORTS.phone);
   await storeSidebar(page, false);
 
-  await openCases(page);
+  await openCasesPage(page);
 
   const nav = page.getByRole("navigation", { name: "Main" });
   await expect(
@@ -218,7 +231,7 @@ test("the sidebar is a rail on a phone and restores the stored state at 1440", a
 
 test("the palette and account buttons fit on a phone", async ({ page }) => {
   await page.setViewportSize(VIEWPORTS.phone);
-  await openCases(page);
+  await openCasesPage(page);
 
   const buttons = [
     {
@@ -260,7 +273,7 @@ test("the palette is inset and its overlay does not blur on a phone", async ({
   page,
 }) => {
   await page.setViewportSize(VIEWPORTS.phone);
-  await openCases(page);
+  await openCasesPage(page);
 
   await page.keyboard.press("Control+k");
   await expect(page.getByPlaceholder("Type a command…")).toBeVisible();
