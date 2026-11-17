@@ -539,7 +539,7 @@ func readCorpusManifest(ctx context.Context, databaseConnection *gorm.DB, select
 			continue
 		}
 		manifest.Purposes[purpose.Name] = PurposeManifest{
-			StartState: StartState{Status: purpose.Status},
+			TargetStatus: purpose.Status,
 		}
 	}
 	for _, item := range selected {
@@ -554,6 +554,7 @@ func readCorpusManifest(ctx context.Context, databaseConnection *gorm.DB, select
 			AssigneeID: row.AssigneeID,
 			Severity:   row.Severity,
 			Title:      row.Title,
+			Status:     row.Status,
 		})
 		manifest.Purposes[item.Purpose] = purpose
 	}
@@ -575,6 +576,7 @@ func readSeededCases(ctx context.Context, databaseConnection *gorm.DB,
 		       cases.case_number,
 		       cases.title,
 		       cases.severity,
+		       cases.status,
 		       cases.assignee_user_id::text AS assignee_user_id,
 		       alerts.identity->>'metadata.product_log_id' AS incident_id
 		FROM cases

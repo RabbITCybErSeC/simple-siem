@@ -1,6 +1,13 @@
 import { expect, test as base } from "@playwright/test";
-import type { ConsoleMessage, Locator, Page } from "@playwright/test";
-import { FixtureApi } from "./api.ts";
+import type {
+  APIRequestContext,
+  ConsoleMessage,
+  Locator,
+  Page,
+  Route,
+} from "@playwright/test";
+import { ContractGuard } from "./api.ts";
+import { API_PREFIX } from "./routes.ts";
 
 // Must match SIMPLE_SIEM_PUBLIC_URL=http://127.0.0.1:8090 in the Makefile
 // e2e target; make cannot import this file.
@@ -31,18 +38,25 @@ export const TEST_USERS = {
     displayName: "Alice Analyst",
     password: TEST_PASSWORD,
   },
+  responder: {
+    email: "responder@example.test",
+    displayName: "Bob Responder",
+    password: TEST_PASSWORD,
+  },
 } as const;
 
 export type TestRole = keyof typeof TEST_USERS;
 
-// Signs in through the real API. The request context shares the page's cookie
-// jar, so the browser keeps the HttpOnly session cookie.
+// Signs in through the real API. A page's request context shares its cookie
+// jar, so the browser keeps the HttpOnly session cookie; a setup context signs
+// in directly.
 export async function signIn(
-  page: Page,
+  target: Page | APIRequestContext,
   role: TestRole = "analyst",
 ): Promise<void> {
+  const request = "request" in target ? target.request : target;
   const user = TEST_USERS[role];
-  const response = await page.request.post("/api/v1/auth/login", {
+  const response = await request.post(`${API_PREFIX}/auth/login`, {
     headers: BROWSER_HEADERS,
     data: { email: user.email, password: user.password },
   });
@@ -81,6 +95,42 @@ export async function storeSidebar(
   }, collapsed);
 }
 
+export type FaultResponse = { status: number; body: object } | "abort";
+
+// The only stub allowed in e2e: a server failure the real backend cannot be
+// made to produce. It answers one request with that method, then unroutes.
+export async function injectFault(
+  page: Page,
+  method: string,
+  path: string,
+  response: FaultResponse,
+): Promise<void> {
+  const url = new RegExp(`${escapeRegExp(path)}(?:\\?.*)?$`);
+  let fired = false;
+  const handler = async (route: Route): Promise<void> => {
+    if (fired || route.request().method() !== method) {
+      await route.fallback();
+      return;
+    }
+    fired = true;
+    if (response === "abort") {
+      await route.abort();
+    } else {
+      await route.fulfill({
+        status: response.status,
+        contentType: "application/json",
+        body: JSON.stringify(response.body),
+      });
+    }
+    await page.unroute(url, handler);
+  };
+  await page.route(url, handler);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export async function expectNoSideScroll(
   page: Page,
   message = "the document is no wider than the viewport",
@@ -107,27 +157,31 @@ function isExpectedApiResourceFailure(message: ConsoleMessage): boolean {
     return false;
   }
   try {
-    return new URL(url, "http://127.0.0.1").pathname.startsWith("/api/v1/");
+    return new URL(url, "http://127.0.0.1").pathname.startsWith(
+      `${API_PREFIX}/`,
+    );
   } catch {
     return false;
   }
 }
 
 type Fixtures = {
-  api: FixtureApi;
+  api: ContractGuard;
   browserGuard: void;
+  caseFixture: boolean;
 };
 
 export const test = base.extend<Fixtures>({
+  caseFixture: [true, { option: true }],
   api: [
-    async ({ page }, use) => {
-      const api = new FixtureApi(page);
+    async ({ page, caseFixture }, use) => {
+      const api = new ContractGuard(page, caseFixture);
       await api.install();
       await use(api);
       // A route handler can still be fetching /me when the test ends; let it
       // finish while the context is open, then check what it recorded.
       await page.unrouteAll({ behavior: "wait" });
-      expect(api.violations, "API fixture contract").toEqual([]);
+      expect(api.violations, "API contract").toEqual([]);
     },
     { auto: true },
   ],

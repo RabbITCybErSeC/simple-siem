@@ -331,8 +331,8 @@ func assertPurposeTable(t *testing.T, fixture *seedFixture, manifest Manifest, n
 		if len(purpose.Cases) != want.cases {
 			t.Fatalf("purpose %q cases = %d, want %d", name, len(purpose.Cases), want.cases)
 		}
-		if purpose.StartState.Status != want.status {
-			t.Fatalf("purpose %q status = %q, want %q", name, purpose.StartState.Status, want.status)
+		if purpose.TargetStatus != want.status {
+			t.Fatalf("purpose %q target status = %q, want %q", name, purpose.TargetStatus, want.status)
 		}
 
 		for _, entry := range purpose.Cases {
@@ -347,9 +347,10 @@ func assertPurposeTable(t *testing.T, fixture *seedFixture, manifest Manifest, n
 			var row struct {
 				Title    string `gorm:"column:title"`
 				Severity string `gorm:"column:severity"`
+				Status   string `gorm:"column:status"`
 			}
 			if err := fixture.database.Raw(
-				"SELECT title, severity FROM cases WHERE id = ?", entry.ID,
+				"SELECT title, severity, status FROM cases WHERE id = ?", entry.ID,
 			).Scan(&row).Error; err != nil {
 				t.Fatalf("read case %d: %v", entry.Number, err)
 			}
@@ -358,6 +359,9 @@ func assertPurposeTable(t *testing.T, fixture *seedFixture, manifest Manifest, n
 			}
 			if row.Severity != entry.Severity {
 				t.Fatalf("case %d severity = %q, manifest says %q", entry.Number, row.Severity, entry.Severity)
+			}
+			if row.Status != entry.Status {
+				t.Fatalf("case %d status = %q, manifest says %q", entry.Number, row.Status, entry.Status)
 			}
 		}
 		total += len(purpose.Cases)

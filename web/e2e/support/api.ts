@@ -1,4 +1,4 @@
-// shortcut: network fixtures for /cases, use the real case API when case-core and case-close are on main; the fake route and its fake-case self-tests are removed together.
+// shortcut: case fixtures, use the real case API when case-core and case-close are on main; the fake route and its fake-case self-tests are removed together.
 import type { Page, Request, Route } from "@playwright/test";
 import type { ErrorEnvelope } from "../../src/api/types.ts";
 import type {
@@ -7,22 +7,26 @@ import type {
 } from "../../src/features/cases/types.ts";
 import type { CloseFailure } from "./cases.ts";
 import { CaseFixtureRoutes } from "./cases.ts";
+import { API_PREFIX, isDocumentedRoute } from "./routes.ts";
 
 function errorEnvelope(code: string, message: string): ErrorEnvelope {
   return { error: { code, message } };
 }
 
-// Every /api/v1 request passes through here so the client's half of the
-// contract is checked; routes that exist on the server are let through.
-export class FixtureApi {
+// Every API request is observed so the client's half of the contract is
+// checked. The case fixture answers /cases* only while caseFixture is on;
+// every other documented route reaches the server.
+export class ContractGuard {
   private readonly page: Page;
+  private readonly caseFixture: boolean;
   private meRequest: Promise<CaseAssignee | null> | null = null;
 
   readonly violations: string[] = [];
   readonly cases: CaseFixtureRoutes;
 
-  constructor(page: Page) {
+  constructor(page: Page, caseFixture: boolean) {
     this.page = page;
+    this.caseFixture = caseFixture;
     this.cases = new CaseFixtureRoutes(this.violations);
   }
 
@@ -40,7 +44,12 @@ export class FixtureApi {
   }
 
   async install(): Promise<void> {
-    await this.page.route("**/api/v1/**", (route) => this.handle(route));
+    this.page.on("request", (request) => this.observe(request));
+    if (this.caseFixture) {
+      await this.page.route(`**${API_PREFIX}/cases**`, (route) =>
+        this.handle(route),
+      );
+    }
   }
 
   addCase(partial: Partial<CaseSummary>): CaseSummary {
@@ -70,7 +79,7 @@ export class FixtureApi {
   }
 
   private async fetchMe(): Promise<CaseAssignee | null> {
-    const response = await this.page.request.get("/api/v1/me", {
+    const response = await this.page.request.get(`${API_PREFIX}/me`, {
       headers: { "X-Requested-With": "simple-siem" },
     });
     if (!response.ok()) {
@@ -86,38 +95,29 @@ export class FixtureApi {
     return { id: user.id, displayName: user.displayName };
   }
 
+  private observe(request: Request): void {
+    const path = new URL(request.url()).pathname;
+    if (path !== API_PREFIX && !path.startsWith(`${API_PREFIX}/`)) {
+      return;
+    }
+    this.recordContractViolations(request, request.method(), path);
+  }
+
   private async handle(route: Route): Promise<void> {
     const request = route.request();
-    const method = request.method();
     const path = new URL(request.url()).pathname;
-    this.recordContractViolations(request, method, path);
-
-    if (path === "/api/v1/me" || path.startsWith("/api/v1/auth/")) {
-      await route.continue();
+    const cookieHeader = (await request.headerValue("cookie")) ?? "";
+    if (!cookieHeader.includes("simple_siem_session=")) {
+      await this.respondJson(
+        route,
+        401,
+        errorEnvelope("AUTHENTICATION_REQUIRED", "Authentication required"),
+      );
       return;
     }
-    if (path === "/api/v1/cases" || path.startsWith("/api/v1/cases/")) {
-      const cookieHeader = (await request.headerValue("cookie")) ?? "";
-      if (!cookieHeader.includes("simple_siem_session=")) {
-        await this.respondJson(
-          route,
-          401,
-          errorEnvelope("AUTHENTICATION_REQUIRED", "Authentication required"),
-        );
-        return;
-      }
-      await this.ensureMe();
-      const url = new URL(request.url());
-      await this.cases.handle(route, path, url.searchParams);
-      return;
-    }
-
-    this.violations.push(`${method} ${path}: no fixture or real route`);
-    await this.respondJson(
-      route,
-      404,
-      errorEnvelope("NOT_FOUND", "Not found"),
-    );
+    await this.ensureMe();
+    const url = new URL(request.url());
+    await this.cases.handle(route, path, url.searchParams);
   }
 
   private recordContractViolations(
@@ -141,6 +141,9 @@ export class FixtureApi {
       this.violations.push(
         `${method} ${path}: content-type must be application/json`,
       );
+    }
+    if (!isDocumentedRoute(method, path)) {
+      this.violations.push(`${method} ${path}: undocumented route`);
     }
   }
 

@@ -15,25 +15,22 @@ type Manifest struct {
 	Purposes  map[string]PurposeManifest `json:"purposes"`
 }
 
-// PurposeManifest is one named group of seeded cases and its start state.
+// PurposeManifest is one named group of seeded cases and the status the setup
+// moves the purpose to.
 type PurposeManifest struct {
-	StartState StartState  `json:"startState"`
-	Cases      []CaseEntry `json:"cases"`
+	TargetStatus string      `json:"targetStatus"`
+	Cases        []CaseEntry `json:"cases"`
 }
 
-// StartState is the status the setup moves a purpose to. The part decides the
-// assignee, so the manifest does not repeat it.
-type StartState struct {
-	Status string `json:"status"`
-}
-
-// CaseEntry is one seeded case as the tests see it.
+// CaseEntry is one seeded case as the tests see it. Status is the real one at
+// seed time; TargetStatus is where the setup moves it.
 type CaseEntry struct {
 	Number     int64   `json:"number"`
 	ID         string  `json:"id"`
 	AssigneeID *string `json:"assigneeId"`
 	Severity   string  `json:"severity"`
 	Title      string  `json:"title"`
+	Status     string  `json:"status"`
 }
 
 // CaseRef is the JSON document `add` prints for the case it created.
@@ -124,6 +121,7 @@ type seededCaseRow struct {
 	CaseNumber int64   `gorm:"column:case_number"`
 	Title      string  `gorm:"column:title"`
 	Severity   string  `gorm:"column:severity"`
+	Status     string  `gorm:"column:status"`
 	AssigneeID *string `gorm:"column:assignee_user_id"`
 	IncidentID string  `gorm:"column:incident_id"`
 }
