@@ -22,6 +22,40 @@ const (
 	StatusClosed     = "CLOSED"
 )
 
+// Transition triggers of the status table.
+const (
+	TriggerAssign = "assign" // assign, or start work on an OPEN case
+	TriggerClose  = "close"
+)
+
+// Case outcomes.
+const (
+	OutcomeMalicious = "MALICIOUS"
+	OutcomeAccepted  = "ACCEPTED"
+)
+
+// Closure reasons. A client may send every reason except
+// ClosureReasonMerged, which only a Phase 4 merge writes.
+const (
+	ClosureReasonFalsePositive        = "FALSE_POSITIVE"
+	ClosureReasonBenignTruePositive   = "BENIGN_TRUE_POSITIVE"
+	ClosureReasonAuthorizedActivity   = "AUTHORIZED_ACTIVITY"
+	ClosureReasonDuplicate            = "DUPLICATE"
+	ClosureReasonInsufficientEvidence = "INSUFFICIENT_EVIDENCE"
+	ClosureReasonConfirmedThreat      = "CONFIRMED_THREAT"
+	ClosureReasonOther                = "OTHER"
+	ClosureReasonMerged               = "MERGED"
+)
+
+// Bulk close result statuses.
+const (
+	BulkStatusClosed          = "CLOSED"
+	BulkStatusVersionConflict = "VERSION_CONFLICT"
+	BulkStatusStateConflict   = "STATE_CONFLICT"
+	BulkStatusNotFound        = "NOT_FOUND"
+	BulkStatusForbidden       = "FORBIDDEN"
+)
+
 // Scope values of the case list's assignee filter.
 const (
 	ScopeMine       = "mine"
@@ -57,6 +91,10 @@ const (
 	MaxQueryRunes    = 200
 	MaxCursorBytes   = 512
 	CountsCap        = 1000
+
+	MaxConclusionRunes   = 10000
+	MaxAlertDispositions = 100
+	MaxBulkCloseCases    = 100
 )
 
 const (
@@ -88,11 +126,13 @@ const (
 
 // Audit event names of the case activity timeline.
 const (
-	eventCaseCreated       = "simple_siem.case.created"
-	eventCaseAlertAdded    = "simple_siem.case.alert_added"
-	eventCaseAssigned      = "simple_siem.case.assigned"
-	eventCaseUnassigned    = "simple_siem.case.unassigned"
-	eventCaseStatusChanged = "simple_siem.case.status_changed"
+	eventCaseCreated          = "simple_siem.case.created"
+	eventCaseAlertAdded       = "simple_siem.case.alert_added"
+	eventCaseAssigned         = "simple_siem.case.assigned"
+	eventCaseUnassigned       = "simple_siem.case.unassigned"
+	eventCaseStatusChanged    = "simple_siem.case.status_changed"
+	eventCaseRecurrenceLinked = "simple_siem.case.recurrence_linked"
+	eventCaseClosed           = "simple_siem.case.closed"
 )
 
 var (
@@ -106,8 +146,11 @@ var (
 	// read it.
 	ErrVersionConflict = errors.New("case was changed by someone else")
 
-	// ErrCaseClosed is returned when an assign targets a closed case.
+	// ErrCaseClosed is returned when a write targets a closed case.
 	ErrCaseClosed = errors.New("case is closed")
+
+	// ErrForbidden is returned when the actor may not close cases.
+	ErrForbidden = errors.New("actor may not close cases")
 )
 
 var (
@@ -124,6 +167,21 @@ var (
 type ValidationError struct {
 	Parameter string
 	Message   string
+}
+
+// Transition is one allowed status move.
+type Transition struct {
+	From    string
+	To      string
+	Trigger string
+}
+
+// transitions is the only source of allowed status moves. Reopen
+// (CLOSED -> IN_PROGRESS) joins it in Phase 4.
+var transitions = []Transition{
+	{StatusOpen, StatusInProgress, TriggerAssign},
+	{StatusOpen, StatusClosed, TriggerClose},
+	{StatusInProgress, StatusClosed, TriggerClose},
 }
 
 // Actor is the authenticated user behind a case write.
@@ -194,19 +252,20 @@ type CaseAssignee struct {
 
 // CaseSummary is one item of the case list.
 type CaseSummary struct {
-	ID            string        `json:"id"`
-	CaseNumber    int64         `json:"caseNumber"`
-	Title         string        `json:"title"`
-	Status        string        `json:"status"`
-	Severity      string        `json:"severity"`
-	Outcome       *string       `json:"outcome"`
-	ClosureReason *string       `json:"closureReason"`
-	Assignee      *CaseAssignee `json:"assignee"`
-	FirstEventAt  time.Time     `json:"firstEventAt"`
-	LastEventAt   time.Time     `json:"lastEventAt"`
-	CreatedAt     time.Time     `json:"createdAt"`
-	ClosedAt      *time.Time    `json:"closedAt"`
-	Version       int           `json:"version"`
+	ID             string        `json:"id"`
+	CaseNumber     int64         `json:"caseNumber"`
+	Title          string        `json:"title"`
+	Status         string        `json:"status"`
+	Severity       string        `json:"severity"`
+	Outcome        *string       `json:"outcome"`
+	ClosureReason  *string       `json:"closureReason"`
+	Assignee       *CaseAssignee `json:"assignee"`
+	FirstEventAt   time.Time     `json:"firstEventAt"`
+	LastEventAt    time.Time     `json:"lastEventAt"`
+	CreatedAt      time.Time     `json:"createdAt"`
+	LastActivityAt time.Time     `json:"lastActivityAt"`
+	ClosedAt       *time.Time    `json:"closedAt"`
+	Version        int           `json:"version"`
 }
 
 // LinkedCase is a recurrence neighbour of a case.
@@ -226,12 +285,53 @@ type MergedCase struct {
 // CaseDetail is the case list item plus the fields of the detail route.
 type CaseDetail struct {
 	CaseSummary
-	LastActivityAt time.Time     `json:"lastActivityAt"`
-	ClosedBy       *CaseAssignee `json:"closedBy"`
-	Conclusion     *string       `json:"conclusion"`
-	AlertCount     int64         `json:"alertCount"`
-	LinkedCases    []LinkedCase  `json:"linkedCases"`
-	MergedInto     *MergedCase   `json:"mergedInto"`
+	ClosedBy    *CaseAssignee `json:"closedBy"`
+	Conclusion  *string       `json:"conclusion"`
+	AlertCount  int64         `json:"alertCount"`
+	LinkedCases []LinkedCase  `json:"linkedCases"`
+	MergedInto  *MergedCase   `json:"mergedInto"`
+}
+
+// AlertDisposition overrides one alert's outcome and reason when its case
+// closes.
+type AlertDisposition struct {
+	AlertID       string
+	Outcome       string
+	ClosureReason string
+}
+
+// CloseRequest is the analyst's close of one case.
+type CloseRequest struct {
+	Outcome           string
+	ClosureReason     string
+	Conclusion        string
+	AlertDispositions []AlertDisposition
+	Version           int
+}
+
+// BulkCloseCase names one case of a bulk close and the version the analyst
+// read.
+type BulkCloseCase struct {
+	ID      string
+	Version int
+}
+
+// BulkCloseRequest closes many cases with one outcome, reason, and
+// conclusion.
+type BulkCloseRequest struct {
+	Cases         []BulkCloseCase
+	Outcome       string
+	ClosureReason string
+	Conclusion    string
+}
+
+// BulkCloseResult is one case's result. Case is the updated summary for
+// CLOSED, the current one for VERSION_CONFLICT and STATE_CONFLICT, and nil
+// otherwise.
+type BulkCloseResult struct {
+	CaseID string       `json:"caseId"`
+	Status string       `json:"status"`
+	Case   *CaseSummary `json:"case"`
 }
 
 // CasePage is one page of the case list.
@@ -255,6 +355,7 @@ type summaryRow struct {
 	FirstEventAt        time.Time  `gorm:"column:first_event_at"`
 	LastEventAt         time.Time  `gorm:"column:last_event_at"`
 	CreatedAt           time.Time  `gorm:"column:created_at"`
+	LastActivityAt      time.Time  `gorm:"column:last_activity_at"`
 	ClosedAt            *time.Time `gorm:"column:closed_at"`
 	Version             int        `gorm:"column:version"`
 }
@@ -263,7 +364,6 @@ type summaryRow struct {
 type detailRow struct {
 	Summary             summaryRow `gorm:"embedded"`
 	PreviousCaseID      *string    `gorm:"column:previous_case_id"`
-	LastActivityAt      time.Time  `gorm:"column:last_activity_at"`
 	Conclusion          *string    `gorm:"column:conclusion"`
 	ClosedByID          *string    `gorm:"column:closed_by_id"`
 	ClosedByDisplayName *string    `gorm:"column:closed_by_display_name"`
@@ -446,6 +546,13 @@ type caseRow struct {
 	CreatedAt      time.Time  `gorm:"column:created_at;default:now();autoCreateTime:false;->"`
 	UpdatedAt      time.Time  `gorm:"column:updated_at;default:now();autoUpdateTime:false;->"`
 	Version        int        `gorm:"column:version;default:1"`
+}
+
+// recurrenceSource is the closed case a recurrence alert links to.
+type recurrenceSource struct {
+	CaseID         string  `gorm:"column:case_id"`
+	AssigneeUserID *string `gorm:"column:assignee_user_id"`
+	AssigneeActive bool    `gorm:"column:assignee_active"`
 }
 
 // caseAlertRow is one case_alerts row. The database supplies CreatedAt.

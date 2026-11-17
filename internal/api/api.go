@@ -47,7 +47,7 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	users := userHandler{service: dependencies.Auth, logger: dependencies.Logger}
 	account := accountHandler{service: dependencies.Auth, logger: dependencies.Logger, policy: policy}
 	auditEvents := auditHandler{database: dependencies.AuditDatabase, logger: dependencies.Logger}
-	caseHandlers := caseHandler{service: dependencies.Cases, logger: dependencies.Logger}
+	caseHandlers := caseHandler{service: dependencies.Cases, auth: dependencies.Auth, logger: dependencies.Logger}
 	alertHandlers := alertHandler{reader: dependencies.Alerts, logger: dependencies.Logger}
 	v1 := router.Group("/api/v1")
 	v1.GET("/auth/providers", authentication.providers)
@@ -87,6 +87,8 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	caseReads.GET("/:caseId/alerts", caseHandlers.alerts)
 	caseReads.GET("/:caseId/timeline", caseHandlers.timeline)
 	caseGroup.PATCH("/:caseId", requirePermission(dependencies.Auth, dependencies.Logger, "case:write"), caseHandlers.assign)
+	caseGroup.POST("/bulk-close", requirePermission(dependencies.Auth, dependencies.Logger, "case:close"), caseHandlers.bulkClose)
+	caseGroup.POST("/:caseId/close", requirePermission(dependencies.Auth, dependencies.Logger, "case:close"), caseHandlers.close)
 
 	alertReads := authenticated.Group("/alerts", noStore,
 		requirePermission(dependencies.Auth, dependencies.Logger, "alert:read"))

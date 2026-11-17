@@ -153,14 +153,14 @@ func TestCheckSchemaAllowsCurrentSchema(t *testing.T) {
 	}
 }
 
-// TestMigrationRunTriggers pins migration 00013: each run table defaults to
+// TestMigrationRunTriggers pins migration 00014: each run table defaults to
 // the trigger its history implies, and both CHECKs reject anything else.
 func TestMigrationRunTriggers(t *testing.T) {
 	db := databasetest.New(t)
 
 	if err := db.Exec(`
 		INSERT INTO datasets (name, pipeline_id, retention, allowed_lateness)
-		VALUES ('pipeline_00013', 'pipeline-00013', interval '30 days', interval '5 minutes')`).Error; err != nil {
+		VALUES ('pipeline_00014', 'pipeline-00014', interval '30 days', interval '5 minutes')`).Error; err != nil {
 		t.Fatalf("insert dataset: %v", err)
 	}
 
@@ -174,11 +174,11 @@ func TestMigrationRunTriggers(t *testing.T) {
 			name: "pipeline run",
 			withoutTrigger: `
 				INSERT INTO pipeline_runs (pipeline_id, dataset, status)
-				VALUES ('pipeline-00013', 'pipeline_00013', 'OK')
+				VALUES ('pipeline-00014', 'pipeline_00014', 'OK')
 				RETURNING trigger`,
 			withOther: `
 				INSERT INTO pipeline_runs (pipeline_id, dataset, status, trigger)
-				VALUES ('pipeline-00013', 'pipeline_00013', 'OK', 'OTHER')`,
+				VALUES ('pipeline-00014', 'pipeline_00014', 'OK', 'OTHER')`,
 			want: "SCHEDULED",
 		},
 		{
@@ -186,12 +186,12 @@ func TestMigrationRunTriggers(t *testing.T) {
 			withoutTrigger: `
 				INSERT INTO detection_runs (detection_id, detection_version, status,
 					window_start, window_end, revision, started_at)
-				VALUES ('detection_00013', '1.0.0', 'OK', now(), now(), 1, now())
+				VALUES ('detection_00014', '1.0.0', 'OK', now(), now(), 1, now())
 				RETURNING trigger`,
 			withOther: `
 				INSERT INTO detection_runs (detection_id, detection_version, status,
 					window_start, window_end, revision, started_at, trigger)
-				VALUES ('detection_00013', '1.0.0', 'OK', now(), now(), 1, now(), 'OTHER')`,
+				VALUES ('detection_00014', '1.0.0', 'OK', now(), now(), 1, now(), 'OTHER')`,
 			want: "MANUAL",
 		},
 	}

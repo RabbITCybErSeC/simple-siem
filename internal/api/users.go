@@ -349,7 +349,12 @@ func (users userHandler) useResetToken(c *gin.Context) {
 // decodeJSONBody enforces the shared body limits: 4096 bytes, no unknown
 // fields, exactly one JSON value.
 func decodeJSONBody(c *gin.Context, destination any) bool {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRequestBodyBytes)
+	return decodeJSONBodyLimit(c, destination, maxRequestBodyBytes)
+}
+
+// decodeJSONBodyLimit is decodeJSONBody with a route's own body bound.
+func decodeJSONBodyLimit(c *gin.Context, destination any, limit int64) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(destination); err != nil || decoder.More() {

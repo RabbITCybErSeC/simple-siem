@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
 	"gorm.io/gorm"
@@ -339,8 +341,8 @@ func TestCaseRoutes(t *testing.T) {
 			item := caseDataItem(t, get(router, "/api/v1/cases?q=Shape", "", bearer(analystToken)))
 			assertJSONKeys(t, item, []string{
 				"assignee", "caseNumber", "closedAt", "closureReason", "createdAt",
-				"firstEventAt", "id", "lastEventAt", "outcome", "severity", "status",
-				"title", "version",
+				"firstEventAt", "id", "lastActivityAt", "lastEventAt", "outcome",
+				"severity", "status", "title", "version",
 			})
 		})
 
@@ -399,6 +401,268 @@ func TestCaseRoutes(t *testing.T) {
 			}
 			assertJSONKeys(t, assigned, []string{"action", "actor", "at", "details", "id", "kind"})
 		})
+	})
+}
+
+func TestCaseCloseRoutes(t *testing.T) {
+	router, service, database, _ := newAPIRouter(t)
+	admin, _ := apiAdmin(t, router, service)
+	analystID, analystToken := caseAnalystLogin(t, router, service, admin)
+	reader := apiCreateUser(t, service, admin, readOnlyEmail, "Read Only", "READ_ONLY")
+	apiActivateUser(t, service, admin, reader.User.ID, readOnlyPassword)
+	readerToken := loginTokenFor(t, router, readOnlyEmail, readOnlyPassword)
+
+	detailKeys := []string{
+		"alertCount", "assignee", "caseNumber", "closedAt", "closedBy",
+		"closureReason", "conclusion", "createdAt", "firstEventAt", "id",
+		"lastActivityAt", "lastEventAt", "linkedCases", "mergedInto", "outcome",
+		"severity", "status", "title", "version",
+	}
+
+	t.Run("close", func(t *testing.T) {
+		caseID, _ := insertCaseRow(t, database, caseSeed{Title: "Close", Status: cases.StatusInProgress})
+		insertCaseAlert(t, database, caseID)
+		response := caseRequest(router, http.MethodPost, "/api/v1/cases/"+caseID+"/close",
+			`{"outcome":"ACCEPTED","closureReason":"AUTHORIZED_ACTIVITY","conclusion":"Pentest SEC-41.","version":1}`,
+			analystToken)
+		if response.Code != http.StatusOK {
+			t.Fatalf("POST close = %d, want 200: %s", response.Code, response.Body)
+		}
+		assertNoStore(t, response)
+
+		var detail map[string]any
+		decodeJSON(t, response, &detail)
+		assertJSONKeys(t, detail, detailKeys)
+		if detail["status"] != cases.StatusClosed {
+			t.Errorf("status = %v, want %q", detail["status"], cases.StatusClosed)
+		}
+		if detail["version"] != float64(2) {
+			t.Errorf("version = %v, want 2", detail["version"])
+		}
+		closedBy, ok := detail["closedBy"].(map[string]any)
+		if !ok || closedBy["id"] != analystID {
+			t.Errorf("closedBy = %v, want analyst %q", detail["closedBy"], analystID)
+		}
+		if detail["conclusion"] != "Pentest SEC-41." {
+			t.Errorf("conclusion = %v, want the stored text", detail["conclusion"])
+		}
+	})
+
+	t.Run("close validation", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			body    string
+			message string
+		}{
+			{"MERGED closure reason",
+				`{"outcome":"ACCEPTED","closureReason":"MERGED","conclusion":"Valid.","version":1}`,
+				"closureReason"},
+			{"NUL in conclusion",
+				`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"bad\u0000text","version":1}`,
+				"conclusion"},
+			{"missing version",
+				`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Valid."}`,
+				"version"},
+			{"unknown field",
+				`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Valid.","closedBy":"` +
+					newTestUUID() + `","version":1}`,
+				"invalid request body"},
+			{"oversized body",
+				`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"` +
+					strings.Repeat("a", 66000) + `","version":1}`,
+				"invalid request body"},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				caseID, _ := insertCaseRow(t, database, caseSeed{
+					Title: test.name, Status: cases.StatusInProgress,
+				})
+				before := loadCaseState(t, database, caseID)
+				response := caseRequest(router, http.MethodPost, "/api/v1/cases/"+caseID+"/close",
+					test.body, analystToken)
+				if response.Code != http.StatusBadRequest {
+					t.Fatalf("POST close = %d, want 400: %s", response.Code, response.Body)
+				}
+				assertErrorCode(t, response, "VALIDATION_ERROR", test.message)
+				assertNoStore(t, response)
+				after := loadCaseState(t, database, caseID)
+				if after.Status != before.Status || after.Version != before.Version {
+					t.Errorf("case changed on a rejected close: %+v, want %+v", after, before)
+				}
+			})
+		}
+	})
+
+	t.Run("close forbidden", func(t *testing.T) {
+		caseID, _ := insertCaseRow(t, database, caseSeed{Title: "Forbidden", Status: cases.StatusInProgress})
+		response := caseRequest(router, http.MethodPost, "/api/v1/cases/"+caseID+"/close",
+			`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Valid.","version":1}`,
+			readerToken)
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("POST close = %d, want 403: %s", response.Code, response.Body)
+		}
+		assertErrorCode(t, response, "FORBIDDEN", "permission denied")
+	})
+
+	t.Run("close not found", func(t *testing.T) {
+		for _, reference := range []string{newTestUUID(), "abc"} {
+			response := caseRequest(router, http.MethodPost, "/api/v1/cases/"+reference+"/close",
+				`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Valid.","version":1}`,
+				analystToken)
+			if response.Code != http.StatusNotFound {
+				t.Fatalf("POST close %q = %d, want 404: %s", reference, response.Code, response.Body)
+			}
+			assertErrorCode(t, response, "NOT_FOUND", "case not found")
+		}
+	})
+
+	t.Run("close conflicts", func(t *testing.T) {
+		t.Run("stale version", func(t *testing.T) {
+			caseID, _ := insertCaseRow(t, database, caseSeed{
+				Title: "Stale", Status: cases.StatusInProgress, Version: 3,
+			})
+			insertCaseAlert(t, database, caseID)
+			response := caseRequest(router, http.MethodPost, "/api/v1/cases/"+caseID+"/close",
+				`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Valid.","version":2}`,
+				analystToken)
+			if response.Code != http.StatusConflict {
+				t.Fatalf("POST close = %d, want 409: %s", response.Code, response.Body)
+			}
+			assertErrorCode(t, response, "VERSION_CONFLICT", "")
+		})
+
+		t.Run("already closed", func(t *testing.T) {
+			caseID, _ := insertCaseRow(t, database, caseSeed{
+				Title: "Closed", Status: cases.StatusInProgress,
+			})
+			insertCaseAlert(t, database, caseID)
+			first := caseRequest(router, http.MethodPost, "/api/v1/cases/"+caseID+"/close",
+				`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"First.","version":1}`,
+				analystToken)
+			if first.Code != http.StatusOK {
+				t.Fatalf("first POST close = %d, want 200: %s", first.Code, first.Body)
+			}
+			second := caseRequest(router, http.MethodPost, "/api/v1/cases/"+caseID+"/close",
+				`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Second.","version":2}`,
+				analystToken)
+			if second.Code != http.StatusConflict {
+				t.Fatalf("second POST close = %d, want 409: %s", second.Code, second.Body)
+			}
+			assertErrorCode(t, second, "STATE_CONFLICT", "")
+		})
+	})
+
+	t.Run("bulk close", func(t *testing.T) {
+		closableID, _ := insertCaseRow(t, database, caseSeed{
+			Title: "Bulk closable", Status: cases.StatusInProgress,
+		})
+		insertCaseAlert(t, database, closableID)
+		staleID, _ := insertCaseRow(t, database, caseSeed{
+			Title: "Bulk stale", Status: cases.StatusInProgress, Version: 5,
+		})
+		missingID := newTestUUID()
+		body := fmt.Sprintf(
+			`{"cases":[{"id":%q,"version":1},{"id":%q,"version":4},{"id":%q,"version":1}],`+
+				`"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Bulk close."}`,
+			closableID, staleID, missingID)
+
+		response := caseRequest(router, http.MethodPost, "/api/v1/cases/bulk-close", body, analystToken)
+		if response.Code != http.StatusOK {
+			t.Fatalf("POST bulk-close = %d, want 200: %s", response.Code, response.Body)
+		}
+		assertNoStore(t, response)
+
+		var payload struct {
+			Results []map[string]any `json:"results"`
+		}
+		decodeJSON(t, response, &payload)
+		if len(payload.Results) != 3 {
+			t.Fatalf("results = %d, want 3", len(payload.Results))
+		}
+		wantIDs := []string{closableID, staleID, missingID}
+		wantStatuses := []string{"CLOSED", "VERSION_CONFLICT", "NOT_FOUND"}
+		for index, result := range payload.Results {
+			assertJSONKeys(t, result, []string{"case", "caseId", "status"})
+			if result["caseId"] != wantIDs[index] || result["status"] != wantStatuses[index] {
+				t.Errorf("result %d = %v, want %q/%q",
+					index, result, wantIDs[index], wantStatuses[index])
+			}
+		}
+		closedCase, ok := payload.Results[0]["case"].(map[string]any)
+		if !ok || closedCase["status"] != cases.StatusClosed {
+			t.Errorf("closed case = %v, want a CLOSED summary", payload.Results[0]["case"])
+		}
+		staleCase, ok := payload.Results[1]["case"].(map[string]any)
+		if !ok || staleCase["version"] != float64(5) {
+			t.Errorf("stale case = %v, want the current summary at version 5", payload.Results[1]["case"])
+		}
+		if payload.Results[2]["case"] != nil {
+			t.Errorf("missing case summary = %v, want null", payload.Results[2]["case"])
+		}
+		if state := loadCaseState(t, database, staleID); state.Version != 5 {
+			t.Errorf("stale case version = %d, want 5 unchanged", state.Version)
+		}
+	})
+
+	t.Run("bulk validation", func(t *testing.T) {
+		t.Run("too many cases", func(t *testing.T) {
+			items := make([]string, cases.MaxBulkCloseCases+1)
+			for index := range items {
+				items[index] = fmt.Sprintf(`{"id":%q,"version":1}`, newTestUUID())
+			}
+			body := `{"cases":[` + strings.Join(items, ",") +
+				`],"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Bulk."}`
+			response := caseRequest(router, http.MethodPost, "/api/v1/cases/bulk-close", body, analystToken)
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("POST bulk-close = %d, want 400: %s", response.Code, response.Body)
+			}
+			assertErrorCode(t, response, "VALIDATION_ERROR", "cases")
+		})
+
+		t.Run("missing item version", func(t *testing.T) {
+			caseID, _ := insertCaseRow(t, database, caseSeed{Title: "No version"})
+			before := loadCaseState(t, database, caseID)
+			body := fmt.Sprintf(
+				`{"cases":[{"id":%q}],"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Bulk."}`,
+				caseID)
+			response := caseRequest(router, http.MethodPost, "/api/v1/cases/bulk-close", body, analystToken)
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("POST bulk-close = %d, want 400: %s", response.Code, response.Body)
+			}
+			assertErrorCode(t, response, "VALIDATION_ERROR", "cases")
+			if after := loadCaseState(t, database, caseID); after != before {
+				t.Errorf("case changed on a rejected bulk close: %+v, want %+v", after, before)
+			}
+		})
+	})
+
+	t.Run("bulk forbidden", func(t *testing.T) {
+		caseID, _ := insertCaseRow(t, database, caseSeed{Title: "Bulk forbidden"})
+		body := fmt.Sprintf(
+			`{"cases":[{"id":%q,"version":1}],"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Bulk."}`,
+			caseID)
+		response := caseRequest(router, http.MethodPost, "/api/v1/cases/bulk-close", body, readerToken)
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("POST bulk-close = %d, want 403: %s", response.Code, response.Body)
+		}
+		assertErrorCode(t, response, "FORBIDDEN", "permission denied")
+	})
+
+	t.Run("timeline redacts sensitive UDM", func(t *testing.T) {
+		caseID, _ := insertCaseRow(t, database, caseSeed{Title: "Redaction"})
+		alertID := insertCaseAlert(t, database, caseID)
+		insertCaseCachedEvidence(t, database, alertID,
+			`{"additional":{"api_key":"s1","user":"u1"}}`)
+		response := get(router, "/api/v1/cases/"+caseID+"/timeline?kind=EVIDENCE", "",
+			bearer(analystToken))
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET timeline = %d, want 200: %s", response.Code, response.Body)
+		}
+		body := response.Body.String()
+		if !strings.Contains(body, "[REDACTED]") {
+			t.Errorf("timeline body = %s, want a redacted value", body)
+		}
+		assertNoLeak(t, body, "s1")
 	})
 }
 
@@ -491,11 +755,15 @@ func insertCaseRow(t *testing.T, db *gorm.DB, seed caseSeed) (string, int64) {
 	}
 	err := db.Raw(`
 		INSERT INTO cases (title, status, severity, detection_id, assignee_user_id,
+		                   outcome, closure_reason,
 		                   first_event_at, last_event_at, version, closed_at)
-		VALUES (?, ?, 'HIGH', 'brute-force', ?, now() - interval '10 minutes', now(), ?,
+		VALUES (?, ?, 'HIGH', 'brute-force', ?,
+		        CASE WHEN ? = 'CLOSED' THEN 'ACCEPTED' END,
+		        CASE WHEN ? = 'CLOSED' THEN 'OTHER' END,
+		        now() - interval '10 minutes', now(), ?,
 		        CASE WHEN ? = 'CLOSED' THEN now() ELSE NULL END)
 		RETURNING id::text AS id, case_number`,
-		seed.Title, seed.Status, seed.AssigneeID, version, seed.Status).Scan(&inserted).Error
+		seed.Title, seed.Status, seed.AssigneeID, seed.Status, seed.Status, version, seed.Status).Scan(&inserted).Error
 	if err != nil {
 		t.Fatalf("insert case %q: %v", seed.Title, err)
 	}
@@ -532,6 +800,35 @@ func insertCaseEvidence(t *testing.T, db *gorm.DB, alertID string) {
 		alertID, hash[:]).Error
 	if err != nil {
 		t.Fatalf("insert evidence: %v", err)
+	}
+}
+
+// insertCaseCachedEvidence stores evidence whose dataset event is still cached,
+// so the timeline returns the event's UDM.
+func insertCaseCachedEvidence(t *testing.T, db *gorm.DB, alertID, event string) {
+	t.Helper()
+	insertCaseEvidence(t, db, alertID)
+	err := db.Exec(`
+		INSERT INTO datasets (name, pipeline_id, retention, allowed_lateness)
+		VALUES ('api_events', 'api-test', interval '30 days', interval '0')
+		ON CONFLICT (name) DO NOTHING`).Error
+	if err != nil {
+		t.Fatalf("insert dataset: %v", err)
+	}
+	err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS dataset_events_api_events
+		PARTITION OF dataset_events FOR VALUES IN ('api_events')`).Error
+	if err != nil {
+		t.Fatalf("create dataset partition: %v", err)
+	}
+	err = db.Exec(`
+		INSERT INTO dataset_events (dataset, event_time, source_key_hash, fetcher_instance_id,
+		                            source_index, document_id, event_type, event, pipeline_run_id)
+		SELECT 'api_events', event_time, source_key_hash, 'fetcher-1', 'auth', 'doc-1',
+		       'USER_LOGIN', ?, 'run-1'
+		FROM alert_evidence WHERE alert_id = ?`, []byte(event), alertID).Error
+	if err != nil {
+		t.Fatalf("insert cached dataset event: %v", err)
 	}
 }
 
@@ -603,4 +900,132 @@ func assertJSONKeys(t *testing.T, value map[string]any, want []string) {
 	if !slices.Equal(got, want) {
 		t.Errorf("JSON keys = %v, want %v", got, want)
 	}
+}
+
+// ageSession makes the session due for a slide, so the next authenticated
+// request updates it and fires the slide trigger.
+func ageSession(t *testing.T, database *gorm.DB, sessionID string) {
+	t.Helper()
+	if err := database.Exec(
+		"UPDATE sessions SET last_used_at = now() - interval '2 minutes' WHERE id = ?", sessionID,
+	).Error; err != nil {
+		t.Fatalf("age session: %v", err)
+	}
+}
+
+// revokeRoleOnSessionSlide deletes the analyst's roles when their session
+// slides. The request loads its permissions before the slide, so
+// requirePermission still passes while the service's own check fails.
+func revokeRoleOnSessionSlide(t *testing.T, database *gorm.DB, analystID string) {
+	t.Helper()
+	err := database.Exec(`
+		CREATE FUNCTION revoke_role_on_session_slide() RETURNS trigger AS $$
+		BEGIN
+			DELETE FROM user_roles WHERE user_id = NEW.user_id;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql`).Error
+	if err != nil {
+		t.Fatalf("create session slide function: %v", err)
+	}
+	err = database.Exec(fmt.Sprintf(`
+		CREATE TRIGGER revoke_role_on_session_slide AFTER UPDATE ON sessions
+		FOR EACH ROW WHEN (NEW.user_id = '%s')
+		EXECUTE FUNCTION revoke_role_on_session_slide()`, analystID)).Error
+	if err != nil {
+		t.Fatalf("create session slide trigger: %v", err)
+	}
+}
+
+func permissionDenials(t *testing.T, database *gorm.DB, route string) []audit.Event {
+	t.Helper()
+	events, _, err := audit.List(context.Background(), database, audit.Filter{
+		EventName: "simple_siem.auth.permission_denied",
+		TargetID:  route,
+	}, 1, 100)
+	if err != nil {
+		t.Fatalf("read permission denials: %v", err)
+	}
+	return events
+}
+
+func expectPermissionDenial(t *testing.T, events []audit.Event, actorID, route, method string) {
+	t.Helper()
+	if len(events) != 1 {
+		t.Fatalf("permission denials = %d, want 1", len(events))
+	}
+	event := events[0]
+	if event.ActorType != "USER" || event.ActorID == nil || *event.ActorID != actorID {
+		t.Errorf("denial actor = %s/%v, want USER/%q", event.ActorType, event.ActorID, actorID)
+	}
+	if event.TargetType != "ROUTE" || event.TargetID != route || event.Action != method {
+		t.Errorf("denial target = %s/%s %s, want ROUTE/%s %s",
+			event.TargetType, event.TargetID, event.Action, route, method)
+	}
+	required, ok := event.Changes["required"].([]any)
+	if !ok || len(required) != 1 || required[0] != "case:close" {
+		t.Errorf("denial required = %v, want [case:close]", event.Changes["required"])
+	}
+}
+
+func TestCloseServiceForbiddenIsAudited(t *testing.T) {
+	router, service, database, _ := newAPIRouter(t)
+	admin, _ := apiAdmin(t, router, service)
+	analystID, analystToken := caseAnalystLogin(t, router, service, admin)
+	caseID, _ := insertCaseRow(t, database, caseSeed{Title: "Denied close"})
+	actor, err := service.Authenticate(context.Background(), analystToken)
+	if err != nil {
+		t.Fatalf("Authenticate analyst: %v", err)
+	}
+	ageSession(t, database, actor.SessionID)
+	revokeRoleOnSessionSlide(t, database, analystID)
+
+	response := caseRequest(router, http.MethodPost, "/api/v1/cases/"+caseID+"/close",
+		`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Denied.","version":1}`,
+		analystToken)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("POST close = %d, want 403: %s", response.Code, response.Body)
+	}
+	assertErrorCode(t, response, "FORBIDDEN", "")
+
+	const route = "/api/v1/cases/:caseId/close"
+	expectPermissionDenial(t, permissionDenials(t, database, route), analystID, route, http.MethodPost)
+}
+
+func TestBulkCloseServiceForbiddenIsAudited(t *testing.T) {
+	router, service, database, _ := newAPIRouter(t)
+	admin, _ := apiAdmin(t, router, service)
+	analystID, analystToken := caseAnalystLogin(t, router, service, admin)
+	firstID, _ := insertCaseRow(t, database, caseSeed{Title: "Denied bulk one"})
+	secondID, _ := insertCaseRow(t, database, caseSeed{Title: "Denied bulk two"})
+	actor, err := service.Authenticate(context.Background(), analystToken)
+	if err != nil {
+		t.Fatalf("Authenticate analyst: %v", err)
+	}
+	ageSession(t, database, actor.SessionID)
+	revokeRoleOnSessionSlide(t, database, analystID)
+
+	body := fmt.Sprintf(
+		`{"cases":[{"id":%q,"version":1},{"id":%q,"version":1}],`+
+			`"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"Denied."}`,
+		firstID, secondID)
+	response := caseRequest(router, http.MethodPost, "/api/v1/cases/bulk-close", body, analystToken)
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST bulk-close = %d, want 200: %s", response.Code, response.Body)
+	}
+	var payload struct {
+		Results []map[string]any `json:"results"`
+	}
+	decodeJSON(t, response, &payload)
+	if len(payload.Results) != 2 {
+		t.Fatalf("results = %d, want 2", len(payload.Results))
+	}
+	for index, result := range payload.Results {
+		if result["status"] != "FORBIDDEN" || result["case"] != nil {
+			t.Errorf("result %d = %v, want FORBIDDEN with a null case", index, result)
+		}
+	}
+
+	const route = "/api/v1/cases/bulk-close"
+	expectPermissionDenial(t, permissionDenials(t, database, route), analystID, route, http.MethodPost)
 }

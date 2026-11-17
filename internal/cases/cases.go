@@ -1,6 +1,7 @@
 package cases
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -40,9 +41,18 @@ func (service *Service) AlertCreated(ctx context.Context, tx *gorm.DB, alert ale
 		return alerts.CaseOutcome{}, err
 	}
 
-	assigneeID, err := service.assignOnCall(database)
+	recurrence, err := recurrenceSourceFor(database, alert.PreviousAlertID)
 	if err != nil {
 		return alerts.CaseOutcome{}, err
+	}
+
+	assigneeID := recurrenceAssignee(recurrence)
+	inheritedAssignee := assigneeID != ""
+	if !inheritedAssignee {
+		assigneeID, err = service.assignOnCall(database)
+		if err != nil {
+			return alerts.CaseOutcome{}, err
+		}
 	}
 	var assignee *string
 	if assigneeID != "" {
@@ -50,18 +60,24 @@ func (service *Service) AlertCreated(ctx context.Context, tx *gorm.DB, alert ale
 	}
 
 	title := normalizeTitle(alert.Title, alert.DetectionID)
+	var previousCaseID any
+	if recurrence != nil {
+		previousCaseID = recurrence.CaseID
+	}
 	var created caseRow
 	err = database.Raw(`
-		INSERT INTO cases (title, severity, detection_id, first_event_at, last_event_at, assignee_user_id)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO cases (title, severity, detection_id, first_event_at, last_event_at,
+		                   assignee_user_id, previous_case_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		RETURNING id::text AS id, case_number`,
-		title, string(alert.Severity), alert.DetectionID, alert.FirstEventAt, alert.LastEventAt, assignee,
+		title, string(alert.Severity), alert.DetectionID, alert.FirstEventAt, alert.LastEventAt,
+		assignee, previousCaseID,
 	).Scan(&created).Error
 	if err != nil {
 		return alerts.CaseOutcome{}, fmt.Errorf("open case: %w", err)
 	}
 
-	if assigneeID != "" {
+	if assigneeID != "" && !inheritedAssignee {
 		if err := database.Exec(
 			"UPDATE on_call_rotation SET last_user_id = ? WHERE id = 1", assigneeID,
 		).Error; err != nil {
@@ -84,22 +100,33 @@ func (service *Service) AlertCreated(ctx context.Context, tx *gorm.DB, alert ale
 	if err := audit.Record(database, addedEvent); err != nil {
 		return alerts.CaseOutcome{}, err
 	}
+	if recurrence != nil {
+		linkedEvent := systemCaseAuditEvent(created.ID, eventCaseRecurrenceLinked, "link_recurrence")
+		linkedEvent.Changes = map[string]any{"previousCaseId": recurrence.CaseID}
+		if err := audit.Record(database, linkedEvent); err != nil {
+			return alerts.CaseOutcome{}, err
+		}
+	}
 	if assigneeID != "" {
 		assignedEvent := systemCaseAuditEvent(created.ID, eventCaseAssigned, "assign")
 		assignedEvent.Changes = map[string]any{"assigneeId": assigneeID, "onCall": true}
+		if inheritedAssignee {
+			assignedEvent.Changes = map[string]any{"assigneeId": assigneeID, "recurrence": true}
+		}
 		if err := audit.Record(database, assignedEvent); err != nil {
 			return alerts.CaseOutcome{}, err
 		}
 	}
 
 	createdPayload := map[string]any{
-		"caseId":      created.ID,
-		"caseNumber":  created.CaseNumber,
-		"title":       title,
-		"severity":    string(alert.Severity),
-		"detectionId": alert.DetectionID,
-		"alertId":     alert.ID,
-		"link":        link,
+		"caseId":         created.ID,
+		"caseNumber":     created.CaseNumber,
+		"title":          title,
+		"severity":       string(alert.Severity),
+		"detectionId":    alert.DetectionID,
+		"alertId":        alert.ID,
+		"link":           link,
+		"previousCaseId": previousCaseID,
 	}
 	if err := outbox.Record(database, detectionEvent(outbox.TypeCaseCreated, created.ID, createdPayload)); err != nil {
 		return alerts.CaseOutcome{}, err
@@ -111,6 +138,11 @@ func (service *Service) AlertCreated(ctx context.Context, tx *gorm.DB, alert ale
 			"assigneeId": assigneeID,
 			"onCall":     true,
 			"link":       link,
+		}
+		if inheritedAssignee {
+			assignedPayload["onCall"] = false
+			assignedPayload["recurrence"] = true
+			assignedPayload["previousCaseId"] = recurrence.CaseID
 		}
 		if err := outbox.Record(database, detectionEvent(outbox.TypeCaseAssigned, created.ID, assignedPayload)); err != nil {
 			return alerts.CaseOutcome{}, err
@@ -130,7 +162,8 @@ func (service *Service) EvidenceAdded(ctx context.Context, tx *gorm.DB, alertID 
 		UPDATE cases
 		SET last_event_at = greatest(cases.last_event_at, ?),
 		    first_event_at = least(cases.first_event_at, alerts.first_event_at),
-		    last_activity_at = now(), updated_at = now(), version = cases.version + 1
+		    last_activity_at = greatest(cases.last_activity_at, clock_timestamp()),
+		    updated_at = now()
 		FROM case_alerts
 		JOIN alerts ON alerts.id = case_alerts.alert_id
 		WHERE case_alerts.case_id = cases.id AND case_alerts.alert_id = ?
@@ -169,6 +202,43 @@ func (service *Service) recordCaseOpened(database *gorm.DB, detectionID string) 
 		return false, fmt.Errorf("count detection cases: %w", err)
 	}
 	return casesOpened > service.maxCasesPerHour, nil
+}
+
+// recurrenceSourceFor reads the closed case a recurrence alert links to, or
+// nil when the previous alert has no closed case.
+func recurrenceSourceFor(database *gorm.DB, previousAlertID *string) (*recurrenceSource, error) {
+	if previousAlertID == nil {
+		return nil, nil
+	}
+	var source recurrenceSource
+	err := database.Raw(`
+		SELECT cases.id::text AS case_id,
+		       cases.assignee_user_id::text AS assignee_user_id,
+		       EXISTS (
+		           SELECT 1 FROM users
+		           JOIN user_roles ON user_roles.user_id = users.id
+		           JOIN role_permissions ON role_permissions.role_name = user_roles.role_name
+		           WHERE users.id = cases.assignee_user_id AND users.status = 'ACTIVE'
+		             AND role_permissions.permission = 'case:write'
+		       ) AS assignee_active
+		FROM case_alerts JOIN cases ON cases.id = case_alerts.case_id
+		WHERE case_alerts.alert_id = ? AND cases.status = 'CLOSED'`, *previousAlertID).Scan(&source).Error
+	if err != nil {
+		return nil, fmt.Errorf("read recurrence source: %w", err)
+	}
+	if source.CaseID == "" {
+		return nil, nil
+	}
+	return &source, nil
+}
+
+// recurrenceAssignee returns the assignee a recurrence inherits, or "" when
+// the closed case has none or they cannot take work.
+func recurrenceAssignee(source *recurrenceSource) string {
+	if source == nil || source.AssigneeUserID == nil || !source.AssigneeActive {
+		return ""
+	}
+	return *source.AssigneeUserID
 }
 
 // assignOnCall picks the next on-call user, or "" when nobody can take the
@@ -284,8 +354,13 @@ var (
 	validSeverities = map[string]struct{}{
 		string(alerts.SeverityLow): {}, string(alerts.SeverityMedium): {}, string(alerts.SeverityHigh): {},
 	}
-	validOutcomes = map[string]struct{}{"MALICIOUS": {}, "ACCEPTED": {}}
+	validOutcomes = map[string]struct{}{OutcomeMalicious: {}, OutcomeAccepted: {}}
 )
+
+// transitionAllowed reports whether the table moves from to to by trigger.
+func transitionAllowed(from, to, trigger string) bool {
+	return slices.Contains(transitions, Transition{From: from, To: to, Trigger: trigger})
+}
 
 // offsetPattern matches the relative-time grammar of the console.
 var offsetPattern = regexp.MustCompile(`^now-([1-9]\d*)([mhdw])$`)
@@ -332,6 +407,7 @@ const caseSummaryColumns = `
 	cases.first_event_at,
 	cases.last_event_at,
 	cases.created_at,
+	cases.last_activity_at,
 	cases.closed_at,
 	cases.version`
 
@@ -757,18 +833,19 @@ func utcTime(value *time.Time) *time.Time {
 // summary converts a row to the list item shape.
 func (row summaryRow) summary() CaseSummary {
 	summary := CaseSummary{
-		ID:            row.ID,
-		CaseNumber:    row.CaseNumber,
-		Title:         row.Title,
-		Status:        row.Status,
-		Severity:      row.Severity,
-		Outcome:       row.Outcome,
-		ClosureReason: row.ClosureReason,
-		FirstEventAt:  row.FirstEventAt.UTC(),
-		LastEventAt:   row.LastEventAt.UTC(),
-		CreatedAt:     row.CreatedAt.UTC(),
-		ClosedAt:      utcTime(row.ClosedAt),
-		Version:       row.Version,
+		ID:             row.ID,
+		CaseNumber:     row.CaseNumber,
+		Title:          row.Title,
+		Status:         row.Status,
+		Severity:       row.Severity,
+		Outcome:        row.Outcome,
+		ClosureReason:  row.ClosureReason,
+		FirstEventAt:   row.FirstEventAt.UTC(),
+		LastEventAt:    row.LastEventAt.UTC(),
+		CreatedAt:      row.CreatedAt.UTC(),
+		LastActivityAt: row.LastActivityAt.UTC(),
+		ClosedAt:       utcTime(row.ClosedAt),
+		Version:        row.Version,
 	}
 	if row.AssigneeUserID != nil && row.AssigneeDisplayName != nil {
 		summary.Assignee = &CaseAssignee{ID: *row.AssigneeUserID, DisplayName: *row.AssigneeDisplayName}
@@ -788,7 +865,6 @@ func (row summaryRow) sortValue(sort string) time.Time {
 const selectCaseDetail = `
 	SELECT ` + caseSummaryColumns + `,
 	       cases.previous_case_id::text AS previous_case_id,
-	       cases.last_activity_at,
 	       cases.conclusion,
 	       cases.closed_by::text AS closed_by_id,
 	       closer.display_name AS closed_by_display_name
@@ -850,6 +926,8 @@ const selectActivityTimeline = `
 	           WHEN 'simple_siem.case.assigned' THEN 'ASSIGNED'
 	           WHEN 'simple_siem.case.unassigned' THEN 'UNASSIGNED'
 	           WHEN 'simple_siem.case.status_changed' THEN 'STATUS_CHANGED'
+	           WHEN 'simple_siem.case.closed' THEN 'CLOSED'
+	           WHEN 'simple_siem.case.recurrence_linked' THEN 'RECURRENCE_LINKED'
 	       END AS action,
 	       CASE audit_events.event_name
 	           WHEN 'simple_siem.case.created' THEN '{}'::jsonb
@@ -861,6 +939,12 @@ const selectActivityTimeline = `
 	           WHEN 'simple_siem.case.status_changed' THEN jsonb_build_object(
 	               'from', audit_events.changes->>'from',
 	               'to', audit_events.changes->>'to')
+	           WHEN 'simple_siem.case.closed' THEN jsonb_build_object(
+	               'outcome', audit_events.changes->>'outcome',
+	               'closureReason', audit_events.changes->>'closureReason')
+	           WHEN 'simple_siem.case.recurrence_linked' THEN jsonb_build_object(
+	               'caseId', previous.id::text,
+	               'caseNumber', previous.case_number)
 	       END AS details
 	FROM audit_events
 	LEFT JOIN users AS actor
@@ -868,11 +952,15 @@ const selectActivityTimeline = `
 	      AND actor.id = audit_events.actor_id::uuid
 	LEFT JOIN users AS assignee
 	       ON assignee.id = (audit_events.changes->>'assigneeId')::uuid
+	LEFT JOIN cases AS previous
+	       ON audit_events.event_name = 'simple_siem.case.recurrence_linked'
+	      AND previous.id = (audit_events.changes->>'previousCaseId')::uuid
 	WHERE audit_events.target_type = 'CASE'
 	  AND audit_events.target_id = ?
 	  AND audit_events.event_name IN ('simple_siem.case.created', 'simple_siem.case.alert_added',
 	      'simple_siem.case.assigned', 'simple_siem.case.unassigned',
-	      'simple_siem.case.status_changed')`
+	      'simple_siem.case.status_changed', 'simple_siem.case.closed',
+	      'simple_siem.case.recurrence_linked')`
 
 // timelineSelect, timelinePage, and timelineTail put the keyset and limit
 // before the UDM lookup, so only the paged evidence rows read the dataset
@@ -958,9 +1046,8 @@ func loadCaseDetail(database *gorm.DB, condition string, argument any) (CaseDeta
 // detail converts a row to the detail shape.
 func (row detailRow) detail() CaseDetail {
 	detail := CaseDetail{
-		CaseSummary:    row.Summary.summary(),
-		LastActivityAt: row.LastActivityAt.UTC(),
-		Conclusion:     row.Conclusion,
+		CaseSummary: row.Summary.summary(),
+		Conclusion:  row.Conclusion,
 	}
 	if row.ClosedByID != nil && row.ClosedByDisplayName != nil {
 		detail.ClosedBy = &CaseAssignee{ID: *row.ClosedByID, DisplayName: *row.ClosedByDisplayName}
@@ -1111,9 +1198,23 @@ func (row timelineRow) entry() (TimelineEntry, error) {
 		if row.SourceID != nil {
 			entry.SourceID = *row.SourceID
 		}
-		entry.UDM = json.RawMessage(row.UDM)
-		if len(entry.UDM) == 0 {
-			entry.UDM = json.RawMessage("null")
+		entry.UDM = json.RawMessage("null")
+		if len(row.UDM) > 0 {
+			decoder := json.NewDecoder(bytes.NewReader(row.UDM))
+			decoder.UseNumber()
+			var values map[string]any
+			// Fail closed: UDM that is not a JSON object never leaves raw.
+			if err := decoder.Decode(&values); err == nil {
+				redacted, _, err := audit.RedactValues(values)
+				if err != nil {
+					return TimelineEntry{}, fmt.Errorf("redact timeline udm: %w", err)
+				}
+				encoded, err := json.Marshal(redacted)
+				if err != nil {
+					return TimelineEntry{}, fmt.Errorf("encode timeline udm: %w", err)
+				}
+				entry.UDM = encoded
+			}
 		}
 	case KindActivity:
 		if row.ActorID != nil && row.ActorDisplayName != nil {
@@ -1190,7 +1291,7 @@ func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, 
 
 		assigneeChanged := (current.AssigneeUserID == nil) != (assigneeID == nil) ||
 			(current.AssigneeUserID != nil && *current.AssigneeUserID != *assigneeID)
-		statusMoved := current.Status == StatusOpen && assigneeID != nil
+		statusMoved := assigneeID != nil && transitionAllowed(current.Status, StatusInProgress, TriggerAssign)
 		if !assigneeChanged && !statusMoved {
 			detail, err = loadCaseDetail(tx, "cases.id = ?", caseID)
 			return err
@@ -1202,7 +1303,7 @@ func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, 
 			}
 		}
 
-		update := "UPDATE cases SET assignee_user_id = ?, last_activity_at = now(), updated_at = now(), version = version + 1"
+		update := "UPDATE cases SET assignee_user_id = ?, last_activity_at = greatest(cases.last_activity_at, clock_timestamp()), updated_at = now(), version = version + 1"
 		if statusMoved {
 			update += ", status = 'IN_PROGRESS'"
 		}

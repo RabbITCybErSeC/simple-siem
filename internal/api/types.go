@@ -18,6 +18,10 @@ const (
 	maxAuditPageSize    = 200
 	maxRequestBodyBytes = 4096
 
+	// maxCaseCloseBodyBytes fits a 10,000-character conclusion of four-byte
+	// runes plus 100 dispositions or 100 cases.
+	maxCaseCloseBodyBytes = 64 << 10
+
 	codeVersionConflict = "VERSION_CONFLICT"
 	codeStateConflict   = "STATE_CONFLICT"
 )
@@ -257,4 +261,39 @@ type cursorListResponse[T any] struct {
 type assignCaseRequest struct {
 	AssigneeID json.RawMessage `json:"assigneeId"`
 	Version    *int            `json:"version"`
+}
+
+// closeCaseRequest is the body of POST /cases/:caseId/close.
+type closeCaseRequest struct {
+	Outcome           string                    `json:"outcome"`
+	ClosureReason     string                    `json:"closureReason"`
+	Conclusion        string                    `json:"conclusion"`
+	AlertDispositions []alertDispositionRequest `json:"alertDispositions"`
+	Version           *int                      `json:"version"`
+}
+
+// alertDispositionRequest is one per-alert override.
+type alertDispositionRequest struct {
+	AlertID       string `json:"alertId"`
+	Outcome       string `json:"outcome"`
+	ClosureReason string `json:"closureReason"`
+}
+
+// bulkCloseRequest is the body of POST /cases/bulk-close.
+type bulkCloseRequest struct {
+	Cases         []bulkCloseCaseRequest `json:"cases"`
+	Outcome       string                 `json:"outcome"`
+	ClosureReason string                 `json:"closureReason"`
+	Conclusion    string                 `json:"conclusion"`
+}
+
+// bulkCloseCaseRequest names one case and the version the client read.
+type bulkCloseCaseRequest struct {
+	ID      string `json:"id"`
+	Version *int   `json:"version"`
+}
+
+// bulkCloseResponse is the bulk close result list.
+type bulkCloseResponse struct {
+	Results []cases.BulkCloseResult `json:"results"`
 }

@@ -600,6 +600,74 @@ func TestRecordRedactsHrefKeys(t *testing.T) {
 	}
 }
 
+func TestRedactValues(t *testing.T) {
+	values := map[string]any{
+		"additional": map[string]any{
+			"api_key":     "s1",
+			"private-key": "s2",
+			"user":        "u1",
+		},
+		"network":   map[string]any{"http": map[string]any{"Authorization": "Bearer s3"}},
+		"list":      []any{map[string]any{"session_id": "s4"}},
+		"token_ref": "keep",
+	}
+
+	redacted, paths, err := audit.RedactValues(values)
+	if err != nil {
+		t.Fatalf("RedactValues: %v", err)
+	}
+
+	additional, ok := redacted["additional"].(map[string]any)
+	if !ok {
+		t.Fatalf("redacted additional = %T, want an object", redacted["additional"])
+	}
+	if additional["api_key"] != redactedValue || additional["private-key"] != redactedValue {
+		t.Errorf("redacted additional = %v, want both secrets redacted", additional)
+	}
+	if additional["user"] != "u1" {
+		t.Errorf("redacted additional.user = %v, want u1", additional["user"])
+	}
+	network, ok := redacted["network"].(map[string]any)
+	if !ok {
+		t.Fatalf("redacted network = %T, want an object", redacted["network"])
+	}
+	httpFields, ok := network["http"].(map[string]any)
+	if !ok {
+		t.Fatalf("redacted network.http = %T, want an object", network["http"])
+	}
+	if httpFields["Authorization"] != redactedValue {
+		t.Errorf("redacted network.http.Authorization = %v, want %s", httpFields["Authorization"], redactedValue)
+	}
+	list, ok := redacted["list"].([]any)
+	if !ok || len(list) != 1 {
+		t.Fatalf("redacted list = %T %v, want one object", redacted["list"], redacted["list"])
+	}
+	session, ok := list[0].(map[string]any)
+	if !ok {
+		t.Fatalf("redacted list[0] = %T, want an object", list[0])
+	}
+	if session["session_id"] != redactedValue {
+		t.Errorf("redacted list[0].session_id = %v, want %s", session["session_id"], redactedValue)
+	}
+	if redacted["token_ref"] != "keep" {
+		t.Errorf("redacted token_ref = %v, want the reference kept", redacted["token_ref"])
+	}
+
+	wantPaths := []string{
+		"additional.api_key", "additional.private-key",
+		"list[0].session_id", "network.http.Authorization",
+	}
+	if !slices.Equal(paths, wantPaths) {
+		t.Errorf("redacted paths = %v, want %v", paths, wantPaths)
+	}
+
+	if values["additional"].(map[string]any)["api_key"] != "s1" ||
+		values["additional"].(map[string]any)["private-key"] != "s2" ||
+		values["network"].(map[string]any)["http"].(map[string]any)["Authorization"] != "Bearer s3" {
+		t.Errorf("RedactValues changed the caller's map: %v", values)
+	}
+}
+
 func TestListFiltersByEachEqualityField(t *testing.T) {
 	db := databasetest.New(t)
 	matchActorID := "actor-filter"
