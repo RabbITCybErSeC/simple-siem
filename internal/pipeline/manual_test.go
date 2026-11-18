@@ -140,7 +140,7 @@ func startWhenManualLockFree(t *testing.T, manualRuns *ManualRuns, pipelineID st
 	var id string
 	eventually(t, func() bool {
 		var err error
-		id, err = manualRuns.Start(context.Background(), pipelineID, window)
+		id, err = manualRuns.Start(context.Background(), pipelineID, window, nil)
 		switch {
 		case err == nil:
 			return true
@@ -218,7 +218,7 @@ func TestManualRunsStartAndFinish(t *testing.T) {
 	window := validManualWindow()
 
 	startContext, cancelStart := context.WithCancel(context.Background())
-	id, err := manualRuns.Start(startContext, testPipelineID, window)
+	id, err := manualRuns.Start(startContext, testPipelineID, window, nil)
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -260,7 +260,7 @@ func TestManualRunsRejectsConcurrentRun(t *testing.T) {
 	second := NewManualRuns(runner)
 	window := validManualWindow()
 
-	firstID, err := first.Start(context.Background(), testPipelineID, window)
+	firstID, err := first.Start(context.Background(), testPipelineID, window, nil)
 	if err != nil {
 		t.Fatalf("first Start() error = %v", err)
 	}
@@ -270,14 +270,14 @@ func TestManualRunsRejectsConcurrentRun(t *testing.T) {
 	<-fake.entered
 
 	rowsBefore := countRunRows(t, database)
-	if _, err := second.Start(context.Background(), testPipelineID, window); !errors.Is(err, ErrRunInProgress) {
+	if _, err := second.Start(context.Background(), testPipelineID, window, nil); !errors.Is(err, ErrRunInProgress) {
 		t.Errorf("second Start() error = %v, want ErrRunInProgress", err)
 	}
 	if rowsAfter := countRunRows(t, database); rowsAfter != rowsBefore {
 		t.Errorf("run rows after the rejected Start = %d, want the unchanged %d", rowsAfter, rowsBefore)
 	}
 
-	secondID, err := second.Start(context.Background(), secondPipelineID, window)
+	secondID, err := second.Start(context.Background(), secondPipelineID, window, nil)
 	if err != nil {
 		t.Fatalf("Start() of another pipeline error = %v, want no block", err)
 	}
@@ -328,7 +328,7 @@ func TestManualRunsWindowValidation(t *testing.T) {
 	rowsBefore := countRunRows(t, database)
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := manualRuns.Start(context.Background(), testPipelineID, test.window)
+			_, err := manualRuns.Start(context.Background(), testPipelineID, test.window, nil)
 			var windowError WindowError
 			if !errors.As(err, &windowError) {
 				t.Fatalf("Start() error = %v, want a WindowError", err)
@@ -350,13 +350,43 @@ func TestManualRunsUnknownPipeline(t *testing.T) {
 	fake := newManualFetcher()
 	manualRuns, database := newManualRunner(t, fake)
 
-	_, err := manualRuns.Start(context.Background(), "missing", validManualWindow())
+	_, err := manualRuns.Start(context.Background(), "missing", validManualWindow(), nil)
 	if !errors.Is(err, ErrUnknownPipeline) {
 		t.Errorf("Start() error = %v, want ErrUnknownPipeline", err)
 	}
 	if count := countRunRows(t, database); count != 0 {
 		t.Errorf("run rows = %d, want 0", count)
 	}
+	if err := manualRuns.Shutdown(context.Background()); err != nil {
+		t.Errorf("Shutdown() error = %v", err)
+	}
+}
+
+func TestManualRunsBeforeRunFailureLeavesNoRowOrLock(t *testing.T) {
+	fake := newManualFetcher()
+	manualRuns, database := newManualRunner(t, fake)
+	window := validManualWindow()
+
+	_, err := manualRuns.Start(context.Background(), testPipelineID, window, func(string) error {
+		return errors.New("audit failed")
+	})
+	if err == nil || err.Error() != "audit failed" {
+		t.Fatalf("Start() error = %v, want the beforeRun failure", err)
+	}
+	if count := countRunRows(t, database); count != 0 {
+		t.Errorf("run rows after a failed beforeRun = %d, want 0", count)
+	}
+	if len(fake.entered) != 0 {
+		t.Error("a run reached the fetcher after a failed beforeRun")
+	}
+
+	id, err := manualRuns.Start(context.Background(), testPipelineID, window, nil)
+	if err != nil {
+		t.Fatalf("Start() after a failed beforeRun error = %v, want the lock free", err)
+	}
+	<-fake.entered
+	close(fake.release)
+	waitForFinishedRun(t, database, id, StatusOK)
 	if err := manualRuns.Shutdown(context.Background()); err != nil {
 		t.Errorf("Shutdown() error = %v", err)
 	}
@@ -369,7 +399,7 @@ func TestManualRunsShutdown(t *testing.T) {
 		if err := manualRuns.Shutdown(context.Background()); err != nil {
 			t.Fatalf("Shutdown() error = %v, want nil", err)
 		}
-		if _, err := manualRuns.Start(context.Background(), testPipelineID, validManualWindow()); !errors.Is(err, ErrServerShutdown) {
+		if _, err := manualRuns.Start(context.Background(), testPipelineID, validManualWindow(), nil); !errors.Is(err, ErrServerShutdown) {
 			t.Errorf("Start() after Shutdown() error = %v, want ErrServerShutdown", err)
 		}
 	})
@@ -377,7 +407,7 @@ func TestManualRunsShutdown(t *testing.T) {
 	t.Run("cancels a blocking run", func(t *testing.T) {
 		fake := newManualFetcher()
 		manualRuns, database := newManualRunner(t, fake)
-		id, err := manualRuns.Start(context.Background(), testPipelineID, validManualWindow())
+		id, err := manualRuns.Start(context.Background(), testPipelineID, validManualWindow(), nil)
 		if err != nil {
 			t.Fatalf("Start() error = %v", err)
 		}

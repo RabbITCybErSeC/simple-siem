@@ -1,0 +1,471 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"maps"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
+	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
+	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
+	"github.com/RabbITCybErSeC/simple-siem/internal/config"
+	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
+	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
+	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+type detectionListResponse struct {
+	Data []detectionItem `json:"data"`
+}
+
+type detectionItem struct {
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Severity       string            `json:"severity"`
+	Status         string            `json:"status"`
+	ActiveVersion  string            `json:"activeVersion"`
+	Schedule       detectionSchedule `json:"schedule"`
+	Inputs         []detectionInput  `json:"inputs"`
+	InactiveReason *string           `json:"inactiveReason"`
+	LastRun        *detectionRunItem `json:"lastRun"`
+	Alerting       detectionAlerting `json:"alerting"`
+}
+
+type detectionSchedule struct {
+	Every  *string `json:"every"`
+	Window string  `json:"window"`
+}
+
+type detectionInput struct {
+	Dataset   string  `json:"dataset"`
+	Watermark *string `json:"watermark"`
+}
+
+type detectionRunItem struct {
+	ID         string `json:"id"`
+	Status     string `json:"status"`
+	Mode       string `json:"mode"`
+	Trigger    string `json:"trigger"`
+	Proposals  int    `json:"proposals"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+type detectionAlerting struct {
+	Mode           string `json:"mode"`
+	CoalesceWindow string `json:"coalesceWindow"`
+	MaxAlertSpan   string `json:"maxAlertSpan"`
+}
+
+type detectionRunRequest struct {
+	Window *runWindowRequest `json:"window"`
+	Mode   string            `json:"mode"`
+}
+
+type detectionRunResponse struct {
+	ID                    string  `json:"id"`
+	Status                string  `json:"status"`
+	Mode                  string  `json:"mode"`
+	Trigger               string  `json:"trigger"`
+	WindowStart           string  `json:"windowStart"`
+	WindowEnd             string  `json:"windowEnd"`
+	Revision              int     `json:"revision"`
+	RowsRead              int     `json:"rowsRead"`
+	Proposals             int     `json:"proposals"`
+	AlertsCreated         int     `json:"alertsCreated"`
+	AlertsMerged          int     `json:"alertsMerged"`
+	ProposalsDeduplicated int     `json:"proposalsDeduplicated"`
+	DurationMs            int64   `json:"durationMs"`
+	Error                 *string `json:"error"`
+}
+
+type fixtureTestResponse struct {
+	Passed      bool                      `json:"passed"`
+	Differences []string                  `json:"differences"`
+	Proposals   []fixtureProposalResponse `json:"proposals"`
+}
+
+type fixtureProposalResponse struct {
+	Subject  udm.Event         `json:"subject"`
+	Summary  string            `json:"summary"`
+	Details  map[string]string `json:"details"`
+	Severity string            `json:"severity"`
+	Evidence []fixtureEvidence `json:"evidence"`
+}
+
+type fixtureEvidence struct {
+	SourceKey dataset.SourceKey `json:"sourceKey"`
+	EventTime string            `json:"eventTime"`
+}
+
+type detectionHandler struct {
+	registry     detection.Registry
+	ids          []string
+	datasets     dataset.Store
+	runner       *detection.Runner
+	auditDB      *gorm.DB
+	auth         *auth.Service
+	writeTimeout time.Duration
+	logger       *slog.Logger
+	running      *fixtureRuns
+}
+
+type fixtureRuns struct {
+	mutex sync.Mutex
+	ids   map[string]bool
+}
+
+func newDetectionHandler(dependencies Dependencies) detectionHandler {
+	return detectionHandler{
+		registry:     dependencies.Registry,
+		ids:          slices.Sorted(maps.Keys(dependencies.Registry.Manifests)),
+		datasets:     dependencies.Datasets,
+		runner:       dependencies.Detections,
+		auditDB:      dependencies.AuditDatabase,
+		auth:         dependencies.Auth,
+		writeTimeout: dependencies.WriteTimeout,
+		logger:       dependencies.Logger,
+		running:      &fixtureRuns{ids: make(map[string]bool)},
+	}
+}
+
+func (handler detectionHandler) list(c *gin.Context) {
+	if _, ok := allowedQuery(c); !ok {
+		return
+	}
+	items, err := handler.items(c.Request.Context())
+	if err != nil {
+		internalError(c, handler.logger, err)
+		return
+	}
+	c.JSON(http.StatusOK, detectionListResponse{Data: items})
+}
+
+func (handler detectionHandler) get(c *gin.Context) {
+	if _, ok := allowedQuery(c); !ok {
+		return
+	}
+	manifest, found := handler.registry.Manifests[c.Param("detectionId")]
+	if !found {
+		writeError(c, http.StatusNotFound, codeNotFound, "detection not found")
+		return
+	}
+	ctx := c.Request.Context()
+	statuses, err := detection.Statuses(ctx, handler.auditDB, handler.registry)
+	if err != nil {
+		internalError(c, handler.logger, err)
+		return
+	}
+	lastRuns, err := detection.LastRuns(ctx, handler.auditDB, []string{manifest.ID})
+	if err != nil {
+		internalError(c, handler.logger, err)
+		return
+	}
+	watermarks, err := handler.datasets.Watermarks(ctx,
+		detectionDatasets([]config.DetectionManifest{manifest}))
+	if err != nil {
+		internalError(c, handler.logger, err)
+		return
+	}
+	item := handler.item(manifest, statuses[manifest.ID], lastRuns[manifest.ID], watermarks)
+	c.JSON(http.StatusOK, item)
+}
+
+func (handler detectionHandler) run(c *gin.Context) {
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	manifest, found := handler.registry.Manifests[c.Param("detectionId")]
+	if !found {
+		writeError(c, http.StatusNotFound, codeNotFound, "detection not found")
+		return
+	}
+	var request detectionRunRequest
+	if !decodeJSONBody(c, &request) {
+		return
+	}
+	start, end, ok := parseDetectionRunWindow(c, request.Window, manifest)
+	if !ok {
+		return
+	}
+	mode := request.Mode
+	if mode == "" {
+		mode = "SHADOW"
+	}
+	if mode != "SHADOW" && mode != "ENABLED" {
+		invalidParameter(c, "mode")
+		return
+	}
+	if mode == "ENABLED" && !actor.Can("detection:write") {
+		denyPermission(c, handler.auth, handler.logger, actor, "detection:write")
+		return
+	}
+	if detection.RunBound(manifest)+5*time.Second > handler.writeTimeout {
+		writeError(c, http.StatusConflict, codeStateConflict,
+			"budget too long for a synchronous run; use simple-siem detect")
+		return
+	}
+	if warning, inactive := handler.registry.Inactive[manifest.ID]; inactive {
+		writeError(c, http.StatusConflict, codeStateConflict, warning)
+		return
+	}
+	statuses, err := detection.Statuses(c.Request.Context(), handler.auditDB, handler.registry)
+	if err != nil {
+		internalError(c, handler.logger, err)
+		return
+	}
+	status := statuses[manifest.ID]
+	if mode == "ENABLED" && status != string(alerts.RuntimeStatusEnabled) {
+		writeError(c, http.StatusConflict, codeStateConflict, "detection is not enabled")
+		return
+	}
+
+	event := audit.Event{
+		EventName:     "simple_siem.detection.run_requested",
+		EventCategory: "DETECTION",
+		EventOutcome:  "SUCCESS",
+		TargetType:    "DETECTION",
+		TargetID:      manifest.ID,
+		Action:        "run",
+		Changes: map[string]any{
+			"mode":        mode,
+			"windowStart": formatInstant(start),
+			"windowEnd":   formatInstant(end),
+		},
+	}
+	if err := recordUserAudit(c, handler.auditDB, event); err != nil {
+		internalError(c, handler.logger, err)
+		return
+	}
+
+	result, err := handler.runner.RunWindow(c.Request.Context(), handler.registry.Registrations[manifest.ID], end,
+		detection.RunOptions{Shadow: mode != "ENABLED", NoWait: true})
+	if err != nil {
+		writeDetectionRunError(c, handler.logger, err)
+		return
+	}
+	response := detectionRunResponse{
+		ID:                    result.RunID,
+		Status:                string(result.Status),
+		Mode:                  string(result.Mode),
+		Trigger:               string(result.Trigger),
+		WindowStart:           formatInstant(result.WindowStart),
+		WindowEnd:             formatInstant(result.WindowEnd),
+		Revision:              result.Revision,
+		RowsRead:              result.RowsRead,
+		Proposals:             result.Proposals,
+		AlertsCreated:         result.AlertsCreated,
+		AlertsMerged:          result.AlertsMerged,
+		ProposalsDeduplicated: result.ProposalsDeduplicated,
+		DurationMs:            result.DurationMs,
+	}
+	if result.Error != "" {
+		response.Error = &result.Error
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+// parseDetectionRunWindow checks the posted window against the manifest size.
+func parseDetectionRunWindow(c *gin.Context, request *runWindowRequest,
+	manifest config.DetectionManifest) (time.Time, time.Time, bool) {
+	start, end, ok := parseRunWindow(c, request)
+	if !ok {
+		return time.Time{}, time.Time{}, false
+	}
+	if end.Sub(start) != time.Duration(manifest.Window.Size) {
+		invalidParameter(c, "window")
+		return time.Time{}, time.Time{}, false
+	}
+	return start, end, true
+}
+
+// writeDetectionRunError maps a runner failure to the route's response.
+func writeDetectionRunError(c *gin.Context, logger *slog.Logger, err error) {
+	switch {
+	case errors.Is(err, detection.ErrRunInProgress):
+		writeError(c, http.StatusConflict, codeRunInProgress, err.Error())
+	case errors.Is(err, detection.ErrInputNotReady), errors.Is(err, detection.ErrDetectionInactive):
+		writeError(c, http.StatusConflict, codeStateConflict, err.Error())
+	case errors.Is(err, detection.ErrInvalidWindow):
+		writeError(c, http.StatusBadRequest, codeValidationError, err.Error())
+	case errors.Is(err, detection.ErrUnknownDetection):
+		writeError(c, http.StatusNotFound, codeNotFound, "detection not found")
+	default:
+		internalError(c, logger, err)
+	}
+}
+
+func (handler detectionHandler) test(c *gin.Context) {
+	manifest, found := handler.registry.Manifests[c.Param("detectionId")]
+	if !found {
+		writeError(c, http.StatusNotFound, codeNotFound, "detection not found")
+		return
+	}
+	if !handler.running.begin(manifest.ID) {
+		writeError(c, http.StatusConflict, codeRunInProgress, "a fixture test of this detection is in progress")
+		return
+	}
+	defer handler.running.end(manifest.ID)
+
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+	data, err := io.ReadAll(body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(c, http.StatusBadRequest, codeValidationError, "request body too large")
+			return
+		}
+		writeError(c, http.StatusBadRequest, codeValidationError, "invalid request body")
+		return
+	}
+	fixture, err := detection.ParseFixture(data)
+	if err != nil {
+		if errors.Is(err, detection.ErrFixtureInvalid) {
+			writeError(c, http.StatusBadRequest, codeValidationError, err.Error())
+			return
+		}
+		internalError(c, handler.logger, err)
+		return
+	}
+	result, err := detection.EvaluateFixtureData(handler.registry.Registrations[manifest.ID], manifest, fixture)
+	if err != nil {
+		if errors.Is(err, detection.ErrFixtureInvalid) {
+			writeError(c, http.StatusBadRequest, codeValidationError, err.Error())
+			return
+		}
+		internalError(c, handler.logger, err)
+		return
+	}
+
+	response := fixtureTestResponse{
+		Passed:      result.Passed,
+		Differences: result.Differences,
+		Proposals:   make([]fixtureProposalResponse, 0, len(result.Proposals)),
+	}
+	if response.Differences == nil {
+		response.Differences = []string{}
+	}
+	for _, proposal := range result.Proposals {
+		evidence := make([]fixtureEvidence, 0, len(proposal.Evidence))
+		for _, item := range proposal.Evidence {
+			evidence = append(evidence, fixtureEvidence{
+				SourceKey: item.SourceKey,
+				EventTime: formatInstant(item.EventTime),
+			})
+		}
+		response.Proposals = append(response.Proposals, fixtureProposalResponse{
+			Subject:  alerts.Redact(proposal.Subject),
+			Summary:  proposal.Summary,
+			Details:  alerts.RedactDetails(proposal.Details),
+			Severity: string(proposal.Severity),
+			Evidence: evidence,
+		})
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+// begin reserves one fixture test slot for a detection, false when it is held.
+func (runs *fixtureRuns) begin(detectionID string) bool {
+	runs.mutex.Lock()
+	defer runs.mutex.Unlock()
+	if runs.ids[detectionID] {
+		return false
+	}
+	runs.ids[detectionID] = true
+	return true
+}
+
+// end releases a fixture test slot.
+func (runs *fixtureRuns) end(detectionID string) {
+	runs.mutex.Lock()
+	defer runs.mutex.Unlock()
+	delete(runs.ids, detectionID)
+}
+
+// items builds every detection item in id order.
+func (handler detectionHandler) items(ctx context.Context) ([]detectionItem, error) {
+	manifests := make([]config.DetectionManifest, 0, len(handler.ids))
+	for _, id := range handler.ids {
+		manifests = append(manifests, handler.registry.Manifests[id])
+	}
+	statuses, err := detection.Statuses(ctx, handler.auditDB, handler.registry)
+	if err != nil {
+		return nil, err
+	}
+	lastRuns, err := detection.LastRuns(ctx, handler.auditDB, handler.ids)
+	if err != nil {
+		return nil, err
+	}
+	watermarks, err := handler.datasets.Watermarks(ctx, detectionDatasets(manifests))
+	if err != nil {
+		return nil, err
+	}
+	items := make([]detectionItem, 0, len(handler.ids))
+	for _, id := range handler.ids {
+		item := handler.item(handler.registry.Manifests[id], statuses[id], lastRuns[id], watermarks)
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+// detectionDatasets lists the distinct datasets the given detections read.
+func detectionDatasets(manifests []config.DetectionManifest) []string {
+	distinct := make(map[string]bool, len(manifests))
+	for _, manifest := range manifests {
+		for _, input := range manifest.Inputs {
+			distinct[input.Dataset] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(distinct))
+}
+
+// item composes one detection's manifest, runtime status, and inputs.
+func (handler detectionHandler) item(manifest config.DetectionManifest,
+	status string, lastRun detection.RunSummary,
+	watermarks map[string]dataset.Watermark) detectionItem {
+	item := detectionItem{
+		ID:            manifest.ID,
+		Name:          manifest.Name,
+		Severity:      manifest.Severity,
+		Status:        status,
+		ActiveVersion: manifest.Version,
+		Schedule: detectionSchedule{
+			Window: formatDuration(time.Duration(manifest.Window.Size)),
+		},
+		Alerting: detectionAlerting{
+			Mode:           manifest.Alerting.Mode,
+			CoalesceWindow: formatDuration(time.Duration(manifest.Alerting.CoalesceWindow)),
+			MaxAlertSpan:   formatDuration(time.Duration(manifest.Alerting.MaxAlertSpan)),
+		},
+	}
+	if manifest.Window.Every != 0 {
+		every := formatDuration(time.Duration(manifest.Window.Every))
+		item.Schedule.Every = &every
+	}
+	if warning, inactive := handler.registry.Inactive[manifest.ID]; inactive {
+		item.InactiveReason = &warning
+	}
+	item.Inputs = make([]detectionInput, 0, len(manifest.Inputs))
+	for _, input := range manifest.Inputs {
+		item.Inputs = append(item.Inputs, detectionInput{
+			Dataset:   input.Dataset,
+			Watermark: watermarkPointer(watermarks[input.Dataset].DatasetWatermark),
+		})
+	}
+	if lastRun.ID != "" {
+		item.LastRun = &detectionRunItem{
+			ID:         lastRun.ID,
+			Status:     string(lastRun.Status),
+			Mode:       string(lastRun.Mode),
+			Trigger:    string(lastRun.Trigger),
+			Proposals:  lastRun.Proposals,
+			DurationMs: lastRun.DurationMs,
+		}
+	}
+	return item
+}

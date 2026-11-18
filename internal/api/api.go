@@ -97,6 +97,23 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	alertReads.GET("/:alertId/occurrences", alertHandlers.occurrences)
 	alertReads.GET("/:alertId/evidence", alertHandlers.evidence)
 
+	pipelineHandlers := newPipelineHandler(dependencies)
+	detectionHandlers := newDetectionHandler(dependencies)
+	authenticated.GET("/pipelines",
+		requirePermission(dependencies.Auth, dependencies.Logger, "pipeline:read"), pipelineHandlers.list)
+	authenticated.GET("/pipelines/:pipelineId",
+		requirePermission(dependencies.Auth, dependencies.Logger, "pipeline:read"), pipelineHandlers.get)
+	authenticated.POST("/pipelines/:pipelineId/runs",
+		requirePermission(dependencies.Auth, dependencies.Logger, "pipeline:run"), pipelineHandlers.run)
+	authenticated.GET("/detections",
+		requirePermission(dependencies.Auth, dependencies.Logger, "detection:read"), detectionHandlers.list)
+	authenticated.GET("/detections/:detectionId",
+		requirePermission(dependencies.Auth, dependencies.Logger, "detection:read"), detectionHandlers.get)
+	authenticated.POST("/detections/:detectionId/runs",
+		requirePermission(dependencies.Auth, dependencies.Logger, "detection:run"), detectionHandlers.run)
+	authenticated.POST("/detections/:detectionId/test",
+		requirePermission(dependencies.Auth, dependencies.Logger, "detection:run"), detectionHandlers.test)
+
 	router.NoRoute(web.page)
 	return router
 }

@@ -18,8 +18,11 @@ func NewManualRuns(runner *Runner) *ManualRuns {
 }
 
 // Start validates the window, takes the manual-run lock, reserves a run id,
-// starts the run in the background, and returns the id.
-func (manualRuns *ManualRuns) Start(ctx context.Context, pipelineID string, window Window) (string, error) {
+// starts the run in the background, and returns the id. beforeRun runs after
+// the lock and id are held, before the goroutine starts; an error releases
+// the lock and starts nothing.
+func (manualRuns *ManualRuns) Start(ctx context.Context, pipelineID string, window Window,
+	beforeRun func(runID string) error) (string, error) {
 	manualRuns.mutex.Lock()
 	shutdown := manualRuns.shutdown
 	manualRuns.mutex.Unlock()
@@ -62,6 +65,14 @@ func (manualRuns *ManualRuns) Start(ctx context.Context, pipelineID string, wind
 	}
 	manualRuns.waiter.Add(1)
 	manualRuns.mutex.Unlock()
+
+	if beforeRun != nil {
+		if err := beforeRun(runID); err != nil {
+			manualRuns.waiter.Done()
+			manualRuns.release(connection, pipelineID)
+			return "", err
+		}
+	}
 
 	go manualRuns.run(connection, pipelineID, runID, window)
 	return runID, nil

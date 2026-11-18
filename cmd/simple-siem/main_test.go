@@ -19,12 +19,15 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/detections"
+	"github.com/RabbITCybErSeC/simple-siem/internal/api"
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
+	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
+	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher"
 	"github.com/RabbITCybErSeC/simple-siem/internal/pipeline"
 	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"github.com/RabbITCybErSeC/simple-siem/internal/version"
@@ -1338,7 +1341,7 @@ func TestRunMigrateAppliesPendingMigrations(t *testing.T) {
 
 func TestNewHTTPServerSetsTimeouts(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	server := newHTTPServer(config.Config{Listen: "127.0.0.1:0"}, nil, nil, nil, logger)
+	server := newHTTPServer(config.Config{Listen: "127.0.0.1:0"}, api.Dependencies{Logger: logger})
 
 	timeouts := []struct {
 		name string
@@ -1369,7 +1372,7 @@ func TestServeHTTPCompletesInFlightRequest(t *testing.T) {
 	defer cancel()
 
 	exitCode := make(chan int, 1)
-	go func() { exitCode <- serveHTTP(ctx, server, 5*time.Second) }()
+	go func() { exitCode <- serveHTTP(ctx, server, nil, 5*time.Second) }()
 	waitForListener(t, address)
 
 	type requestResult struct {
@@ -1428,7 +1431,7 @@ func TestServeHTTPTimeoutCutsOffRequest(t *testing.T) {
 	defer cancel()
 
 	exitCode := make(chan int, 1)
-	go func() { exitCode <- serveHTTP(ctx, server, time.Second) }()
+	go func() { exitCode <- serveHTTP(ctx, server, nil, time.Second) }()
 	waitForListener(t, address)
 
 	go func() {
@@ -1754,6 +1757,245 @@ func TestRunServeWarnsWithoutUsers(t *testing.T) {
 			t.Errorf("stdout %q does not contain %q", stdout.String(), fragment)
 		}
 	}
+	if !strings.Contains(stdout.String(), "no --config-dir: serving without pipelines; every detection is inactive") {
+		t.Errorf("stdout %q does not contain the no-config warning", stdout.String())
+	}
+}
+
+func TestRunServeWithoutConfigDirListsNoPipelines(t *testing.T) {
+	database, baseGetenv := newAdminTestDatabase(t)
+	service := newAdminTestService(t, database)
+	if _, err := service.CreateAdmin(context.Background(), "admin@example.com", "Admin User", cliTestPassword); err != nil {
+		t.Fatalf("CreateAdmin: %v", err)
+	}
+	address := reserveAddress(t)
+	getenv := func(name string) string {
+		if name == "SIMPLE_SIEM_LISTEN" {
+			return address
+		}
+		return baseGetenv(name)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	exitCode := make(chan int, 1)
+	go func() {
+		exitCode <- run(ctx, []string{"serve"}, getenv, strings.NewReader(""), &stdout, &stderr)
+	}()
+	waitForListener(t, address)
+
+	login, err := http.Post("http://"+address+"/api/v1/auth/login", "application/json",
+		strings.NewReader(fmt.Sprintf(`{"email":%q,"password":%q}`, "admin@example.com", cliTestPassword)))
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	var loginBody struct {
+		SessionToken string `json:"sessionToken"`
+	}
+	if err := json.NewDecoder(login.Body).Decode(&loginBody); err != nil {
+		_ = login.Body.Close()
+		t.Fatalf("decode login: %v", err)
+	}
+	_ = login.Body.Close()
+
+	request, err := http.NewRequest(http.MethodGet, "http://"+address+"/api/v1/pipelines", nil)
+	if err != nil {
+		t.Fatalf("build the pipelines request: %v", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+loginBody.SessionToken)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("GET pipelines: %v", err)
+	}
+	var body struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+		_ = response.Body.Close()
+		t.Fatalf("decode pipelines: %v", err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK || body.Data == nil || len(body.Data) != 0 {
+		t.Errorf("GET /pipelines = %d %v, want 200 with an empty array", response.StatusCode, body.Data)
+	}
+
+	cancel()
+	select {
+	case status := <-exitCode:
+		if status != 0 {
+			t.Fatalf("serve status = %d, want 0; stderr: %s", status, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not stop after the context was cancelled")
+	}
+}
+
+func TestRunServeRefusesInvalidConfigDir(t *testing.T) {
+	_, baseGetenv := newAdminTestDatabase(t)
+	directory := runCommandConfig(t, "https://es.example.internal:9200")
+	path := filepath.Join(directory, "pipelines", "auth-events.yaml")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read pipeline file: %v", err)
+	}
+	content = bytes.Replace(content, []byte("ref: elastic-dev"), []byte("ref: missing"), 1)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatalf("write pipeline file: %v", err)
+	}
+	getenv := func(name string) string {
+		switch name {
+		case "ELASTICSEARCH_USERNAME":
+			return "test-user"
+		case "ELASTICSEARCH_PASSWORD":
+			return "test-password"
+		}
+		return baseGetenv(name)
+	}
+
+	var stdout, stderr bytes.Buffer
+	status := run(context.Background(), []string{"serve", "--config-dir", directory},
+		getenv, strings.NewReader(""), &stdout, &stderr)
+	if status != 1 {
+		t.Fatalf("serve with an invalid config dir status = %d, want 1; stderr: %s", status, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "missing") {
+		t.Errorf("stderr = %q, want it to name the missing fetcher", stderr.String())
+	}
+}
+
+type blockingServeFetcher struct {
+	entered chan struct{}
+}
+
+func (fake *blockingServeFetcher) Fetch(ctx context.Context, _ fetcher.FetchRequest,
+	_ func([]fetcher.SourceRecord) error) (fetcher.FetchStatus, error) {
+	close(fake.entered)
+	<-ctx.Done()
+	return fetcher.FetchStatus{
+		Status: fetcher.StatusFailed,
+		Errors: []fetcher.FetchError{{Code: fetcher.ErrorCodeCanceled, Message: ctx.Err().Error()}},
+	}, ctx.Err()
+}
+
+func TestServeHTTPShutsDownManualRun(t *testing.T) {
+	db := databasetest.New(t)
+	directory := t.TempDir()
+	mappingPath := filepath.Join(directory, "mappings", "auth.yaml")
+	if err := os.MkdirAll(filepath.Dir(mappingPath), 0o755); err != nil {
+		t.Fatalf("create mapping directory: %v", err)
+	}
+	if err := os.WriteFile(mappingPath, []byte(runTestMapping), 0o600); err != nil {
+		t.Fatalf("write mapping: %v", err)
+	}
+	retention := config.Duration(24 * time.Hour)
+	lateness := config.Duration(10 * time.Minute)
+	files := config.Files{
+		Directory: directory,
+		System: config.System{
+			Version: "0.1",
+			Stores: config.Stores{DatasetCache: config.DatasetCacheStore{
+				Type:                   "postgres",
+				DefaultRetention:       retention,
+				DefaultAllowedLateness: lateness,
+			}},
+			Runner: config.RunnerSettings{BatchSize: 5000, MaxQuarantineRatio: 0.10},
+		},
+		Fetchers: map[string]config.FetcherInstance{"elastic-dev": {
+			ID:   "elastic-dev",
+			Type: "elasticsearch",
+			Defaults: config.FetcherDefaults{
+				TimeField:      "@timestamp",
+				FetchTimeField: "event.ingested",
+			},
+		}},
+		QueryTemplates: map[string]config.QueryTemplate{"auth-events": {
+			ID:          "auth-events",
+			FetcherType: "elasticsearch",
+			Version:     "0.1.0",
+			RawQuery:    map[string]any{"query": map[string]any{"match_all": map[string]any{}}},
+		}},
+		Pipelines: []config.Pipeline{{
+			ID:      "auth-events",
+			Version: "0.1.0",
+			Schedule: config.Schedule{
+				Timeout:     config.Duration(10 * time.Second),
+				IngestDelay: config.Duration(time.Minute),
+				Overlap:     config.Duration(time.Minute),
+				MaxCatchUp:  config.Duration(6 * time.Hour),
+			},
+			Fetchers: []config.FetcherStep{{
+				ID:  "auth",
+				Ref: "elastic-dev",
+				Inputs: map[string]config.Input{
+					"index":          {Literal: "auth-*"},
+					"query_template": {Literal: "auth-events"},
+				},
+			}},
+			Processors: []config.Processor{{
+				ID:       "to-udm",
+				Type:     "converter",
+				From:     "auth.records",
+				Mappings: []string{"mappings/auth.yaml"},
+				Output:   "udm.auth_events",
+			}},
+			Outputs: map[string]config.Output{
+				"auth_events": {
+					From:            "udm.auth_events",
+					Retention:       &retention,
+					AllowedLateness: &lateness,
+				},
+			},
+		}},
+	}
+	fake := &blockingServeFetcher{entered: make(chan struct{})}
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	runner := &pipeline.Runner{
+		Files:    files,
+		Database: db,
+		Store:    dataset.NewPostgresStore(db),
+		NewFetcher: func(config.FetcherInstance) (fetcher.Fetcher, error) {
+			return fake, nil
+		},
+		Logger: logger,
+	}
+	manualRuns := pipeline.NewManualRuns(runner)
+	now := time.Now().UTC().Truncate(time.Second)
+	runID, err := manualRuns.Start(context.Background(), "auth-events",
+		pipeline.Window{Start: now.Add(-2 * time.Hour), End: now.Add(-time.Hour)}, nil)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	waitForSignal(t, fake.entered, "the manual run did not reach the fetcher")
+
+	server, address := newTestServer(t, http.NotFoundHandler())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	exitCode := make(chan int, 1)
+	go func() { exitCode <- serveHTTP(ctx, server, manualRuns, time.Second) }()
+	waitForListener(t, address)
+	cancel()
+
+	select {
+	case status := <-exitCode:
+		if status != 1 {
+			t.Errorf("serveHTTP() status = %d, want 1", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveHTTP did not return after the shutdown timeout")
+	}
+
+	var row struct {
+		Status string  `gorm:"column:status"`
+		Error  *string `gorm:"column:error"`
+	}
+	mustScan(t, db, &row, "SELECT status, error FROM pipeline_runs WHERE id = ?", runID)
+	if row.Status != "FAILED" {
+		t.Errorf("manual run status = %q, want FAILED", row.Status)
+	}
+	if row.Error == nil || *row.Error != "interrupted by server shutdown" {
+		t.Errorf("manual run error = %v, want interrupted by server shutdown", row.Error)
+	}
 }
 
 func TestRunAdminUnknownSubcommand(t *testing.T) {
@@ -1779,7 +2021,8 @@ func TestNewHTTPServerWiresAuthService(t *testing.T) {
 	database, _ := newAdminTestDatabase(t)
 	service := newAdminTestService(t, database)
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	server := newHTTPServer(config.Config{Listen: "127.0.0.1:0"}, nil, database, service, logger)
+	server := newHTTPServer(config.Config{Listen: "127.0.0.1:0"},
+		api.Dependencies{Logger: logger, AuditDatabase: database, Auth: service})
 
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/auth/providers", nil)
 	response := httptest.NewRecorder()
@@ -1830,11 +2073,17 @@ func newHTTPServerWithLoggedInAdmin(t *testing.T) (*http.Server, *http.Cookie) {
 		t.Fatalf("CreateAdmin: %v", err)
 	}
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	server := newHTTPServer(config.Config{
+	settings := config.Config{
 		Listen:      "127.0.0.1:0",
 		Environment: config.EnvironmentProduction,
 		PublicURL:   "https://siem.example.com",
-	}, nil, database, service, logger)
+	}
+	server := newHTTPServer(settings, api.Dependencies{
+		Logger:        logger,
+		AuditDatabase: database,
+		Auth:          service,
+		Cases:         cases.NewService(database, settings.PublicURL, settings.MaxCasesPerHour),
+	})
 
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(
 		fmt.Sprintf(`{"email":%q,"password":%q}`, "admin@example.com", cliTestPassword),

@@ -1,19 +1,57 @@
 package detection
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"gorm.io/gorm"
 )
 
 // Registry is the validated set of compiled detections. Manifests holds every
-// compiled detection by id; Inactive holds the warning for detections whose
-// input no loaded pipeline writes.
+// compiled detection by id, Registrations holds the original registration by
+// the same id, and Inactive holds the warning for detections whose input no
+// loaded pipeline writes.
 type Registry struct {
-	Manifests map[string]config.DetectionManifest
-	Inactive  map[string]string
+	Manifests     map[string]config.DetectionManifest
+	Registrations map[string]Registration
+	Inactive      map[string]string
+
+	consumers map[string][]string
+}
+
+// Consumers lists the active detections that read a dataset, sorted by id. An
+// unread dataset has no consumers, never nil.
+func (registry Registry) Consumers(datasetName string) []string {
+	consumers := registry.consumers[datasetName]
+	if consumers == nil {
+		return []string{}
+	}
+	return consumers
+}
+
+// Statuses returns every detection's runtime status by id. A detection without
+// a runtime row gets its manifest's initial status.
+func Statuses(ctx context.Context, db *gorm.DB, registry Registry) (map[string]string, error) {
+	ids := slices.Sorted(maps.Keys(registry.Manifests))
+	runtimeStatuses, err := alerts.RuntimeStatuses(ctx, db, ids)
+	if err != nil {
+		return nil, err
+	}
+	statuses := make(map[string]string, len(registry.Manifests))
+	for id, manifest := range registry.Manifests {
+		status := runtimeStatuses[id]
+		if status == "" {
+			status = alerts.RuntimeStatus(manifest.InitialStatus)
+		}
+		statuses[id] = string(status)
+	}
+	return statuses, nil
 }
 
 // ValidateRegistrations parses and validates every compiled detection, then
@@ -30,8 +68,10 @@ func ValidateRegistrations(registrations []Registration, files config.Files) (Re
 	}
 
 	registry := Registry{
-		Manifests: make(map[string]config.DetectionManifest, len(registrations)),
-		Inactive:  make(map[string]string),
+		Manifests:     make(map[string]config.DetectionManifest, len(registrations)),
+		Registrations: make(map[string]Registration, len(registrations)),
+		Inactive:      make(map[string]string),
+		consumers:     make(map[string][]string),
 	}
 	active := make([]config.DetectionManifest, 0, len(registrations))
 	seen := make(map[string]bool, len(registrations))
@@ -53,6 +93,7 @@ func ValidateRegistrations(registrations []Registration, files config.Files) (Re
 		seen[manifest.ID] = true
 		problems = append(problems, catalogProblems(manifest)...)
 		registry.Manifests[manifest.ID] = manifest
+		registry.Registrations[manifest.ID] = registration
 
 		missingInput := ""
 		for _, input := range manifest.Inputs {
@@ -67,6 +108,18 @@ func ValidateRegistrations(registrations []Registration, files config.Files) (Re
 			continue
 		}
 		active = append(active, manifest)
+		readDatasets := make(map[string]bool, len(manifest.Inputs))
+		for _, input := range manifest.Inputs {
+			if readDatasets[input.Dataset] {
+				continue
+			}
+			readDatasets[input.Dataset] = true
+			registry.consumers[input.Dataset] = append(registry.consumers[input.Dataset], manifest.ID)
+		}
+	}
+
+	for datasetName := range registry.consumers {
+		slices.Sort(registry.consumers[datasetName])
 	}
 
 	if err := config.ValidateDetections(files, active); err != nil {

@@ -5,10 +5,15 @@ import (
 	"encoding/json"
 	"io/fs"
 	"log/slog"
+	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
+	"github.com/RabbITCybErSeC/simple-siem/internal/config"
+	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
+	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
+	"github.com/RabbITCybErSeC/simple-siem/internal/pipeline"
 	"gorm.io/gorm"
 )
 
@@ -54,6 +59,12 @@ type Dependencies struct {
 	Auth           *auth.Service
 	Cases          *cases.Service
 	Alerts         *alerts.Reader // alert read routes
+	Files          config.Files
+	Registry       detection.Registry
+	Datasets       dataset.Store
+	ManualRuns     *pipeline.ManualRuns
+	Detections     *detection.Runner
+	WriteTimeout   time.Duration
 	Web            fs.FS
 	TrustedProxies []string
 	PublicURL      string

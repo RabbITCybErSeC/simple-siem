@@ -88,6 +88,9 @@ type Store interface {
 	WriteBatch(ctx context.Context, transaction *gorm.DB, datasetName string, batch Batch) error
 	ReadWindow(ctx context.Context, datasetName string, start, end time.Time, filter Filter) iter.Seq2[Record, error]
 	Watermark(ctx context.Context, datasetName string) (Watermark, error)
+	// Watermarks reads several watermarks in one query. A name that does not
+	// name a dataset is absent from the map.
+	Watermarks(ctx context.Context, datasetNames []string) (map[string]Watermark, error)
 	Expire(ctx context.Context, transaction *gorm.DB, datasetName string, now time.Time) error
 }
 

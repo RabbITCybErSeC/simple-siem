@@ -1,0 +1,724 @@
+package api_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/RabbITCybErSeC/simple-siem/detections"
+	"github.com/RabbITCybErSeC/simple-siem/internal/api"
+	"github.com/RabbITCybErSeC/simple-siem/internal/config"
+	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
+	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
+	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"gorm.io/gorm"
+)
+
+const (
+	positiveFixturePath   = "../../detections/bruteforcelogin/testdata/positive.json"
+	codeStateConflictName = "STATE_CONFLICT"
+)
+
+// testFixtureManifestTemplate is the manifest the fixture-test cases share.
+const testFixtureManifestTemplate = `id: %s
+version: 1.0.0
+name: %s
+severity: HIGH
+inputs:
+  - dataset: auth_events
+    eventTypes: [USER_LOGIN]
+window:
+  size: 15m
+  every: 5m
+budgets:
+  timeout: 30s
+  maxRows: 1000
+  maxProposals: 10
+  maxEvidencePerProposal: 10
+alerting:
+  mode: MERGE
+  identitySchemaVersion: 1
+  identityFields:
+    - path: target.hostname
+      required: true
+  coalesceWindow: 1h
+  maxAlertSpan: 2h
+`
+
+func testFixtureManifest(id, name string) []byte {
+	return []byte(fmt.Sprintf(testFixtureManifestTemplate, id, name))
+}
+
+func insertRuntimeDetectionRun(t *testing.T, fixture *runtimeFixture, windowStart, startedAt time.Time) string {
+	t.Helper()
+	var runID string
+	err := fixture.db.Raw(`
+		INSERT INTO detection_runs (detection_id, detection_version, status,
+		                            window_start, window_end, revision, rows_read,
+		                            proposals, mode, trigger, started_at, finished_at)
+		VALUES (?, '1.0.0', 'OK', ?, ?, 1, 0, 1, 'SHADOW', 'MANUAL', ?, ?)
+		RETURNING id::text`,
+		runtimeDetectionID, windowStart, windowStart.Add(15*time.Minute),
+		startedAt, startedAt.Add(1500*time.Millisecond)).Scan(&runID).Error
+	if err != nil {
+		t.Fatalf("insert detection run: %v", err)
+	}
+	return runID
+}
+
+func TestDetectionReads(t *testing.T) {
+	fixture := newRuntimeFixture(t, roleReader)
+
+	t.Run("reports an inactive detection", func(t *testing.T) {
+		registry, err := detection.ValidateRegistrations(detections.All, config.Files{})
+		if err != nil {
+			t.Fatalf("ValidateRegistrations without files: %v", err)
+		}
+		dependencies := fixture.dependencies
+		dependencies.Registry = registry
+		router := api.NewRouter(dependencies)
+
+		response := sendJSONWithHeaders(router, http.MethodGet,
+			"/api/v1/detections/"+runtimeDetectionID, bearer(fixture.token(t, roleReader)), "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET inactive detection = %d: %s", response.Code, response.Body)
+		}
+		var item map[string]any
+		decodeJSON(t, response, &item)
+		if item["inactiveReason"] == nil {
+			t.Error("inactive detection inactiveReason = nil, want the registry warning")
+		}
+		inputs := item["inputs"].([]any)
+		if watermark := inputs[0].(map[string]any)["watermark"]; watermark != nil {
+			t.Errorf("inactive detection input watermark = %v, want null", watermark)
+		}
+	})
+
+	t.Run("serves a detection with its runtime state", func(t *testing.T) {
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+		registerRuntimeDataset(t, fixture, base, base.Add(-10*time.Minute))
+
+		noRun := sendJSONWithHeaders(fixture.router, http.MethodGet,
+			"/api/v1/detections/"+runtimeDetectionID, bearer(fixture.token(t, roleReader)), "")
+		if noRun.Code != http.StatusOK {
+			t.Fatalf("GET /detections/%s = %d: %s", runtimeDetectionID, noRun.Code, noRun.Body)
+		}
+		var noRunItem map[string]any
+		decodeJSON(t, noRun, &noRunItem)
+		if noRunItem["lastRun"] != nil {
+			t.Errorf("detection lastRun before any run = %v, want null", noRunItem["lastRun"])
+		}
+		if noRunItem["status"] != "ENABLED" {
+			t.Errorf("detection status without a runtime row = %v, want ENABLED", noRunItem["status"])
+		}
+
+		if err := fixture.db.Exec(
+			"INSERT INTO detection_runtime (detection_id, status) VALUES (?, 'SHADOW')",
+			runtimeDetectionID,
+		).Error; err != nil {
+			t.Fatalf("insert runtime row: %v", err)
+		}
+		runID := insertRuntimeDetectionRun(t, fixture, base.Add(-time.Hour), base.Add(-50*time.Minute))
+
+		response := sendJSONWithHeaders(fixture.router, http.MethodGet, "/api/v1/detections",
+			bearer(fixture.token(t, roleReader)), "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET /detections = %d: %s", response.Code, response.Body)
+		}
+		var list struct {
+			Data []map[string]any `json:"data"`
+		}
+		decodeJSON(t, response, &list)
+		if len(list.Data) != 1 {
+			t.Fatalf("GET /detections data = %d items, want 1", len(list.Data))
+		}
+		item := list.Data[0]
+		assertJSONKeys(t, item, detectionItemKeys)
+		if item["id"] != runtimeDetectionID || item["name"] != "Brute force followed by a successful login" ||
+			item["severity"] != "HIGH" || item["status"] != "SHADOW" || item["activeVersion"] != "1.0.0" {
+			t.Errorf("detection item = %v, want the manifest and SHADOW runtime status", item)
+		}
+		if item["inactiveReason"] != nil {
+			t.Errorf("detection inactiveReason = %v, want null", item["inactiveReason"])
+		}
+		schedule, ok := item["schedule"].(map[string]any)
+		if !ok {
+			t.Fatalf("detection schedule = %v, want an object", item["schedule"])
+		}
+		assertJSONKeys(t, schedule, detectionScheduleKeys)
+		if schedule["every"] != "5m" || schedule["window"] != "15m" {
+			t.Errorf("detection schedule = %v, want 5m/15m", schedule)
+		}
+		inputs, ok := item["inputs"].([]any)
+		if !ok || len(inputs) != 1 {
+			t.Fatalf("detection inputs = %v, want one input", item["inputs"])
+		}
+		input := inputs[0].(map[string]any)
+		assertJSONKeys(t, input, detectionInputKeys)
+		if input["dataset"] != runtimeDataset || input["watermark"] != base.Add(-10*time.Minute).Format(time.RFC3339) {
+			t.Errorf("detection input = %v, want auth_events with its watermark", input)
+		}
+		lastRun, ok := item["lastRun"].(map[string]any)
+		if !ok {
+			t.Fatalf("detection lastRun = %v, want an object", item["lastRun"])
+		}
+		assertJSONKeys(t, lastRun, detectionRunKeys)
+		if lastRun["id"] != runID || lastRun["status"] != "OK" || lastRun["mode"] != "SHADOW" ||
+			lastRun["trigger"] != "MANUAL" || lastRun["proposals"] != float64(1) || lastRun["durationMs"] != float64(1500) {
+			t.Errorf("detection lastRun = %v, want the inserted run", lastRun)
+		}
+		alerting, ok := item["alerting"].(map[string]any)
+		if !ok {
+			t.Fatalf("detection alerting = %v, want an object", item["alerting"])
+		}
+		assertJSONKeys(t, alerting, detectionAlertingKeys)
+		if alerting["mode"] != "MERGE" || alerting["coalesceWindow"] != "2h" || alerting["maxAlertSpan"] != "24h" {
+			t.Errorf("detection alerting = %v, want MERGE/2h/24h", alerting)
+		}
+	})
+
+	t.Run("rejects unknown ids and query parameters", func(t *testing.T) {
+		unknown := sendJSONWithHeaders(fixture.router, http.MethodGet, "/api/v1/detections/missing",
+			bearer(fixture.token(t, roleReader)), "")
+		if unknown.Code != http.StatusNotFound {
+			t.Errorf("GET /detections/missing = %d, want 404", unknown.Code)
+		}
+		extra := sendJSONWithHeaders(fixture.router, http.MethodGet, "/api/v1/detections?limit=1",
+			bearer(fixture.token(t, roleReader)), "")
+		if extra.Code != http.StatusBadRequest {
+			t.Errorf("GET /detections?limit=1 = %d, want 400", extra.Code)
+		}
+	})
+}
+
+type detectionRunBody struct {
+	ID                    string  `json:"id"`
+	Status                string  `json:"status"`
+	Mode                  string  `json:"mode"`
+	Trigger               string  `json:"trigger"`
+	WindowStart           string  `json:"windowStart"`
+	WindowEnd             string  `json:"windowEnd"`
+	Revision              int     `json:"revision"`
+	RowsRead              int     `json:"rowsRead"`
+	Proposals             int     `json:"proposals"`
+	AlertsCreated         int     `json:"alertsCreated"`
+	AlertsMerged          int     `json:"alertsMerged"`
+	ProposalsDeduplicated int     `json:"proposalsDeduplicated"`
+	DurationMs            int64   `json:"durationMs"`
+	Error                 *string `json:"error"`
+}
+
+func registerDetectionDataset(t *testing.T, fixture *runtimeFixture, watermark time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	err := fixture.db.Transaction(func(transaction *gorm.DB) error {
+		return fixture.dependencies.Datasets.RegisterDataset(ctx, transaction, dataset.Dataset{
+			Name:            runtimeDataset,
+			PipelineID:      runtimePipelineID,
+			Retention:       365 * 24 * time.Hour,
+			AllowedLateness: 0,
+		})
+	})
+	if err != nil {
+		t.Fatalf("register dataset: %v", err)
+	}
+	if err := fixture.db.Exec(
+		"UPDATE datasets SET fetch_watermark = ?, dataset_watermark = ? WHERE name = ?",
+		watermark, watermark, runtimeDataset,
+	).Error; err != nil {
+		t.Fatalf("set watermarks: %v", err)
+	}
+}
+
+func writePositiveDetectionRecords(t *testing.T, fixture *runtimeFixture, windowEnd time.Time) {
+	t.Helper()
+	data, err := os.ReadFile(positiveFixturePath)
+	if err != nil {
+		t.Fatalf("read positive fixture: %v", err)
+	}
+	fixtureData, err := detection.ParseFixture(data)
+	if err != nil {
+		t.Fatalf("ParseFixture: %v", err)
+	}
+	err = fixture.db.Transaction(func(transaction *gorm.DB) error {
+		return fixture.dependencies.Datasets.WriteBatch(context.Background(), transaction, runtimeDataset, dataset.Batch{
+			RunID:          "api-runtime-test",
+			Records:        fixtureData.Datasets[runtimeDataset],
+			FetchWatermark: windowEnd,
+		})
+	})
+	if err != nil {
+		t.Fatalf("write positive records: %v", err)
+	}
+}
+
+func detectionRunModeBody(start, end time.Time, mode string) string {
+	return fmt.Sprintf(`{"window":{"start":%q,"end":%q},"mode":%q}`,
+		start.Format(time.RFC3339), end.Format(time.RFC3339), mode)
+}
+
+func detectionRunAuditMode(t *testing.T, db *gorm.DB) string {
+	t.Helper()
+	var mode string
+	if err := db.Raw(`
+		SELECT changes->>'mode' FROM audit_events
+		WHERE event_name = 'simple_siem.detection.run_requested'
+		ORDER BY created_at DESC LIMIT 1`).Scan(&mode).Error; err != nil {
+		t.Fatalf("read the detection run audit event: %v", err)
+	}
+	return mode
+}
+
+func TestDetectionRuns(t *testing.T) {
+	fixture := newRuntimeFixture(t, roleSecurity, roleAnalyst)
+	windowEnd := time.Date(2026, 5, 11, 10, 15, 0, 0, time.UTC)
+	windowStart := windowEnd.Add(-15 * time.Minute)
+	windowBody := runBody(windowStart, windowEnd)
+
+	t.Run("rejects invalid windows and modes", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+		tests := []struct {
+			name string
+			body string
+		}{
+			{name: "missing window", body: `{}`},
+			{name: "fractional second", body: fmt.Sprintf(`{"window":{"start":%q,"end":%q}}`,
+				now.Add(500*time.Millisecond).Format(time.RFC3339Nano), now.Format(time.RFC3339))},
+			{name: "non-UTC offset", body: runBody(now.Add(-15*time.Minute).In(time.FixedZone("CET", 3600)), now)},
+			{name: "wrong window size", body: runBody(now.Add(-10*time.Minute), now)},
+			{name: "invalid mode", body: detectionRunModeBody(now.Add(-15*time.Minute), now, "BOGUS")},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				response := sendJSONWithHeaders(fixture.router, http.MethodPost,
+					"/api/v1/detections/"+runtimeDetectionID+"/runs", bearer(fixture.token(t, roleSecurity)), test.body)
+				if response.Code != http.StatusBadRequest {
+					t.Errorf("POST = %d, want 400: %s", response.Code, response.Body)
+				}
+			})
+		}
+		if count := countRows(t, fixture.db, "SELECT count(*) FROM detection_runs"); count != 0 {
+			t.Errorf("detection runs = %d, want 0", count)
+		}
+		if count := countRows(t, fixture.db,
+			"SELECT count(*) FROM audit_events WHERE event_name = ?",
+			"simple_siem.detection.run_requested"); count != 0 {
+			t.Errorf("audit events = %d, want 0", count)
+		}
+
+		unknown := sendJSONWithHeaders(fixture.router, http.MethodPost,
+			"/api/v1/detections/missing/runs", bearer(fixture.token(t, roleSecurity)), "{}")
+		if unknown.Code != http.StatusNotFound {
+			t.Errorf("POST unknown detection = %d, want 404: %s", unknown.Code, unknown.Body)
+		}
+		analyst := sendJSONWithHeaders(fixture.router, http.MethodPost,
+			"/api/v1/detections/"+runtimeDetectionID+"/runs", bearer(fixture.token(t, roleAnalyst)),
+			windowBody)
+		if analyst.Code != http.StatusForbidden {
+			t.Errorf("POST as ANALYST = %d, want 403: %s", analyst.Code, analyst.Body)
+		}
+	})
+
+	t.Run("rejects conflicts without recording a run", func(t *testing.T) {
+		conflicts := []struct {
+			name          string
+			inactive      bool
+			writeTimeout  time.Duration
+			prepare       func(t *testing.T)
+			body          string
+			wantErrorCode string
+			wantMessage   string
+		}{
+			{
+				name:          "inactive detection",
+				inactive:      true,
+				body:          windowBody,
+				wantErrorCode: codeStateConflictName,
+			},
+			{
+				name:          "budget too long for a synchronous run",
+				writeTimeout:  time.Second,
+				body:          windowBody,
+				wantErrorCode: codeStateConflictName,
+				wantMessage:   "budget too long for a synchronous run; use simple-siem detect",
+			},
+			{
+				name: "enabled run on a shadow detection",
+				prepare: func(t *testing.T) {
+					t.Helper()
+					if err := fixture.db.Exec(
+						"INSERT INTO detection_runtime (detection_id, status) VALUES (?, 'SHADOW')",
+						runtimeDetectionID,
+					).Error; err != nil {
+						t.Fatalf("insert runtime row: %v", err)
+					}
+					t.Cleanup(func() {
+						if err := fixture.db.Exec(
+							"DELETE FROM detection_runtime WHERE detection_id = ?", runtimeDetectionID,
+						).Error; err != nil {
+							t.Errorf("delete runtime row: %v", err)
+						}
+					})
+				},
+				body:          detectionRunModeBody(windowStart, windowEnd, "ENABLED"),
+				wantErrorCode: codeStateConflictName,
+			},
+			{
+				name:          "input not ready",
+				body:          windowBody,
+				wantErrorCode: codeStateConflictName,
+				wantMessage:   runtimeDataset,
+			},
+			{
+				name: "window locked",
+				prepare: func(t *testing.T) {
+					t.Helper()
+					registerDetectionDataset(t, fixture, windowEnd)
+					key := runtimeDetectionID + "|" + windowStart.UTC().Format(time.RFC3339Nano) + "|" + windowEnd.UTC().Format(time.RFC3339Nano)
+					transaction := fixture.db.Begin()
+					if transaction.Error != nil {
+						t.Fatalf("begin transaction: %v", transaction.Error)
+					}
+					if err := transaction.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", key).Error; err != nil {
+						t.Fatalf("hold the window lock: %v", err)
+					}
+					t.Cleanup(func() { _ = transaction.Rollback() })
+				},
+				body:          windowBody,
+				wantErrorCode: "RUN_IN_PROGRESS",
+			},
+		}
+
+		for _, test := range conflicts {
+			t.Run(test.name, func(t *testing.T) {
+				dependencies := fixture.dependencies
+				if test.inactive {
+					registry, err := detection.ValidateRegistrations(detections.All, config.Files{})
+					if err != nil {
+						t.Fatalf("ValidateRegistrations without files: %v", err)
+					}
+					dependencies.Registry = registry
+				}
+				if test.writeTimeout != 0 {
+					dependencies.WriteTimeout = test.writeTimeout
+				}
+				router := api.NewRouter(dependencies)
+				if test.prepare != nil {
+					test.prepare(t)
+				}
+
+				response := sendJSONWithHeaders(router, http.MethodPost,
+					"/api/v1/detections/"+runtimeDetectionID+"/runs", bearer(fixture.token(t, roleSecurity)), test.body)
+				if response.Code != http.StatusConflict {
+					t.Fatalf("POST = %d, want 409: %s", response.Code, response.Body)
+				}
+				var body struct {
+					Error struct {
+						Code    string `json:"code"`
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				decodeJSON(t, response, &body)
+				if body.Error.Code != test.wantErrorCode {
+					t.Errorf("error code = %q, want %q", body.Error.Code, test.wantErrorCode)
+				}
+				if test.wantMessage != "" && !strings.Contains(body.Error.Message, test.wantMessage) {
+					t.Errorf("error message = %q, want it to contain %q", body.Error.Message, test.wantMessage)
+				}
+				if count := countRows(t, fixture.db, "SELECT count(*) FROM detection_runs"); count != 0 {
+					t.Errorf("detection runs = %d, want 0", count)
+				}
+			})
+		}
+	})
+
+	t.Run("requires detection:write for an enabled run", func(t *testing.T) {
+		if err := fixture.db.Exec(
+			"INSERT INTO role_permissions (role_name, permission) VALUES ('ANALYST', 'detection:run')",
+		).Error; err != nil {
+			t.Fatalf("grant ANALYST detection:run: %v", err)
+		}
+		now := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+		denials := countRows(t, fixture.db,
+			"SELECT count(*) FROM audit_events WHERE event_name = ? AND event_outcome = 'DENIED'",
+			"simple_siem.auth.permission_denied")
+
+		response := sendJSONWithHeaders(fixture.router, http.MethodPost,
+			"/api/v1/detections/"+runtimeDetectionID+"/runs", bearer(fixture.token(t, roleAnalyst)),
+			detectionRunModeBody(now.Add(-15*time.Minute), now, "ENABLED"))
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("POST enabled without detection:write = %d, want 403: %s", response.Code, response.Body)
+		}
+		if count := countRows(t, fixture.db, "SELECT count(*) FROM detection_runs"); count != 0 {
+			t.Errorf("detection runs = %d, want 0", count)
+		}
+		if count := countRows(t, fixture.db,
+			"SELECT count(*) FROM audit_events WHERE event_name = ? AND event_outcome = 'DENIED'",
+			"simple_siem.auth.permission_denied"); count != denials+1 {
+			t.Errorf("denial audit events = %d, want %d", count, denials+1)
+		}
+	})
+
+	t.Run("runs a shadow window", func(t *testing.T) {
+		registerDetectionDataset(t, fixture, windowEnd)
+		writePositiveDetectionRecords(t, fixture, windowEnd)
+		auditEvents := countRows(t, fixture.db,
+			"SELECT count(*) FROM audit_events WHERE event_name = ?",
+			"simple_siem.detection.run_requested")
+
+		response := sendJSONWithHeaders(fixture.router, http.MethodPost,
+			"/api/v1/detections/"+runtimeDetectionID+"/runs", bearer(fixture.token(t, roleSecurity)),
+			windowBody)
+		if response.Code != http.StatusOK {
+			t.Fatalf("POST detection run = %d: %s", response.Code, response.Body)
+		}
+		var run detectionRunBody
+		decodeJSON(t, response, &run)
+		if run.ID == "" || run.Status != "OK" || run.Mode != "SHADOW" || run.Trigger != "MANUAL" {
+			t.Errorf("run = %+v, want an OK shadow manual run", run)
+		}
+		if run.WindowStart != windowStart.Format(time.RFC3339) || run.WindowEnd != windowEnd.Format(time.RFC3339) {
+			t.Errorf("run window = %s..%s, want the posted window", run.WindowStart, run.WindowEnd)
+		}
+		if run.Revision != 1 || run.RowsRead != 12 || run.Proposals != 1 {
+			t.Errorf("run revision/rows/proposals = %d/%d/%d, want 1/12/1",
+				run.Revision, run.RowsRead, run.Proposals)
+		}
+		if run.AlertsCreated != 0 || run.AlertsMerged != 0 || run.Error != nil {
+			t.Errorf("run alerts/error = %d/%d/%v, want 0/0/nil", run.AlertsCreated, run.AlertsMerged, run.Error)
+		}
+
+		if count := countRows(t, fixture.db, "SELECT count(*) FROM detection_runs"); count != 1 {
+			t.Errorf("detection runs = %d, want 1", count)
+		}
+		if count := countRows(t, fixture.db, "SELECT count(*) FROM detection_proposals"); count != 1 {
+			t.Errorf("detection proposals = %d, want 1", count)
+		}
+		if count := countRows(t, fixture.db, "SELECT count(*) FROM alerts"); count != 0 {
+			t.Errorf("alerts = %d, want 0 for a shadow run", count)
+		}
+		if count := countRows(t, fixture.db,
+			"SELECT count(*) FROM audit_events WHERE event_name = ?",
+			"simple_siem.detection.run_requested"); count != auditEvents+1 {
+			t.Errorf("detection run audit events = %d, want %d", count, auditEvents+1)
+		}
+		if mode := detectionRunAuditMode(t, fixture.db); mode != "SHADOW" {
+			t.Errorf("audit mode = %q, want SHADOW", mode)
+		}
+	})
+}
+
+func positiveFixtureBytes(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(positiveFixturePath)
+	if err != nil {
+		t.Fatalf("read positive fixture: %v", err)
+	}
+	return data
+}
+
+func TestFixtureTests(t *testing.T) {
+	fixture := newRuntimeFixture(t, roleSecurity)
+
+	t.Run("passes the positive fixture", func(t *testing.T) {
+		response := sendJSONWithHeaders(fixture.router, http.MethodPost,
+			"/api/v1/detections/"+runtimeDetectionID+"/test", bearer(fixture.token(t, roleSecurity)),
+			string(positiveFixtureBytes(t)))
+		if response.Code != http.StatusOK {
+			t.Fatalf("POST fixture test = %d: %s", response.Code, response.Body)
+		}
+		var body struct {
+			Passed      bool             `json:"passed"`
+			Differences []string         `json:"differences"`
+			Proposals   []map[string]any `json:"proposals"`
+		}
+		decodeJSON(t, response, &body)
+		if !body.Passed || len(body.Differences) != 0 || len(body.Proposals) != 1 {
+			t.Errorf("fixture result = %+v, want passed with one proposal", body)
+		}
+		if len(body.Proposals) == 1 {
+			assertJSONKeys(t, body.Proposals[0], []string{"details", "evidence", "severity", "subject", "summary"})
+		}
+	})
+
+	t.Run("redacts sensitive proposal fields", func(t *testing.T) {
+		manifest := testFixtureManifest("redaction-fixture", "Redaction fixture")
+		parsed, err := config.ParseDetectionManifest(manifest)
+		if err != nil {
+			t.Fatalf("ParseDetectionManifest: %v", err)
+		}
+		registration := detection.Registration{Manifest: manifest, Logic: redactionFixtureDetection{}}
+		dependencies := fixture.dependencies
+		dependencies.Registry = detection.Registry{
+			Manifests:     map[string]config.DetectionManifest{parsed.ID: parsed},
+			Registrations: map[string]detection.Registration{parsed.ID: registration},
+			Inactive:      map[string]string{},
+		}
+		router := api.NewRouter(dependencies)
+		body := `{"window":{"start":"2026-05-11T10:00:00Z","end":"2026-05-11T10:15:00Z"},"datasets":{},"expect":{"proposals":[]}}`
+		response := sendJSONWithHeaders(router, http.MethodPost,
+			"/api/v1/detections/"+parsed.ID+"/test", bearer(fixture.token(t, roleSecurity)), body)
+		if response.Code != http.StatusOK {
+			t.Fatalf("POST fixture test = %d: %s", response.Code, response.Body)
+		}
+		var result struct {
+			Proposals []struct {
+				Subject struct {
+					Additional map[string]string `json:"additional"`
+				} `json:"subject"`
+				Details map[string]string `json:"details"`
+			} `json:"proposals"`
+		}
+		decodeJSON(t, response, &result)
+		if len(result.Proposals) != 1 {
+			t.Fatalf("fixture proposals = %d, want 1", len(result.Proposals))
+		}
+		additional := result.Proposals[0].Subject.Additional
+		for _, key := range []string{"api-key", "X-Private-Key", "headers.authorization"} {
+			if value := additional[key]; value != "[REDACTED]" {
+				t.Errorf("subject additional[%q] = %q, want [REDACTED]", key, value)
+			}
+		}
+		if value := result.Proposals[0].Details["api-key"]; value != "[REDACTED]" {
+			t.Errorf("details[api-key] = %q, want [REDACTED]", value)
+		}
+	})
+
+	t.Run("reports a failing expectation", func(t *testing.T) {
+		var document map[string]any
+		if err := json.Unmarshal(positiveFixtureBytes(t), &document); err != nil {
+			t.Fatalf("decode positive fixture: %v", err)
+		}
+		document["expect"] = map[string]any{"proposals": []any{}}
+		modified, err := json.Marshal(document)
+		if err != nil {
+			t.Fatalf("encode modified fixture: %v", err)
+		}
+		response := sendJSONWithHeaders(fixture.router, http.MethodPost,
+			"/api/v1/detections/"+runtimeDetectionID+"/test", bearer(fixture.token(t, roleSecurity)), string(modified))
+		if response.Code != http.StatusOK {
+			t.Fatalf("POST fixture test = %d: %s", response.Code, response.Body)
+		}
+		var body struct {
+			Passed      bool     `json:"passed"`
+			Differences []string `json:"differences"`
+		}
+		decodeJSON(t, response, &body)
+		if body.Passed || len(body.Differences) == 0 {
+			t.Errorf("fixture result = %+v, want a failing difference", body)
+		}
+	})
+
+	t.Run("rejects invalid bodies", func(t *testing.T) {
+		var document map[string]any
+		if err := json.Unmarshal(positiveFixtureBytes(t), &document); err != nil {
+			t.Fatalf("decode positive fixture: %v", err)
+		}
+		datasets := document["datasets"].(map[string]any)
+		datasets["auth_event"] = datasets[runtimeDataset]
+		delete(datasets, runtimeDataset)
+		undeclared, err := json.Marshal(document)
+		if err != nil {
+			t.Fatalf("encode undeclared fixture: %v", err)
+		}
+
+		tests := []struct {
+			name string
+			body string
+			want string
+		}{
+			{name: "malformed JSON", body: `{"window":`, want: ""},
+			{name: "undeclared dataset", body: string(undeclared), want: "auth_event"},
+			{name: "oversized body", body: strings.Repeat("x", (1<<20)+1), want: "request body too large"},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				response := sendJSONWithHeaders(fixture.router, http.MethodPost,
+					"/api/v1/detections/"+runtimeDetectionID+"/test", bearer(fixture.token(t, roleSecurity)), test.body)
+				if response.Code != http.StatusBadRequest {
+					t.Fatalf("POST = %d, want 400: %s", response.Code, response.Body)
+				}
+				if test.want != "" && !strings.Contains(response.Body.String(), test.want) {
+					t.Errorf("body = %s, want it to contain %q", response.Body, test.want)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects a concurrent test", func(t *testing.T) {
+		manifest := testFixtureManifest("blocking-fixture", "Blocking fixture")
+		parsed, err := config.ParseDetectionManifest(manifest)
+		if err != nil {
+			t.Fatalf("ParseDetectionManifest: %v", err)
+		}
+		logic := &blockingFixtureDetection{entered: make(chan struct{}), release: make(chan struct{})}
+		registration := detection.Registration{Manifest: manifest, Logic: logic}
+		dependencies := fixture.dependencies
+		dependencies.Registry = detection.Registry{
+			Manifests:     map[string]config.DetectionManifest{parsed.ID: parsed},
+			Registrations: map[string]detection.Registration{parsed.ID: registration},
+			Inactive:      map[string]string{},
+		}
+		router := api.NewRouter(dependencies)
+		body := `{"window":{"start":"2026-05-11T10:00:00Z","end":"2026-05-11T10:15:00Z"},"datasets":{},"expect":{"proposals":[]}}`
+		target := "/api/v1/detections/" + parsed.ID + "/test"
+		token := fixture.token(t, roleSecurity)
+
+		firstCode := make(chan int, 1)
+		go func() {
+			firstCode <- sendJSONWithHeaders(router, http.MethodPost, target, bearer(token), body).Code
+		}()
+		<-logic.entered
+		second := sendJSONWithHeaders(router, http.MethodPost, target, bearer(token), body)
+		if second.Code != http.StatusConflict {
+			t.Errorf("second concurrent fixture test = %d, want 409: %s", second.Code, second.Body)
+		}
+		close(logic.release)
+		if code := <-firstCode; code != http.StatusOK {
+			t.Errorf("first fixture test = %d, want 200", code)
+		}
+	})
+}
+
+type redactionFixtureDetection struct{}
+
+func (redactionFixtureDetection) Evaluate(_ context.Context, window detection.Window) ([]detection.Proposal, error) {
+	return []detection.Proposal{{
+		Subject: udm.Event{
+			Target: udm.Noun{Hostname: "web01"},
+			Additional: map[string]string{
+				"api-key":               "plain",
+				"X-Private-Key":         "private",
+				"headers.authorization": "Bearer abc",
+				"host":                  "web01",
+			},
+		},
+		Summary: "redaction fixture",
+		Details: map[string]string{"api-key": "plain", "host": "web01"},
+		Evidence: []detection.Evidence{{
+			EventTime: window.Start.Add(time.Minute),
+		}},
+	}}, nil
+}
+
+type blockingFixtureDetection struct {
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (logic *blockingFixtureDetection) Evaluate(ctx context.Context, _ detection.Window) ([]detection.Proposal, error) {
+	logic.once.Do(func() { close(logic.entered) })
+	select {
+	case <-logic.release:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}

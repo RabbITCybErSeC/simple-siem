@@ -880,7 +880,7 @@ func seedListAlerts(t *testing.T, db *gorm.DB) listSeed {
 	}
 	twoCase := insertReadCase(t, db, seed.Two, "detection-b", "MALICIOUS", "CONFIRMED_THREAT")
 	seed.TwoCase = twoCase
-	insertReadCase(t, db, seed.Three, "detection-a", "ACCEPTED", "BENIGN")
+	insertReadCase(t, db, seed.Three, "detection-a", "ACCEPTED", "BENIGN_TRUE_POSITIVE")
 	return seed
 }
 
@@ -944,5 +944,43 @@ func insertReadEvidence(t *testing.T, db *gorm.DB, alertID string, sourceKey dat
 	).Error
 	if err != nil {
 		t.Fatalf("insert evidence %q: %v", sourceKey.DocumentID, err)
+	}
+}
+
+func TestRuntimeStatuses(t *testing.T) {
+	database := databasetest.New(t)
+	for detectionID, status := range map[string]string{
+		"detection-a": "ENABLED",
+		"detection-b": "SHADOW",
+	} {
+		if err := database.Exec(
+			"INSERT INTO detection_runtime (detection_id, status) VALUES (?, ?)",
+			detectionID, status,
+		).Error; err != nil {
+			t.Fatalf("insert runtime row for %q: %v", detectionID, err)
+		}
+	}
+
+	statuses, err := RuntimeStatuses(context.Background(), database,
+		[]string{"detection-a", "detection-b", "detection-missing"})
+	if err != nil {
+		t.Fatalf("RuntimeStatuses() error = %v", err)
+	}
+	if len(statuses) != 2 {
+		t.Fatalf("RuntimeStatuses() = %v, want two rows", statuses)
+	}
+	if statuses["detection-a"] != RuntimeStatusEnabled || statuses["detection-b"] != RuntimeStatusShadow {
+		t.Errorf("RuntimeStatuses() = %v, want ENABLED and SHADOW", statuses)
+	}
+	if _, found := statuses["detection-missing"]; found {
+		t.Errorf("RuntimeStatuses() contains the detection without a row")
+	}
+
+	empty, err := RuntimeStatuses(context.Background(), database, nil)
+	if err != nil {
+		t.Fatalf("RuntimeStatuses(nil) error = %v", err)
+	}
+	if len(empty) != 0 {
+		t.Errorf("RuntimeStatuses(nil) = %v, want an empty map", empty)
 	}
 }

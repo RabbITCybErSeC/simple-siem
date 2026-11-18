@@ -1010,6 +1010,62 @@ func TestWatermark(t *testing.T) {
 	}
 }
 
+func TestWatermarks(t *testing.T) {
+	db := databasetest.New(t)
+	store := NewPostgresStore(db)
+	ctx := context.Background()
+
+	empty, err := store.Watermarks(ctx, []string{"missing"})
+	if err != nil {
+		t.Fatalf("Watermarks: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Errorf("Watermarks of a missing dataset = %v, want an empty map", empty)
+	}
+
+	first := registerTestDataset(t, store, db)
+	second := Dataset{
+		Name:            "edr_events",
+		PipelineID:      "edr-events",
+		Retention:       testRetention,
+		AllowedLateness: testLateness,
+	}
+	if err := registerDataset(t, store, db, second); err != nil {
+		t.Fatalf("RegisterDataset(%q): %v", second.Name, err)
+	}
+	base := time.Now().UTC().Truncate(time.Minute).Add(-time.Hour)
+	if err := writeBatch(t, store, db, first.Name, Batch{
+		RunID:          "run-1",
+		FetchWatermark: base,
+	}); err != nil {
+		t.Fatalf("WriteBatch: %v", err)
+	}
+
+	watermarks, err := store.Watermarks(ctx, []string{first.Name, second.Name, "missing"})
+	if err != nil {
+		t.Fatalf("Watermarks: %v", err)
+	}
+	if len(watermarks) != 2 {
+		t.Fatalf("Watermarks = %v, want two datasets", watermarks)
+	}
+	if !watermarks[first.Name].FetchWatermark.Equal(base) {
+		t.Errorf("fetch watermark = %s, want %s", watermarks[first.Name].FetchWatermark, base)
+	}
+	if !watermarks[first.Name].DatasetWatermark.Equal(base.Add(-testLateness)) {
+		t.Errorf("dataset watermark = %s, want %s",
+			watermarks[first.Name].DatasetWatermark, base.Add(-testLateness))
+	}
+	if watermarks[first.Name].LastRunID != "run-1" {
+		t.Errorf("last_run_id = %q, want run-1", watermarks[first.Name].LastRunID)
+	}
+	if !watermarks[second.Name].FetchWatermark.IsZero() {
+		t.Errorf("unwritten dataset fetch watermark = %s, want zero", watermarks[second.Name].FetchWatermark)
+	}
+	if _, exists := watermarks["missing"]; exists {
+		t.Errorf("Watermarks contains the unknown dataset")
+	}
+}
+
 func TestExpire(t *testing.T) {
 	db := databasetest.New(t)
 	store := NewPostgresStore(db)

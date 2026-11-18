@@ -12,8 +12,10 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
+	"github.com/RabbITCybErSeC/simple-siem/internal/database"
 	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
 	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"gorm.io/gorm"
 )
 
 // alertTimeFieldColumns maps the contract's time field names to columns. Only
@@ -583,6 +585,29 @@ func (reader *Reader) alertExists(ctx context.Context, alertID string) (bool, er
 		return false, fmt.Errorf("check alert: %w", err)
 	}
 	return exists, nil
+}
+
+// RuntimeStatuses reads the runtime status of the given detections. A
+// detection without a row is absent from the map.
+func RuntimeStatuses(ctx context.Context, db *gorm.DB, detectionIDs []string) (map[string]RuntimeStatus, error) {
+	statuses := make(map[string]RuntimeStatus, len(detectionIDs))
+	if len(detectionIDs) == 0 {
+		return statuses, nil
+	}
+
+	array, arguments := database.TextArray(detectionIDs)
+	var rows []runtimeRow
+	err := db.WithContext(ctx).Raw(`
+		SELECT detection_id, status
+		FROM detection_runtime
+		WHERE detection_id = ANY(`+array+`)`, arguments...).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("read %d detection runtime rows: %w", len(detectionIDs), err)
+	}
+	for _, row := range rows {
+		statuses[row.DetectionID] = RuntimeStatus(row.Status)
+	}
+	return statuses, nil
 }
 
 // validEvidenceID accepts the opaque evidence cursor id: ev_ and 64 lowercase

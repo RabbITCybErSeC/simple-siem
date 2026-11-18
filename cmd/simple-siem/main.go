@@ -48,7 +48,7 @@ commands:
   detect   run one detection window or fixture
   version  print the version`
 
-	serveUsage   = "usage: simple-siem serve [--migrate=true|false]"
+	serveUsage   = "usage: simple-siem serve [--migrate=true|false] [--config-dir DIR]"
 	migrateUsage = "usage: simple-siem migrate"
 	adminUsage   = `usage: simple-siem admin create --email <email> [--display-name <name>] [--password-file <path>]
 usage: simple-siem admin reset-password --email <email> [--password-file <path>]`
@@ -229,15 +229,7 @@ func runPipeline(ctx context.Context, args []string, getenv func(string) string,
 		return 1
 	}
 
-	runner := &pipeline.Runner{
-		Files:    files,
-		Database: db,
-		Store:    dataset.NewPostgresStore(db),
-		NewFetcher: func(instance config.FetcherInstance) (fetcher.Fetcher, error) {
-			return elasticsearch.New(instance, getenv)
-		},
-		Logger: logger,
-	}
+	runner := newPipelineRunner(files, db, dataset.NewPostgresStore(db), getenv, logger)
 	result, err := runner.Run(ctx, pipelineID, pipeline.RunOptions{})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
@@ -387,13 +379,8 @@ func runDetectWindow(ctx context.Context, registration detection.Registration, m
 		return 1
 	}
 
-	runner := &detection.Runner{
-		Database: db,
-		Store:    dataset.NewPostgresStore(db),
-		Registry: registry,
-		Logger:   logger,
-		Alerts:   &alerts.Service{Hooks: cases.NewService(db, settings.PublicURL, settings.MaxCasesPerHour)},
-	}
+	runner := newDetectionRunner(db, dataset.NewPostgresStore(db), registry, logger,
+		cases.NewService(db, settings.PublicURL, settings.MaxCasesPerHour))
 	result, err := runner.RunWindow(ctx, registration, windowEnd, detection.RunOptions{Shadow: shadow})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
@@ -634,11 +621,18 @@ func newAuthService(ctx context.Context, db *gorm.DB, settings config.Config, lo
 func runServe(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer, logger *slog.Logger) int {
 	flags := newFlagSet("serve", stderr, serveUsage)
 	applyMigrations := flags.Bool("migrate", true, "apply pending database migrations before serving")
+	configDirectory := flags.String("config-dir", "", "configuration directory")
 	if status, done := parseFlags(flags, args); done {
 		return status
 	}
 
 	settings, err := config.Load(getenv)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	files, registry, err := serveConfiguration(*configDirectory, settings.Environment, getenv, logger)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
 		return 1
@@ -678,13 +672,72 @@ func runServe(ctx context.Context, args []string, getenv func(string) string, st
 	// shortcut: purge ticker in serve, move into the scheduler when Phase 3 lands
 	go purgeExpiredAuthRows(ctx, authService, logger)
 
+	store := dataset.NewPostgresStore(db)
+	pipelineRunner := newPipelineRunner(files, db, store, getenv, logger)
+	manualRuns := pipeline.NewManualRuns(pipelineRunner)
+	casesService := cases.NewService(db, settings.PublicURL, settings.MaxCasesPerHour)
+	detectionRunner := newDetectionRunner(db, store, registry, logger, casesService)
+
 	sqlDatabase, err := db.DB()
 	if err != nil {
 		logger.Error("get database connection pool", "error", err)
 		return 1
 	}
-	server := newHTTPServer(settings, sqlDatabase, db, authService, logger)
-	return serveHTTP(ctx, server, settings.ShutdownTimeout)
+	server := newHTTPServer(settings, api.Dependencies{
+		Database:      sqlDatabase,
+		AuditDatabase: db,
+		Logger:        logger,
+		Auth:          authService,
+		Cases:         casesService,
+		Alerts:        &alerts.Reader{Database: db},
+		Files:         files,
+		Registry:      registry,
+		Datasets:      store,
+		ManualRuns:    manualRuns,
+		Detections:    detectionRunner,
+	})
+	return serveHTTP(ctx, server, manualRuns, settings.ShutdownTimeout)
+}
+
+// serveConfiguration loads the file configuration serve runs with. Without a
+// directory it serves no pipelines and reports every detection inactive.
+func serveConfiguration(directory string, environment config.Environment, getenv func(string) string,
+	logger *slog.Logger) (config.Files, detection.Registry, error) {
+	if directory != "" {
+		return loadFileConfig(directory, environment, getenv)
+	}
+	logger.Warn("no --config-dir: serving without pipelines; every detection is inactive")
+	registry, err := detection.ValidateRegistrations(detections.All, config.Files{})
+	if err != nil {
+		return config.Files{}, detection.Registry{}, err
+	}
+	return config.Files{}, registry, nil
+}
+
+// newPipelineRunner builds the pipeline runner every command shares.
+func newPipelineRunner(files config.Files, db *gorm.DB, store dataset.Store,
+	getenv func(string) string, logger *slog.Logger) *pipeline.Runner {
+	return &pipeline.Runner{
+		Files:    files,
+		Database: db,
+		Store:    store,
+		NewFetcher: func(instance config.FetcherInstance) (fetcher.Fetcher, error) {
+			return elasticsearch.New(instance, getenv)
+		},
+		Logger: logger,
+	}
+}
+
+// newDetectionRunner builds the detection runner every command shares.
+func newDetectionRunner(db *gorm.DB, store dataset.Store, registry detection.Registry,
+	logger *slog.Logger, casesService *cases.Service) *detection.Runner {
+	return &detection.Runner{
+		Database: db,
+		Store:    store,
+		Registry: registry,
+		Logger:   logger,
+		Alerts:   &alerts.Service{Hooks: casesService},
+	}
 }
 
 // purgeExpiredAuthRows deletes stale auth rows once, then on every tick until
@@ -719,22 +772,17 @@ func purgeExpiredAuthRows(ctx context.Context, service *auth.Service, logger *sl
 	}
 }
 
-func newHTTPServer(settings config.Config, database api.ReadinessChecker, auditDatabase *gorm.DB, authService *auth.Service, logger *slog.Logger) *http.Server {
+func newHTTPServer(settings config.Config, dependencies api.Dependencies) *http.Server {
+	dependencies.Web = web.Files()
+	dependencies.TrustedProxies = settings.TrustedProxies
+	dependencies.PublicURL = settings.PublicURL
+	dependencies.Development = settings.Environment == config.EnvironmentDevelopment
+	dependencies.Version = version.Version
+	dependencies.Commit = version.Commit
+	dependencies.WriteTimeout = writeTimeout
 	return &http.Server{
-		Addr: settings.Listen,
-		Handler: api.NewRouter(api.Dependencies{
-			Database:       database,
-			AuditDatabase:  auditDatabase,
-			Logger:         logger,
-			Auth:           authService,
-			Cases:          cases.NewService(auditDatabase, settings.PublicURL, settings.MaxCasesPerHour),
-			Web:            web.Files(),
-			TrustedProxies: settings.TrustedProxies,
-			PublicURL:      settings.PublicURL,
-			Development:    settings.Environment == config.EnvironmentDevelopment,
-			Version:        version.Version,
-			Commit:         version.Commit,
-		}),
+		Addr:              settings.Listen,
+		Handler:           api.NewRouter(dependencies),
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,
@@ -803,9 +851,10 @@ func parseFlags(flags *flag.FlagSet, args []string) (status int, done bool) {
 	return 0, false
 }
 
-// serveHTTP runs server until ctx is cancelled, then stops accepting requests
-// and lets in-flight requests finish within the timeout.
-func serveHTTP(ctx context.Context, server *http.Server, timeout time.Duration) int {
+// serveHTTP runs server until ctx is cancelled, then stops accepting requests,
+// lets in-flight requests and manual pipeline runs finish within the timeout,
+// and cancels manual runs still running at the timeout.
+func serveHTTP(ctx context.Context, server *http.Server, manualRuns *pipeline.ManualRuns, timeout time.Duration) int {
 	listenErrors := make(chan error, 1)
 	go func() { listenErrors <- server.ListenAndServe() }()
 
@@ -821,9 +870,25 @@ func serveHTTP(ctx context.Context, server *http.Server, timeout time.Duration) 
 
 	shutdownContext, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	if err := server.Shutdown(shutdownContext); err != nil {
+
+	manualErrors := make(chan error, 1)
+	if manualRuns != nil {
+		go func() { manualErrors <- manualRuns.Shutdown(shutdownContext) }()
+	}
+	serverErr := server.Shutdown(shutdownContext)
+	var manualErr error
+	if manualRuns != nil {
+		manualErr = <-manualErrors
+	}
+
+	if serverErr != nil {
 		_ = server.Close()
-		slog.Error("shutdown http server", "error", err)
+		slog.Error("shutdown http server", "error", serverErr)
+	}
+	if manualErr != nil {
+		slog.Error("shutdown manual pipeline runs", "error", manualErr)
+	}
+	if serverErr != nil || manualErr != nil {
 		return 1
 	}
 	return 0

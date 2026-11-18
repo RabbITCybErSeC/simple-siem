@@ -2,6 +2,7 @@ package detection
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -266,5 +267,63 @@ func TestValidateRegistrationsKeepsParsedManifest(t *testing.T) {
 	}
 	if got.Window.Size != want.Window.Size || got.Budgets.MaxRows != want.Budgets.MaxRows || got.Alerting.Mode != want.Alerting.Mode {
 		t.Fatalf("Registry.Manifests[%q] = %+v, want the parsed manifest %+v", want.ID, got, want)
+	}
+}
+
+func TestRegistryConsumers(t *testing.T) {
+	zulu := registrationFor(t, [2]string{
+		"id: brute-force-then-success",
+		"id: zulu",
+	})
+	alpha := registrationFor(t, [2]string{
+		"id: brute-force-then-success",
+		"id: alpha",
+	}, [2]string{
+		"inputs:\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n",
+		"inputs:\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n  - dataset: edr_events\n    eventTypes: [USER_LOGIN]\n",
+	})
+	inactive := registrationFor(t, [2]string{
+		"id: brute-force-then-success",
+		"id: inactive",
+	}, [2]string{
+		"dataset: auth_events",
+		"dataset: cloud_events",
+	})
+
+	registry, err := ValidateRegistrations([]Registration{zulu, alpha, inactive},
+		configFilesWriting("auth_events", "edr_events"))
+	if err != nil {
+		t.Fatalf("ValidateRegistrations() error = %v, want nil", err)
+	}
+
+	for _, test := range []struct {
+		dataset string
+		want    []string
+	}{
+		{dataset: "auth_events", want: []string{"alpha", "zulu"}},
+		{dataset: "edr_events", want: []string{"alpha"}},
+		{dataset: "cloud_events", want: []string{}},
+		{dataset: "missing", want: []string{}},
+	} {
+		got := registry.Consumers(test.dataset)
+		if got == nil {
+			t.Errorf("Consumers(%q) = nil, want an empty slice", test.dataset)
+			continue
+		}
+		if !slices.Equal(got, test.want) {
+			t.Errorf("Consumers(%q) = %v, want %v", test.dataset, got, test.want)
+		}
+	}
+
+	if len(registry.Registrations) != len(registry.Manifests) {
+		t.Errorf("Registry.Registrations has %d entries, want one per manifest (%d)",
+			len(registry.Registrations), len(registry.Manifests))
+	}
+	stored, exists := registry.Registrations["alpha"]
+	if !exists {
+		t.Fatalf("Registry.Registrations has no alpha")
+	}
+	if !slices.Equal(stored.Manifest, alpha.Manifest) {
+		t.Errorf("Registry.Registrations[alpha] = %+v, want the original registration", stored)
 	}
 }

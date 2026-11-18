@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/database"
 	"github.com/jackc/pgx/v5/pgtype"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -548,6 +549,33 @@ func (store *PostgresStore) Watermark(ctx context.Context, datasetName string) (
 	if err != nil {
 		return Watermark{}, err
 	}
+	return watermarkFromRow(row), nil
+}
+
+// Watermarks returns the watermarks of every named dataset in one query. A
+// name that does not name a dataset is absent from the map.
+func (store *PostgresStore) Watermarks(ctx context.Context, datasetNames []string) (map[string]Watermark, error) {
+	watermarks := make(map[string]Watermark, len(datasetNames))
+	if len(datasetNames) == 0 {
+		return watermarks, nil
+	}
+
+	array, arguments := database.TextArray(datasetNames)
+	var rows []datasetRow
+	err := store.database.WithContext(ctx).Raw(
+		"SELECT * FROM datasets WHERE name = ANY("+array+")", arguments...,
+	).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("read %d dataset watermarks: %w", len(datasetNames), err)
+	}
+	for _, row := range rows {
+		watermarks[row.Name] = watermarkFromRow(row)
+	}
+	return watermarks, nil
+}
+
+// watermarkFromRow converts a datasets row to its public watermark shape.
+func watermarkFromRow(row datasetRow) Watermark {
 	watermark := Watermark{UpdatedAt: row.UpdatedAt}
 	if row.FetchWatermark != nil {
 		watermark.FetchWatermark = *row.FetchWatermark
@@ -558,7 +586,7 @@ func (store *PostgresStore) Watermark(ctx context.Context, datasetName string) (
 	if row.LastRunID != nil {
 		watermark.LastRunID = *row.LastRunID
 	}
-	return watermark, nil
+	return watermark
 }
 
 // Expire drops the day partitions that ended at or before now minus the
