@@ -23,14 +23,16 @@ type PurposeManifest struct {
 }
 
 // CaseEntry is one seeded case as the tests see it. Status is the real one at
-// seed time; TargetStatus is where the setup moves it.
+// seed time; TargetStatus is where the setup moves it. LastEventAt anchors the
+// queue's own time range around the case.
 type CaseEntry struct {
-	Number     int64   `json:"number"`
-	ID         string  `json:"id"`
-	AssigneeID *string `json:"assigneeId"`
-	Severity   string  `json:"severity"`
-	Title      string  `json:"title"`
-	Status     string  `json:"status"`
+	Number      int64     `json:"number"`
+	ID          string    `json:"id"`
+	AssigneeID  *string   `json:"assigneeId"`
+	Severity    string    `json:"severity"`
+	Title       string    `json:"title"`
+	Status      string    `json:"status"`
+	LastEventAt time.Time `json:"lastEventAt"`
 }
 
 // CaseRef is the JSON document `add` prints for the case it created.
@@ -117,11 +119,12 @@ type timeInterval struct {
 
 // seededCaseRow is one case read back with the incident marker of its alert.
 type seededCaseRow struct {
-	ID         string  `gorm:"column:id"`
-	CaseNumber int64   `gorm:"column:case_number"`
-	Title      string  `gorm:"column:title"`
-	Severity   string  `gorm:"column:severity"`
-	Status     string  `gorm:"column:status"`
-	AssigneeID *string `gorm:"column:assignee_user_id"`
-	IncidentID string  `gorm:"column:incident_id"`
+	ID          string    `gorm:"column:id"`
+	CaseNumber  int64     `gorm:"column:case_number"`
+	Title       string    `gorm:"column:title"`
+	Severity    string    `gorm:"column:severity"`
+	Status      string    `gorm:"column:status"`
+	AssigneeID  *string   `gorm:"column:assignee_user_id"`
+	IncidentID  string    `gorm:"column:incident_id"`
+	LastEventAt time.Time `gorm:"column:last_event_at"`
 }

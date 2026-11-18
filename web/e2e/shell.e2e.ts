@@ -1,31 +1,16 @@
-import type { Page } from "@playwright/test";
 import {
   expect,
+  openCases,
   signIn,
   storeSidebar,
   test,
   VIEWPORTS,
 } from "./support/test.ts";
 
-// The shared openCases helper waits for 50 fixture rows; the real queue shows
-// fewer in its default 24-hour range, so wait for the first seeded row.
-async function openCasesPage(page: Page): Promise<void> {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(
-    page
-      .getByRole("table", { name: "Cases: Open, Mine" })
-      .locator("tbody tr")
-      .first(),
-  ).toBeVisible();
-}
-
 test("palette opens without a CSP violation and locks scroll", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("Control+k");
 
@@ -36,9 +21,7 @@ test("palette opens without a CSP violation and locks scroll", async ({
 test("the skip link is the first tab stop and moves focus into main", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("Tab");
   const skipLink = page.getByRole("link", { name: "Skip to content" });
@@ -52,9 +35,7 @@ test("the skip link is the first tab stop and moves focus into main", async ({
 test("runs a theme command and returns focus to the skip link", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("Tab");
   const skipLink = page.getByRole("link", { name: "Skip to content" });
@@ -109,9 +90,7 @@ test("reopening the palette right after Go to Cases still navigates", async ({
 test("Keyboard shortcuts leaves focus inside the shortcuts dialog", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("Control+k");
   await page.keyboard.type("keyboard");
@@ -125,9 +104,7 @@ test("Keyboard shortcuts leaves focus inside the shortcuts dialog", async ({
 test("Escape closes the palette opened from the header and returns focus", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   const paletteButton = page.getByRole("button", {
     name: /Search or run a command/,
@@ -145,9 +122,7 @@ test("Escape closes the palette opened from the header and returns focus", async
 test("the shortcuts dialog traps Tab and closes with Escape", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("?");
   const dialog = page.getByRole("dialog", { name: "Keyboard shortcuts" });
@@ -176,9 +151,7 @@ test("an unknown path shows the not-found page inside the shell", async ({
 });
 
 test("keeps the sidebar collapsed after a reload", async ({ page }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.getByRole("button", { name: "Collapse sidebar" }).click();
 
@@ -202,7 +175,7 @@ test("the sidebar is a rail on a phone and restores the stored state at 1440", a
   await page.setViewportSize(VIEWPORTS.phone);
   await storeSidebar(page, false);
 
-  await openCasesPage(page);
+  await openCases(page);
 
   const nav = page.getByRole("navigation", { name: "Main" });
   await expect(
@@ -231,7 +204,7 @@ test("the sidebar is a rail on a phone and restores the stored state at 1440", a
 
 test("the palette and account buttons fit on a phone", async ({ page }) => {
   await page.setViewportSize(VIEWPORTS.phone);
-  await openCasesPage(page);
+  await openCases(page);
 
   const buttons = [
     {
@@ -273,7 +246,7 @@ test("the palette is inset and its overlay does not blur on a phone", async ({
   page,
 }) => {
   await page.setViewportSize(VIEWPORTS.phone);
-  await openCasesPage(page);
+  await openCases(page);
 
   await page.keyboard.press("Control+k");
   await expect(page.getByPlaceholder("Type a command…")).toBeVisible();

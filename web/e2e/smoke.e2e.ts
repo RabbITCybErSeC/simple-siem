@@ -1,3 +1,4 @@
+import type { Page } from "@playwright/test";
 import {
   APP_ORIGIN,
   BROWSER_HEADERS,
@@ -49,59 +50,63 @@ test("a case request without the session cookie is refused", async ({
 });
 
 test.describe("the contract guard", () => {
-  test("records an undocumented route the server answers with 404", async ({
-    page,
-    api,
-  }) => {
-    await page.goto("/");
-    const status = await page.evaluate(async (headers) => {
-      const response = await fetch("/api/v1/unknown", { headers });
-      return response.status;
-    }, BROWSER_HEADERS);
-    expect(status, "server status").toBe(404);
-    expect(api.violations).toContain(
-      "GET /api/v1/unknown: undocumented route",
-    );
-    api.violations.splice(0);
-  });
+  const violations: {
+    name: string;
+    expected: string;
+    send: (page: Page) => Promise<void>;
+  }[] = [
+    {
+      name: "an undocumented route the server answers with 404",
+      expected: "GET /api/v1/unknown: undocumented route",
+      send: async (page) => {
+        const status = await page.evaluate(async (headers) => {
+          const response = await fetch("/api/v1/unknown", { headers });
+          return response.status;
+        }, BROWSER_HEADERS);
+        expect(status, "server status").toBe(404);
+      },
+    },
+    {
+      name: "a POST without the required header",
+      expected: "POST /api/v1/auth/logout: missing x-requested-with header",
+      send: async (page) => {
+        await signIn(page);
+        const status = await page.evaluate(async () => {
+          const response = await fetch("/api/v1/auth/logout", {
+            method: "POST",
+          });
+          return response.status;
+        });
+        expect(status, "server status").toBe(403);
+      },
+    },
+    {
+      name: "an unknown case query parameter",
+      expected: "GET /api/v1/cases: unknown query parameter bogus",
+      send: async (page) => {
+        await page.evaluate(async (headers) => {
+          await fetch("/api/v1/cases?bogus=1", { headers });
+        }, BROWSER_HEADERS);
+      },
+    },
+    {
+      name: "an unknown case detail query parameter",
+      expected: "GET /api/v1/cases/312: unknown query parameter bogus",
+      send: async (page) => {
+        await page.evaluate(async (headers) => {
+          await fetch("/api/v1/cases/312?bogus=1", { headers });
+        }, BROWSER_HEADERS);
+      },
+    },
+  ];
 
-  test("records a POST without the required header", async ({ page, api }) => {
-    await page.goto("/");
-    await signIn(page);
-    const status = await page.evaluate(async () => {
-      const response = await fetch("/api/v1/auth/logout", { method: "POST" });
-      return response.status;
-    });
-    expect(status, "server status").toBe(403);
-    expect(api.violations).toContain(
-      "POST /api/v1/auth/logout: missing x-requested-with header",
-    );
-    api.violations.splice(0);
-  });
-
-  test("records an unknown case query parameter", async ({ page, api }) => {
-    await page.goto("/");
-    await page.evaluate(async (headers) => {
-      await fetch("/api/v1/cases?bogus=1", { headers });
-    }, BROWSER_HEADERS);
-    expect(api.violations).toContain(
-      "GET /api/v1/cases: unknown query parameter bogus",
-    );
-    api.violations.splice(0);
-  });
-
-  test("records an unknown case detail query parameter", async ({
-    page,
-    api,
-  }) => {
-    await page.goto("/");
-    await page.evaluate(async (headers) => {
-      await fetch("/api/v1/cases/312?bogus=1", { headers });
-    }, BROWSER_HEADERS);
-    expect(api.violations).toContain(
-      "GET /api/v1/cases/312: unknown query parameter bogus",
-    );
-    api.violations.splice(0);
+  test("records each documented violation", async ({ page, api }) => {
+    for (const { name, expected, send } of violations) {
+      await page.goto("/");
+      await send(page);
+      expect(api.violations, name).toContain(expected);
+      api.violations.splice(0);
+    }
   });
 
   test("injects one 500 and lets a concurrent request reach the server", async ({

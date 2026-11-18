@@ -2,43 +2,29 @@
 // deferred to simple-siem-b9a: AlertCreated opens one case per alert, so the
 // seed cannot produce several-alert cases.
 import type { Locator, Page } from "@playwright/test";
+import type { CaseTimelineResponse } from "../src/features/cases/detail/types.ts";
+import { API_PREFIX } from "./support/routes.ts";
 import { seedCases, seedUsers, type SeededCase } from "./support/seed.ts";
 import {
   APP_ORIGIN,
+  assignCase,
   BROWSER_HEADERS,
   chooseOption,
+  closeCaseByApi,
   expect,
   expectNoSideScroll,
+  firstRowNumber,
   injectFault,
+  openCaseRow,
+  openCaseRows,
+  openCases,
+  readCase,
+  rowForNumber,
   signIn,
   storeSidebar,
   test,
   VIEWPORTS,
 } from "./support/test.ts";
-
-function openTable(page: Page): Locator {
-  return page.getByRole("table", { name: "Cases: Open, Mine" });
-}
-
-function numberFromCell(text: string | null): number {
-  const match = /^#(\d+)$/.exec((text ?? "").trim());
-  if (match === null) {
-    throw new Error(`not a case number cell: ${text ?? ""}`);
-  }
-  return Number(match[1]);
-}
-
-async function firstRowNumber(table: Locator): Promise<number> {
-  return numberFromCell(
-    await table.locator("tbody tr").first().locator("td:nth-child(2)").textContent(),
-  );
-}
-
-function rowForNumber(page: Page, number: number): Locator {
-  return page
-    .getByRole("cell", { name: `#${number}`, exact: true })
-    .locator("..");
-}
 
 async function waitForAnimations(locator: Locator): Promise<void> {
   await locator.evaluate((element) => {
@@ -66,10 +52,7 @@ test.describe("split layout", () => {
   test("opens by keyboard and returns to the row with Escape", async ({
     page,
   }) => {
-    await signIn(page);
-    await page.goto("/cases");
-    const table = openTable(page);
-    await expect(table.locator("tbody tr").first()).toBeVisible();
+    const table = await openCases(page);
     const rows = await table.locator("tbody tr").count();
     const number = await firstRowNumber(table);
 
@@ -95,10 +78,7 @@ test.describe("split layout", () => {
   test("restores a deep link with its section and queue parameters", async ({
     page,
   }) => {
-    await signIn(page);
-    await page.goto("/cases");
-    const table = openTable(page);
-    await expect(table.locator("tbody tr").first()).toBeVisible();
+    const table = await openCases(page);
     const number = await firstRowNumber(table);
 
     await page.goto(`/cases/${number}?view=timeline&tab=all&scope=all`);
@@ -136,10 +116,7 @@ test.describe("split layout", () => {
   });
 
   test("toggles the full page layout and back", async ({ page }) => {
-    await signIn(page);
-    await page.goto("/cases");
-    const table = openTable(page);
-    await expect(table.locator("tbody tr").first()).toBeVisible();
+    const table = await openCases(page);
     const rows = await table.locator("tbody tr").count();
     const number = await firstRowNumber(table);
 
@@ -254,22 +231,16 @@ test("assigns to me with a and shows the analyst at once", async ({ page }) => {
   const aliceID = seedUsers().alice.id;
   await signIn(page);
 
-  const detailResponse = await page.request.get(
-    `/api/v1/cases/${target.id}`,
-    { headers: BROWSER_HEADERS },
-  );
-  expect(detailResponse.status(), "read the assign case").toBe(200);
-  const detail = (await detailResponse.json()) as { version: number };
-
-  await page.goto("/cases?tab=all&scope=unassigned&from=now-30d&to=now");
-  const row = rowForNumber(page, target.number);
-  await expect(row).toBeVisible();
+  const [detail, row] = await Promise.all([
+    readCase(page.request, target.id),
+    openCaseRow(page, target, { scope: "unassigned" }),
+  ]);
 
   await row.focus();
   const assignment = page.waitForRequest(
     (request) =>
       request.method() === "PATCH" &&
-      new URL(request.url()).pathname === `/api/v1/cases/${target.id}`,
+      new URL(request.url()).pathname === `${API_PREFIX}/cases/${target.id}`,
   );
   await page.keyboard.press("a");
 
@@ -294,24 +265,14 @@ test("reports a conflict when another analyst changed the case", async ({
   const aliceID = seedUsers().alice.id;
   await signIn(page);
 
-  const initialResponse = await page.request.get(
-    `/api/v1/cases/${target.id}`,
-    { headers: BROWSER_HEADERS },
-  );
-  expect(initialResponse.status(), "read the conflict case").toBe(200);
-  const initial = (await initialResponse.json()) as { version: number };
+  const initial = await readCase(page.request, target.id);
 
-  const unassignedResponse = await page.request.patch(
-    `/api/v1/cases/${target.id}`,
-    {
-      headers: BROWSER_HEADERS,
-      data: { assigneeId: null, version: initial.version },
-    },
+  const unassigned = await assignCase(
+    page.request,
+    target.id,
+    null,
+    initial.version,
   );
-  expect(unassignedResponse.status(), "unassign before the page opens").toBe(
-    200,
-  );
-  const unassigned = (await unassignedResponse.json()) as { version: number };
 
   await page.goto(`/cases/${target.number}`);
   const region = page.getByRole("region", { name: `Case #${target.number}` });
@@ -320,14 +281,7 @@ test("reports a conflict when another analyst changed the case", async ({
 
   // The analyst now has the detail open at unassigned.version; change the case
   // for real in a second request before the analyst acts.
-  const concurrent = await page.request.patch(
-    `/api/v1/cases/${target.id}`,
-    {
-      headers: BROWSER_HEADERS,
-      data: { assigneeId: aliceID, version: unassigned.version },
-    },
-  );
-  expect(concurrent.status(), "concurrent assign").toBe(200);
+  await assignCase(page.request, target.id, aliceID, unassigned.version);
 
   await assign.click();
 
@@ -348,10 +302,7 @@ test("copies the current view with absolute times", async ({
   await context.grantPermissions(["clipboard-read", "clipboard-write"], {
     origin: APP_ORIGIN,
   });
-  await signIn(page);
-  await page.goto("/cases");
-  const table = openTable(page);
-  await expect(table.locator("tbody tr").first()).toBeVisible();
+  const table = await openCases(page);
   const number = await firstRowNumber(table);
 
   await table.locator("tbody tr").first().focus();
@@ -405,13 +356,23 @@ test("renders the seeded markup value as text", async ({ page }) => {
 test("shows an expired event as no longer cached", async ({ page }) => {
   const target = seedCases("expiredEvidence")[0];
   await signIn(page);
-  await page.goto(`/cases/${target.number}?view=timeline`);
+  const [timeline] = await Promise.all([
+    page.request.get(
+      `${API_PREFIX}/cases/${target.id}/timeline?kind=EVIDENCE&limit=50`,
+      { headers: BROWSER_HEADERS },
+    ),
+    page.goto(`/cases/${target.number}?view=timeline`),
+  ]);
+  expect(timeline.status(), "read the expired timeline").toBe(200);
+  const { data } = (await timeline.json()) as CaseTimelineResponse;
   const detail = page.getByRole("region", { name: `Case #${target.number}` });
   await expect(
     detail.getByRole("table", { name: "Evidence events" }).first(),
   ).toBeVisible();
 
-  await expect(detail.getByText("Event no longer cached")).toHaveCount(2);
+  await expect(detail.getByText("Event no longer cached")).toHaveCount(
+    data.length,
+  );
 });
 
 test("starts work on my open case", async ({ page }) => {
@@ -419,14 +380,10 @@ test("starts work on my open case", async ({ page }) => {
   const aliceID = seedUsers().alice.id;
   await signIn(page);
 
-  const detailResponse = await page.request.get(
-    `/api/v1/cases/${target.id}`,
-    { headers: BROWSER_HEADERS },
-  );
-  expect(detailResponse.status(), "read the start-work case").toBe(200);
-  const detail = (await detailResponse.json()) as { version: number };
-
-  await page.goto(`/cases/${target.number}`);
+  const [detail] = await Promise.all([
+    readCase(page.request, target.id),
+    page.goto(`/cases/${target.number}`),
+  ]);
   const region = page.getByRole("region", { name: `Case #${target.number}` });
   const start = region.getByRole("button", { name: "Start work" });
   await expect(start).toBeVisible();
@@ -437,7 +394,7 @@ test("starts work on my open case", async ({ page }) => {
   const assignment = page.waitForRequest(
     (request) =>
       request.method() === "PATCH" &&
-      new URL(request.url()).pathname === `/api/v1/cases/${target.id}`,
+      new URL(request.url()).pathname === `${API_PREFIX}/cases/${target.id}`,
   );
   await start.click();
 
@@ -465,18 +422,12 @@ test.describe("close dialogs opened on a seeded case", () => {
   }) => {
     const target = seedCases("dialogs")[0];
     await signIn(page);
-    await page.goto(`/cases/${target.number}`);
 
     const opener = page.getByRole("button", {
       name: "Close case",
       exact: true,
     });
-    await opener.click();
-    const dialog = page.getByRole("dialog", {
-      name: `Close case #${target.number}`,
-      exact: true,
-    });
-    await expect(dialog).toBeVisible();
+    const dialog = await openCloseDialog(page, target.number);
 
     for (let index = 0; index < 20; index++) {
       await page.keyboard.press("Tab");
@@ -490,17 +441,13 @@ test.describe("close dialogs opened on a seeded case", () => {
     await expect(opener).toBeFocused();
   });
 
-  test("the close dialog fits a phone", async ({ page }) => {
+  test("the close dialog fits a phone and shares one height at 1440", async ({
+    page,
+  }) => {
     const target = seedCases("dialogs")[0];
     await page.setViewportSize(VIEWPORTS.phone);
     await signIn(page);
-    await page.goto(`/cases/${target.number}`);
-    await page.getByRole("button", { name: "Close case", exact: true }).click();
-
-    const dialog = page.getByRole("dialog", {
-      name: `Close case #${target.number}`,
-      exact: true,
-    });
+    const dialog = await openCloseDialog(page, target.number);
     // A single-alert case has no per-alert dispositions section; the
     // several-alert layout waits for simple-siem-b9a.
     await expect(dialog.getByText("Alert dispositions")).toHaveCount(0);
@@ -524,25 +471,12 @@ test.describe("close dialogs opened on a seeded case", () => {
         `${name} ends inside the viewport`,
       ).toBeLessThanOrEqual(VIEWPORTS.phone.height);
     }
-  });
 
-  test("the close dialog controls share one height at 1440", async ({
-    page,
-  }) => {
-    const target = seedCases("dialogs")[0];
     await page.setViewportSize(VIEWPORTS.desktop);
-    await signIn(page);
-    await page.goto(`/cases/${target.number}`);
-    await page.getByRole("button", { name: "Close case", exact: true }).click();
-
-    const dialog = page.getByRole("dialog", {
-      name: `Close case #${target.number}`,
-      exact: true,
-    });
-    // The per-alert control is part of the several-alert layout and waits for
-    // simple-siem-b9a; the global controls still share one height.
     await waitForAnimations(dialog);
 
+    // The per-alert control is part of the several-alert layout and waits for
+    // simple-siem-b9a; the global controls still share one height.
     const controls = [
       dialog.getByRole("combobox", { name: "Closure reason", exact: true }),
       dialog.getByRole("button", { name: "Cancel", exact: true }),
@@ -560,15 +494,6 @@ test.describe("close dialogs opened on a seeded case", () => {
     expect(heights[1]).toBe(heights[0]);
   });
 });
-
-async function fetchCaseVersion(page: Page, caseID: string): Promise<number> {
-  const response = await page.request.get(`/api/v1/cases/${caseID}`, {
-    headers: BROWSER_HEADERS,
-  });
-  expect(response.status(), `read case ${caseID}`).toBe(200);
-  const detail = (await response.json()) as { version: number };
-  return detail.version;
-}
 
 function closeDialogFor(page: Page, number: number): Locator {
   return page.getByRole("dialog", {
@@ -607,11 +532,11 @@ test("closes a case by keyboard and shows the closed row and activity", async ({
 }) => {
   const target = seedCases("closeKeyboard")[0];
   await signIn(page);
-  const version = await fetchCaseVersion(page, target.id);
+  const [state, row] = await Promise.all([
+    readCase(page.request, target.id),
+    openCaseRow(page, target),
+  ]);
 
-  await page.goto("/cases?tab=all&scope=mine&from=now-30d&to=now-23d");
-  const row = rowForNumber(page, target.number);
-  await expect(row).toBeVisible();
   await row.focus();
   await page.keyboard.press("e");
 
@@ -624,7 +549,7 @@ test("closes a case by keyboard and shows the closed row and activity", async ({
     (request) =>
       request.method() === "POST" &&
       new URL(request.url()).pathname ===
-        `/api/v1/cases/${target.id}/close`,
+        `${API_PREFIX}/cases/${target.id}/close`,
   );
   await dialog
     .getByRole("button", { name: "Close case", exact: true })
@@ -635,7 +560,7 @@ test("closes a case by keyboard and shows the closed row and activity", async ({
     outcome: "ACCEPTED",
     closureReason: "AUTHORIZED_ACTIVITY",
     conclusion,
-    version,
+    version: state.version,
   });
   await expect(dialog).toBeHidden();
 
@@ -665,17 +590,14 @@ test("keeps the typed conclusion when the case changed", async ({ page }) => {
   const target = seedCases("closeConflict")[0];
   const aliceID = seedUsers().alice.id;
   await signIn(page);
-  const version = await fetchCaseVersion(page, target.id);
-
-  const dialog = await openCloseDialog(page, target.number);
+  const [state, dialog] = await Promise.all([
+    readCase(page.request, target.id),
+    openCloseDialog(page, target.number),
+  ]);
   const conclusion = "Keep this conclusion.";
   await fillCloseDialog(page, dialog, conclusion);
 
-  const changed = await page.request.patch(`/api/v1/cases/${target.id}`, {
-    headers: BROWSER_HEADERS,
-    data: { assigneeId: aliceID, version },
-  });
-  expect(changed.status(), "start work before the close").toBe(200);
+  await assignCase(page.request, target.id, aliceID, state.version);
 
   await dialog
     .getByRole("button", { name: "Close case", exact: true })
@@ -701,24 +623,18 @@ test("shows a state conflict when the case was closed first", async ({
 }) => {
   const target = seedCases("closeStateConflict")[0];
   await signIn(page);
-  const version = await fetchCaseVersion(page, target.id);
-
-  const dialog = await openCloseDialog(page, target.number);
+  const [state, dialog] = await Promise.all([
+    readCase(page.request, target.id),
+    openCloseDialog(page, target.number),
+  ]);
   await fillCloseDialog(page, dialog, "Close this from the test.");
 
-  const closed = await page.request.post(
-    `/api/v1/cases/${target.id}/close`,
-    {
-      headers: BROWSER_HEADERS,
-      data: {
-        outcome: "ACCEPTED",
-        closureReason: "AUTHORIZED_ACTIVITY",
-        conclusion: "Closed behind the dialog.",
-        version,
-      },
-    },
+  await closeCaseByApi(
+    page.request,
+    target.id,
+    state.version,
+    "Closed behind the dialog.",
   );
-  expect(closed.status(), "close the case first").toBe(200);
 
   await dialog
     .getByRole("button", { name: "Close case", exact: true })
@@ -738,25 +654,25 @@ test("bulk closes the selected cases and retries the changed one", async ({
   const changed = selected[1];
   const aliceID = seedUsers().alice.id;
   await signIn(page);
-  const changedVersion = await fetchCaseVersion(page, changed.id);
+  const [changedState, rows] = await Promise.all([
+    readCase(page.request, changed.id),
+    openCaseRows(page, selected),
+  ]);
 
-  await page.goto("/cases?tab=all&scope=mine&from=now-30d&to=now-23d");
-  for (const target of selected) {
-    await expect(rowForNumber(page, target.number)).toBeVisible();
-  }
-  for (const target of selected) {
-    await rowForNumber(page, target.number).focus();
+  for (const [index] of selected.entries()) {
+    await rows[index].focus();
     await page.keyboard.press("x");
   }
   await expect(
     page.getByRole("toolbar", { name: "Selected cases" }),
   ).toContainText("3 selected");
 
-  const change = await page.request.patch(`/api/v1/cases/${changed.id}`, {
-    headers: BROWSER_HEADERS,
-    data: { assigneeId: aliceID, version: changedVersion },
-  });
-  expect(change.status(), "start work on the changed case").toBe(200);
+  await assignCase(
+    page.request,
+    changed.id,
+    aliceID,
+    changedState.version,
+  );
 
   await page
     .getByRole("button", { name: "Close selected", exact: true })
@@ -815,7 +731,7 @@ test("keeps the close dialog open on an internal error", async ({ page }) => {
   await injectFault(
     page,
     "POST",
-    `/api/v1/cases/${target.id}/close`,
+    `${API_PREFIX}/cases/${target.id}/close`,
     {
       status: 500,
       body: {

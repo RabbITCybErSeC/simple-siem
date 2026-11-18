@@ -5,31 +5,18 @@ import { API_PREFIX, findDocumentedRoute } from "./routes.ts";
 // checked: the required header, no Authorization header, a JSON body type,
 // a documented route, and only its documented query parameters.
 export class ContractGuard {
-  private readonly page: Page;
-
   readonly violations: string[] = [];
 
   constructor(page: Page) {
-    this.page = page;
+    page.on("request", (request) => this.recordContractViolations(request));
   }
 
-  install(): void {
-    this.page.on("request", (request) => this.observe(request));
-  }
-
-  private observe(request: Request): void {
+  private recordContractViolations(request: Request): void {
     const path = new URL(request.url()).pathname;
     if (path !== API_PREFIX && !path.startsWith(`${API_PREFIX}/`)) {
       return;
     }
-    this.recordContractViolations(request, request.method(), path);
-  }
-
-  private recordContractViolations(
-    request: Request,
-    method: string,
-    path: string,
-  ): void {
+    const method = request.method();
     const headers = request.headers();
     if (headers["x-requested-with"] !== "simple-siem") {
       this.violations.push(`${method} ${path}: missing x-requested-with header`);

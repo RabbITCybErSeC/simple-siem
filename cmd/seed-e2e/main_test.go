@@ -345,12 +345,13 @@ func assertPurposeTable(t *testing.T, fixture *seedFixture, manifest Manifest, n
 			numbers[entry.Number] = name
 
 			var row struct {
-				Title    string `gorm:"column:title"`
-				Severity string `gorm:"column:severity"`
-				Status   string `gorm:"column:status"`
+				Title       string    `gorm:"column:title"`
+				Severity    string    `gorm:"column:severity"`
+				Status      string    `gorm:"column:status"`
+				LastEventAt time.Time `gorm:"column:last_event_at"`
 			}
 			if err := fixture.database.Raw(
-				"SELECT title, severity, status FROM cases WHERE id = ?", entry.ID,
+				"SELECT title, severity, status, last_event_at FROM cases WHERE id = ?", entry.ID,
 			).Scan(&row).Error; err != nil {
 				t.Fatalf("read case %d: %v", entry.Number, err)
 			}
@@ -362,6 +363,10 @@ func assertPurposeTable(t *testing.T, fixture *seedFixture, manifest Manifest, n
 			}
 			if row.Status != entry.Status {
 				t.Fatalf("case %d status = %q, manifest says %q", entry.Number, row.Status, entry.Status)
+			}
+			if !row.LastEventAt.Equal(entry.LastEventAt) {
+				t.Fatalf("case %d lastEventAt = %s, manifest says %s",
+					entry.Number, row.LastEventAt, entry.LastEventAt)
 			}
 		}
 		total += len(purpose.Cases)

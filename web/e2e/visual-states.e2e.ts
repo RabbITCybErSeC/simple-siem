@@ -1,12 +1,6 @@
-import type { Locator, Page } from "@playwright/test";
+import type { Locator } from "@playwright/test";
+import { seedCases } from "./support/seed.ts";
 import { expect, openCases, signIn, test } from "./support/test.ts";
-
-// Tests that do not measure the queue table only need the shell and heading.
-async function openShell(page: Page): Promise<void> {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
-}
 
 function readComputedProperty(
   locator: Locator,
@@ -69,7 +63,8 @@ test("the queue and detail tab lists sit above their panels", async ({
     "the Status tab list is a column, so it sits above the case table",
   ).toHaveCSS("flex-direction", "column");
 
-  await page.goto("/cases/7?layout=full");
+  const target = seedCases("queue")[0];
+  await page.goto(`/cases/${target.number}?layout=full`);
   await expect(
     page.getByRole("tab", { name: "Overview" }),
     "the case detail renders its section tabs",
@@ -109,7 +104,7 @@ test("the selected Status tab shows its underline", async ({ page }) => {
 test("exactly one palette option is highlighted and ArrowDown moves it", async ({
   page,
 }) => {
-  await openShell(page);
+  await openCases(page);
 
   await page.keyboard.press("Control+k");
   await expect(page.getByPlaceholder("Type a command…")).toBeVisible();
@@ -169,7 +164,7 @@ test("a checked row checkbox is filled with the primary colour", async ({
 test("the shortcuts dialog content runs its open animation", async ({
   page,
 }) => {
-  await openShell(page);
+  await openCases(page);
 
   await page.keyboard.press("?");
   const content = page.locator('[data-slot="dialog-content"]');
@@ -188,7 +183,7 @@ test("the shortcuts dialog content runs its open animation", async ({
 test("the built stylesheet maps Radix state and orientation attributes", async ({
   page,
 }) => {
-  await openShell(page);
+  await openCases(page);
 
   const stylesheet = page.locator('link[rel="stylesheet"]');
   await expect(stylesheet, "the page links one stylesheet").toHaveCount(1);
@@ -213,9 +208,10 @@ test("the built stylesheet maps Radix state and orientation attributes", async (
 test("the Alerts table region takes keyboard focus and scrolls sideways", async ({
   page,
 }) => {
+  const target = seedCases("queue")[0];
   await page.setViewportSize({ width: 390, height: 844 });
   await signIn(page);
-  await page.goto("/cases/7");
+  await page.goto(`/cases/${target.number}`);
   await page.getByRole("tab", { name: /^Alerts/ }).click();
   await expect(page.getByRole("table", { name: "Alerts" })).toBeVisible();
 
@@ -251,7 +247,7 @@ test("the Alerts table region takes keyboard focus and scrolls sideways", async 
 test("a keyboard-focused button draws its ring at full alpha", async ({
   page,
 }) => {
-  await openShell(page);
+  await openCases(page);
 
   const focusedButton = page.locator('button[data-slot="button"]:focus');
   await expect

@@ -43,6 +43,7 @@ export interface SeededCase {
   severity: CaseSeverity;
   title: string;
   status: CaseStatus;
+  lastEventAt: string;
 }
 
 export interface SeedPurposeManifest {

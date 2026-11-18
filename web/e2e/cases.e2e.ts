@@ -1,10 +1,17 @@
 import type { Locator, Page } from "@playwright/test";
+import type { CaseCounts } from "../src/features/cases/types.ts";
+import {
+  toSecondIso,
+  UNIT_MILLISECONDS,
+  type TimeUnit,
+} from "../src/features/cases/timeRange.ts";
 import { addCase, seedCases } from "./support/seed.ts";
 import {
   BROWSER_HEADERS,
   expect,
   expectNoSideScroll,
   openCases,
+  openCasesTable,
   signIn,
   storeSidebar,
   test,
@@ -21,21 +28,6 @@ interface ScopeColour {
   groupBackground: string;
 }
 
-interface CaseCountsResponse {
-  status: Record<"OPEN" | "IN_PROGRESS" | "CLOSED" | "ALL", number>;
-  scope: Record<"mine" | "unassigned" | "all", number>;
-  cap: number;
-}
-
-const DAY_MILLISECONDS = 24 * 60 * 60 * 1000;
-
-const INTERVAL_MILLISECONDS: Record<string, number> = {
-  m: 60_000,
-  h: 3_600_000,
-  d: DAY_MILLISECONDS,
-  w: 7 * DAY_MILLISECONDS,
-};
-
 function listRequests(page: Page): string[] {
   const requests: string[] = [];
   page.on("request", (request) => {
@@ -50,12 +42,12 @@ function listRequests(page: Page): string[] {
 async function readCounts(
   page: Page,
   query = "status=OPEN&from=now-24h&to=now&timeField=lastEventAt",
-): Promise<CaseCountsResponse> {
+): Promise<CaseCounts> {
   const response = await page.request.get(`/api/v1/cases/counts?${query}`, {
     headers: BROWSER_HEADERS,
   });
   expect(response.status(), "read the case counts").toBe(200);
-  return (await response.json()) as CaseCountsResponse;
+  return (await response.json()) as CaseCounts;
 }
 
 function countLabel(value: number, cap: number): string {
@@ -66,19 +58,47 @@ function countLabel(value: number, cap: number): string {
 
 function intervalMilliseconds(interval: string): number {
   const match = /^(\d+)([mhdw])$/.exec(interval);
-  const unit = match === null ? undefined : INTERVAL_MILLISECONDS[match[2]];
-  if (match === null || unit === undefined) {
+  if (match === null) {
     throw new Error(`unknown histogram interval ${interval}`);
   }
-  return Number(match[1]) * unit;
+  return Number(match[1]) * UNIT_MILLISECONDS[match[2] as TimeUnit];
 }
 
-function toSecondIso(date: Date): string {
-  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
+function lastListLimit(requests: string[]): number {
+  const request = requests
+    .filter((item) => item.startsWith("/api/v1/cases?"))
+    .at(-1);
+  if (request === undefined) {
+    throw new Error("the page sent no case list request");
+  }
+  const limit = new URLSearchParams(request.split("?")[1]).get("limit");
+  if (limit === null) {
+    throw new Error("the case list request has no limit");
+  }
+  return Number(limit);
 }
 
-function openCasesTable(page: Page) {
-  return page.getByRole("table", { name: "Cases: Open, Mine" });
+async function expectClosedTab(
+  page: Page,
+  requests: string[],
+  tableName: string,
+  query: string,
+): Promise<void> {
+  const counts = await readCounts(page, query);
+  expect(
+    counts.status.CLOSED,
+    "the setup closed the closed purpose",
+  ).toBeGreaterThanOrEqual(seedCases("closed").length);
+  await expect(
+    page.getByRole("tab", {
+      name: `Closed ${countLabel(counts.status.CLOSED, counts.cap)}`,
+    }),
+  ).toBeVisible();
+  const table = page.getByRole("table", { name: tableName });
+  await expect(table.locator("tbody tr").first()).toBeVisible();
+  await expect(table.locator("tbody tr")).toHaveCount(
+    Math.min(counts.status.CLOSED, lastListLimit(requests)),
+  );
 }
 
 async function controlHeights(page: Page): Promise<Record<string, number>> {
@@ -262,6 +282,7 @@ test("opens the Sort select under the real CSP", async ({ page }) => {
 test("restores a shared link and falls back for an invalid value", async ({
   page,
 }) => {
+  const requests = listRequests(page);
   await signIn(page);
   await page.goto("/cases?tab=closed&scope=all&from=now-7d&field=closedAt");
 
@@ -280,21 +301,11 @@ test("restores a shared link and falls back for an invalid value", async ({
   const closedTable = page.getByRole("table", { name: "Cases: Closed, All" });
   await expect(closedTable).toBeVisible();
 
-  const counts = await readCounts(
+  await expectClosedTab(
     page,
+    requests,
+    "Cases: Closed, All",
     "status=CLOSED&from=now-7d&to=now&timeField=closedAt",
-  );
-  expect(
-    counts.status.CLOSED,
-    "the setup closed the closed purpose",
-  ).toBeGreaterThanOrEqual(seedCases("closed").length);
-  await expect(
-    page.getByRole("tab", {
-      name: `Closed ${countLabel(counts.status.CLOSED, counts.cap)}`,
-    }),
-  ).toBeVisible();
-  await expect(closedTable.locator("tbody tr")).toHaveCount(
-    Math.min(counts.status.CLOSED, 50),
   );
   await expect(closedTable.locator("tbody tr").first()).toContainText(
     "Accepted",
@@ -313,9 +324,7 @@ test("restores a shared link and falls back for an invalid value", async ({
 });
 
 test("Back steps through the views", async ({ page }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(openCasesTable(page)).toBeVisible();
+  await openCases(page);
 
   await page.getByRole("tab", { name: /^Closed/ }).click();
   await expect(new URL(page.url()).searchParams.get("tab")).toBe("closed");
@@ -331,6 +340,7 @@ test("Back steps through the views", async ({ page }) => {
 });
 
 test("changes tabs, scopes, and rows with the keyboard", async ({ page }) => {
+  const requests = listRequests(page);
   await signIn(page);
   await page.goto("/cases?field=closedAt");
   await expect(openCasesTable(page)).toBeVisible();
@@ -344,24 +354,12 @@ test("changes tabs, scopes, and rows with the keyboard", async ({ page }) => {
   );
   await expect(new URL(page.url()).searchParams.get("tab")).toBe("closed");
 
-  const closedCounts = await readCounts(
+  await expectClosedTab(
     page,
+    requests,
+    "Cases: Closed, Mine",
     "status=CLOSED&from=now-24h&to=now&timeField=closedAt",
   );
-  expect(
-    closedCounts.status.CLOSED,
-    "the setup closed the closed purpose",
-  ).toBeGreaterThanOrEqual(seedCases("closed").length);
-  await expect(
-    page.getByRole("tab", {
-      name: `Closed ${countLabel(closedCounts.status.CLOSED, closedCounts.cap)}`,
-    }),
-  ).toBeVisible();
-  await expect(
-    page
-      .getByRole("table", { name: "Cases: Closed, Mine" })
-      .locator("tbody tr"),
-  ).toHaveCount(Math.min(closedCounts.status.CLOSED, 50));
 
   const unassigned = page.getByRole("radio", { name: /^Unassigned/ });
   await unassigned.focus();
@@ -385,10 +383,10 @@ test("changes tabs, scopes, and rows with the keyboard", async ({ page }) => {
     "aria-selected",
     "true",
   );
-  const openTable = openCasesTable(page);
-  await expect(openTable).toBeVisible();
+  const table = openCasesTable(page);
+  await expect(table).toBeVisible();
 
-  const rows = openTable.locator("tbody tr");
+  const rows = table.locator("tbody tr");
   await rows.first().focus();
   await page.keyboard.press("j");
   await page.keyboard.press("j");
@@ -400,9 +398,7 @@ test("changes tabs, scopes, and rows with the keyboard", async ({ page }) => {
 test("applies a time range from the picker with the keyboard", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(openCasesTable(page)).toBeVisible();
+  await openCases(page);
 
   const trigger = page.getByRole("button", { name: "Last 24 hours" });
   await trigger.focus();
@@ -433,9 +429,7 @@ test("drags across the chart to set an absolute range", async ({ page }) => {
     (response) =>
       new URL(response.url()).pathname === "/api/v1/cases/histogram",
   );
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(openCasesTable(page)).toBeVisible();
+  await openCases(page);
   const chart = page.locator(".recharts-wrapper");
   await expect(chart).toBeVisible();
 
@@ -450,19 +444,19 @@ test("drags across the chart to set an absolute range", async ({ page }) => {
   }
   const ticks = page.locator(".recharts-cartesian-axis-tick-value");
   await expect(ticks.first()).toBeVisible();
-  const visibleTicks: { label: string; x: number }[] = [];
-  for (let index = 0; index < (await ticks.count()); index += 1) {
-    const tick = ticks.nth(index);
-    const label = (await tick.textContent())?.trim() ?? "";
-    const box = await tick.boundingBox();
-    if (label === "" || box === null) {
-      continue;
-    }
-    const x = box.x + box.width / 2;
-    if (x > chartBox.x && x < chartBox.x + chartBox.width) {
-      visibleTicks.push({ label, x });
-    }
-  }
+  const visibleTicks = await ticks.evaluateAll(
+    (elements, box) =>
+      elements.flatMap((element) => {
+        const label = (element.textContent ?? "").trim();
+        if (label === "") {
+          return [];
+        }
+        const rect = element.getBoundingClientRect();
+        const x = rect.x + rect.width / 2;
+        return x > box.x && x < box.x + box.width ? [{ label, x }] : [];
+      }),
+    chartBox,
+  );
   if (visibleTicks.length < 2) {
     throw new Error("chart has fewer than two visible tick labels");
   }
@@ -511,6 +505,7 @@ test("drags across the chart to set an absolute range", async ({ page }) => {
 test("announces a new case without moving the visible rows", async ({
   page,
 }) => {
+  const requests = listRequests(page);
   await signIn(page);
   await page.clock.install();
   await page.goto("/cases?refresh=30s&scope=all&tab=all");
@@ -535,7 +530,9 @@ test("announces a new case without moving the visible rows", async ({
 
   await expect(page.getByText("Refresh arrival")).toBeVisible();
   await expect(banner).toBeHidden();
-  await expect(rows).toHaveCount(Math.min(rowCount + 1, 50));
+  await expect(rows).toHaveCount(
+    Math.min(rowCount + 1, lastListLimit(requests)),
+  );
   const focusedRow = page.locator("tbody tr:focus");
   await expect(focusedRow).toHaveCount(1);
   expect((await focusedRow.locator("td:nth-child(2)").textContent())?.trim()).toBe(
@@ -548,7 +545,7 @@ test("pauses refresh while the command palette is open", async ({ page }) => {
   await signIn(page);
   await page.clock.install();
   await page.goto("/cases?refresh=30s");
-  await expect(openCasesTable(page).locator("tbody tr")).toHaveCount(50);
+  await expect(openCasesTable(page).locator("tbody tr").first()).toBeVisible();
 
   await page.keyboard.press("Control+k");
   await expect(page.getByPlaceholder("Type a command…")).toBeVisible();
@@ -566,7 +563,6 @@ test("the header and filter controls share one rendered height", async ({
 
   for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.tablet]) {
     await page.setViewportSize(viewport);
-    await expect(openCasesTable(page).locator("tbody tr")).toHaveCount(50);
 
     const heights = Object.entries(await controlHeights(page));
     const [referenceName, referenceHeight] = heights[0];
@@ -619,7 +615,7 @@ test("the selected scope is distinct and its text passes contrast", async ({
   for (const theme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: theme });
     await page.goto("/cases");
-    await expect(openCasesTable(page).locator("tbody tr")).toHaveCount(50);
+    await expect(openCasesTable(page).locator("tbody tr").first()).toBeVisible();
     const html = page.locator("html");
     if (theme === "dark") {
       await expect(html).toHaveClass(/dark/);
@@ -659,12 +655,15 @@ test("the queue does not scroll sideways at 390", async ({ page }) => {
 });
 
 test("the split keeps the timeline inside the detail pane", async ({ page }) => {
+  const evidenceCase = seedCases("manyEvidence")[0];
   await storeSidebar(page, true);
   await page.setViewportSize(VIEWPORTS.desktop);
   await signIn(page);
-  await page.goto("/cases/7?scope=all&view=timeline");
+  await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
 
-  await expect(page.getByRole("region", { name: "Case #7" })).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: `Case #${evidenceCase.number}` }),
+  ).toBeVisible();
   await expect(page.getByRole("list", { name: "Timeline" })).toBeVisible();
 
   const queue = await page.locator("[data-case-list]").boundingBox();
@@ -717,7 +716,6 @@ test("an open case fills the main area below the split width", async ({
 
   for (const viewport of [VIEWPORTS.tablet, VIEWPORTS.desktop]) {
     await page.setViewportSize(viewport);
-    await expect(table.locator("tbody tr")).toHaveCount(50);
 
     const row = table.locator("tbody tr").first();
     await row.focus();
@@ -757,10 +755,13 @@ test("an open case fills the main area below the split width", async ({
 test("a case opened by URL hides the queue without a Recharts warning", async ({
   page,
 }) => {
+  const target = seedCases("queue")[0];
   await page.setViewportSize(VIEWPORTS.tablet);
   await signIn(page);
-  await page.goto("/cases/7");
-  await expect(page.getByRole("region", { name: "Case #7" })).toBeVisible();
+  await page.goto(`/cases/${target.number}`);
+  await expect(
+    page.getByRole("region", { name: `Case #${target.number}` }),
+  ).toBeVisible();
   await expect(
     page.locator("[data-case-list]"),
     "at the tablet width the queue makes room for the case",

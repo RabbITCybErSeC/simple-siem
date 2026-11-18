@@ -1,21 +1,22 @@
 import type { Page } from "@playwright/test";
+import { toSecondIso } from "../src/features/cases/timeRange.ts";
 import { expectAccessible } from "./support/accessibility.ts";
-import { seedCases, seedStartedAt } from "./support/seed.ts";
-import { expect, injectFault, signIn, test } from "./support/test.ts";
-
-async function settleTheme(
-  page: Page,
-  scheme: "light" | "dark",
-): Promise<void> {
-  const html = page.locator("html");
-  if (scheme === "dark") {
-    await expect(html).toHaveClass(/dark/);
-  } else {
-    await expect(html).not.toHaveClass(/dark/);
-  }
-  // Let the colour transition finish before measuring contrast.
-  await page.waitForTimeout(250);
-}
+import {
+  seedCases,
+  seedStartedAt,
+  SEED_PURPOSE_COUNTS,
+} from "./support/seed.ts";
+import {
+  expect,
+  firstRowNumber,
+  injectFault,
+  openCaseRows,
+  openCases,
+  openCasesTable,
+  settleTheme,
+  signIn,
+  test,
+} from "./support/test.ts";
 
 async function expectAccessibleInBothThemes(page: Page): Promise<void> {
   await page.emulateMedia({ colorScheme: "light" });
@@ -25,18 +26,6 @@ async function expectAccessibleInBothThemes(page: Page): Promise<void> {
   await page.emulateMedia({ colorScheme: "dark" });
   await settleTheme(page, "dark");
   await expectAccessible(page);
-}
-
-function numberFromCell(text: string | null): number {
-  const match = /^#(\d+)$/.exec((text ?? "").trim());
-  if (match === null) {
-    throw new Error(`not a case number cell: ${text ?? ""}`);
-  }
-  return Number(match[1]);
-}
-
-function secondIso(date: Date): string {
-  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 test("the login screen is accessible empty and with an error", async ({
@@ -60,15 +49,7 @@ test("the login screen is accessible empty and with an error", async ({
 test("the shell, palette, and shortcuts dialog are accessible", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
-  await expect(
-    page.getByRole("table", { name: "Cases: Open, Mine" }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("table", { name: "Cases: Open, Mine" }).locator("tbody tr"),
-  ).toHaveCount(50);
+  await openCases(page);
   await expectAccessibleInBothThemes(page);
 
   await page.keyboard.press("Control+k");
@@ -91,10 +72,10 @@ test("the cases page is accessible empty and with the picker open", async ({
   await signIn(page);
 
   const startedAt = seedStartedAt();
-  const from = secondIso(
+  const from = toSecondIso(
     new Date(startedAt.getTime() - 60 * 24 * 60 * 60 * 1000),
   );
-  const to = secondIso(
+  const to = toSecondIso(
     new Date(startedAt.getTime() - 59 * 24 * 60 * 60 * 1000),
   );
   await page.goto(
@@ -106,9 +87,7 @@ test("the cases page is accessible empty and with the picker open", async ({
   await expectAccessibleInBothThemes(page);
 
   await page.goto("/cases");
-  await expect(
-    page.getByRole("table", { name: "Cases: Open, Mine" }),
-  ).toBeVisible();
+  await expect(openCasesTable(page)).toBeVisible();
   await page.getByRole("button", { name: "Last 24 hours" }).click();
   await expect(
     page.getByRole("group", { name: "Quick select" }),
@@ -117,13 +96,17 @@ test("the cases page is accessible empty and with the picker open", async ({
 });
 
 test("the cases error state is accessible", async ({ page }) => {
-  // The queue retries a 5xx once; two one-shot faults reach the error state.
-  const fault = {
-    status: 500,
-    body: { error: { code: "INTERNAL_ERROR", message: "boom", details: {} } },
-  };
-  await injectFault(page, "GET", "/api/v1/cases", fault);
-  await injectFault(page, "GET", "/api/v1/cases", fault);
+  // The queue retries one 5xx; two 5xx answers reach the error state.
+  await injectFault(
+    page,
+    "GET",
+    "/api/v1/cases",
+    {
+      status: 500,
+      body: { error: { code: "INTERNAL_ERROR", message: "boom", details: {} } },
+    },
+    { times: 2 },
+  );
 
   await signIn(page);
   await page.goto("/cases");
@@ -135,13 +118,8 @@ test("the cases error state is accessible", async ({ page }) => {
 test("the case detail is accessible in every section and both themes", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  const table = page.getByRole("table", { name: "Cases: Open, Mine" });
-  await expect(table.locator("tbody tr")).toHaveCount(50);
-  const number = numberFromCell(
-    await table.locator("tbody tr").first().locator("td:nth-child(2)").textContent(),
-  );
+  const table = await openCases(page);
+  const number = await firstRowNumber(table);
 
   await page.goto(`/cases/${number}`);
   await expect(
@@ -168,7 +146,10 @@ test("the close and bulk close dialogs are accessible in both themes", async ({
   page,
 }) => {
   const dialogs = seedCases("dialogs");
-  expect(dialogs, "the dialogs purpose has two cases").toHaveLength(2);
+  expect(
+    dialogs,
+    "the dialogs purpose has all its cases",
+  ).toHaveLength(SEED_PURPOSE_COUNTS.dialogs);
   const [closeCase, bulkCase] = dialogs;
 
   await signIn(page);
@@ -188,24 +169,9 @@ test("the close and bulk close dialogs are accessible in both themes", async ({
   await page.keyboard.press("Escape");
   await expect(closeDialog).toBeHidden();
 
-  await page.goto("/cases?sort=createdAt:asc");
-  const table = page.getByRole("table", { name: "Cases: Open, Mine" });
-  const rows = table.locator("tbody tr");
-  for (const dialogCase of [closeCase, bulkCase]) {
-    const checkbox = table.getByRole("checkbox", {
-      name: `Select case #${dialogCase.number}`,
-    });
-    for (let attempt = 0; attempt < 10 && (await checkbox.count()) === 0; attempt++) {
-      const loaded = await rows.count();
-      await page.getByRole("button", { name: "Load more" }).click();
-      await expect
-        .poll(() => rows.count())
-        .toBeGreaterThan(loaded);
-    }
-    await expect(checkbox).toHaveCount(1);
-  }
-  for (const dialogCase of [closeCase, bulkCase]) {
-    await table
+  const rows = await openCaseRows(page, [closeCase, bulkCase]);
+  for (const [index, dialogCase] of [closeCase, bulkCase].entries()) {
+    await rows[index]
       .getByRole("checkbox", { name: `Select case #${dialogCase.number}` })
       .click();
   }

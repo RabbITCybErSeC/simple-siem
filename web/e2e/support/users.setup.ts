@@ -1,7 +1,6 @@
 import { expect, test as setup } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 import type { User } from "../../src/api/types.ts";
-import type { CaseDetail } from "../../src/features/cases/detail/types.ts";
 import { API_PREFIX } from "./routes.ts";
 import {
   seedPart,
@@ -17,7 +16,15 @@ import type {
   SeedPurposeManifest,
   SeedUserIds,
 } from "./seed.ts";
-import { APP_ORIGIN, BROWSER_HEADERS, signIn, TEST_USERS } from "./test.ts";
+import {
+  APP_ORIGIN,
+  assignCase,
+  BROWSER_HEADERS,
+  closeCaseByApi,
+  readCase,
+  signIn,
+  TEST_USERS,
+} from "./test.ts";
 
 const SEED = 1;
 
@@ -126,38 +133,20 @@ function validateFirstAssignees(
   }
 }
 
-async function readCase(
-  request: APIRequestContext,
-  seededCase: SeededCase,
-): Promise<CaseDetail> {
-  const response = await request.get(
-    `${API_PREFIX}/cases/${seededCase.id}`,
-    { headers: BROWSER_HEADERS },
-  );
-  expect(response.status(), `read case ${seededCase.number}`).toBe(200);
-  return (await response.json()) as CaseDetail;
-}
-
 async function startWork(
   request: APIRequestContext,
   seededCase: SeededCase,
   aliceId: string,
 ): Promise<void> {
-  const before = await readCase(request, seededCase);
-  expect(before.assignee?.id, `case ${seededCase.number} starts with Alice`).toBe(
-    aliceId,
-  );
+  const before = await readCase(request, seededCase.id);
   expect(before.status, `case ${seededCase.number} starts open`).toBe("OPEN");
 
-  const started = await request.patch(
-    `${API_PREFIX}/cases/${seededCase.id}`,
-    {
-      headers: BROWSER_HEADERS,
-      data: { assigneeId: aliceId, version: before.version },
-    },
+  const after = await assignCase(
+    request,
+    seededCase.id,
+    aliceId,
+    before.version,
   );
-  expect(started.status(), `start work on case ${seededCase.number}`).toBe(200);
-  const after = (await started.json()) as CaseDetail;
   expect(
     after.assignee?.id,
     `case ${seededCase.number} stays with Alice`,
@@ -172,25 +161,17 @@ async function closeCase(
   request: APIRequestContext,
   seededCase: SeededCase,
 ): Promise<void> {
-  const before = await readCase(request, seededCase);
+  const before = await readCase(request, seededCase.id);
   expect(before.status, `case ${seededCase.number} is open before close`).toBe(
     "OPEN",
   );
 
-  const closed = await request.post(
-    `${API_PREFIX}/cases/${seededCase.id}/close`,
-    {
-      headers: BROWSER_HEADERS,
-      data: {
-        outcome: "ACCEPTED",
-        closureReason: "AUTHORIZED_ACTIVITY",
-        conclusion: "Closed by the e2e setup.",
-        version: before.version,
-      },
-    },
+  const after = await closeCaseByApi(
+    request,
+    seededCase.id,
+    before.version,
+    "Closed by the e2e setup.",
   );
-  expect(closed.status(), `close case ${seededCase.number}`).toBe(200);
-  const after = (await closed.json()) as CaseDetail;
   expect(after.status, `case ${seededCase.number} is closed`).toBe("CLOSED");
   seededCase.status = after.status;
 }
@@ -243,15 +224,16 @@ setup("creates the analysts and seeds the corpus through the real API", async ({
     const toStart = purposes.inProgress.cases.filter(
       (seededCase) => seededCase.status !== purposes.inProgress.targetStatus,
     );
-    await Promise.all(
-      toStart.map((seededCase) => startWork(aliceRequest, seededCase, aliceId)),
-    );
     const toClose = purposes.closed.cases.filter(
       (seededCase) => seededCase.status !== purposes.closed.targetStatus,
     );
-    await Promise.all(
-      toClose.map((seededCase) => closeCase(aliceRequest, seededCase)),
-    );
+    // The two sets do not overlap, so every move can run at once.
+    await Promise.all([
+      ...toStart.map((seededCase) =>
+        startWork(aliceRequest, seededCase, aliceId),
+      ),
+      ...toClose.map((seededCase) => closeCase(aliceRequest, seededCase)),
+    ]);
   } finally {
     await aliceRequest.dispose();
   }

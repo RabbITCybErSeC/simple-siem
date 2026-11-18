@@ -51,6 +51,7 @@ const ALERT_PARAMETERS = [
   "cursor",
   "limit",
 ];
+const ALERT_HISTOGRAM_PARAMETERS = [...ALERT_PARAMETERS, "interval", "splitBy"];
 const CURSOR_PARAMETERS = ["cursor", "limit"];
 const AUDIT_PARAMETERS = [
   "eventName",
@@ -112,7 +113,7 @@ const ROUTES = [
   route("GET /cases/:caseId/timeline", ["kind", ...CURSOR_PARAMETERS]),
 
   route("GET /alerts", ALERT_PARAMETERS),
-  route("GET /alerts/histogram", [...ALERT_PARAMETERS, "interval", "splitBy"]),
+  route("GET /alerts/histogram", ALERT_HISTOGRAM_PARAMETERS),
   route("GET /alerts/:alertId"),
   route("GET /alerts/:alertId/occurrences", CURSOR_PARAMETERS),
   route("GET /alerts/:alertId/evidence", CURSOR_PARAMETERS),

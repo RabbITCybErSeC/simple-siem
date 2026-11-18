@@ -549,12 +549,13 @@ func readCorpusManifest(ctx context.Context, databaseConnection *gorm.DB, select
 		}
 		purpose := manifest.Purposes[item.Purpose]
 		purpose.Cases = append(purpose.Cases, CaseEntry{
-			Number:     row.CaseNumber,
-			ID:         row.ID,
-			AssigneeID: row.AssigneeID,
-			Severity:   row.Severity,
-			Title:      row.Title,
-			Status:     row.Status,
+			Number:      row.CaseNumber,
+			ID:          row.ID,
+			AssigneeID:  row.AssigneeID,
+			Severity:    row.Severity,
+			Title:       row.Title,
+			Status:      row.Status,
+			LastEventAt: row.LastEventAt,
 		})
 		manifest.Purposes[item.Purpose] = purpose
 	}
@@ -578,6 +579,7 @@ func readSeededCases(ctx context.Context, databaseConnection *gorm.DB,
 		       cases.severity,
 		       cases.status,
 		       cases.assignee_user_id::text AS assignee_user_id,
+		       cases.last_event_at,
 		       alerts.identity->>'metadata.product_log_id' AS incident_id
 		FROM cases
 		JOIN case_alerts ON case_alerts.case_id = cases.id
