@@ -12,6 +12,7 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { routes } from "../../../App";
 import type { CaseSummary } from "../types";
+import { closeSchema } from "./CloseCaseDialog";
 import type { AlertSummary, CaseDetail } from "./types";
 
 type FetchFunction = (
@@ -429,6 +430,102 @@ describe("close case dialog", () => {
     expect(closeRequests(api)).toHaveLength(0);
   });
 
+  const CONTROL_CONCLUSION = "Remove control characters from the conclusion.";
+
+  it.each([
+    { name: "U+0007", value: "Alert\u0007bell", message: CONTROL_CONCLUSION },
+    { name: "U+0085", value: "Next\u0085line", message: CONTROL_CONCLUSION },
+    { name: "U+202E", value: "abc\u202Edef", message: CONTROL_CONCLUSION },
+    { name: "U+2066", value: "abc\u2066def", message: CONTROL_CONCLUSION },
+    { name: "only spaces", value: "   ", message: "Write a conclusion." },
+  ])(
+    "refuses a conclusion with $name and links the message",
+    async ({ value, message }) => {
+      const { api } = renderClose();
+      const dialog = await openCloseDialog();
+      await fillClosureFields(dialog, value);
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Close case" }),
+      );
+
+      await waitFor(() => {
+        expect(within(dialog).getByText(message)).toBeInTheDocument();
+      });
+      const conclusion = within(dialog).getByLabelText("Conclusion");
+      expect(conclusion).toHaveAttribute("aria-invalid", "true");
+      const describedBy = conclusion.getAttribute("aria-describedby");
+      if (describedBy === null) {
+        throw new Error("the conclusion has no described-by id");
+      }
+      expect(document.getElementById(describedBy)).toHaveTextContent(message);
+      expect(closeRequests(api)).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    {
+      name: "tab and line feed (a textarea normalizes CR to LF)",
+      value: "First\tSecond\nThird\rFourth",
+      expected: "First\tSecond\nThird\nFourth",
+    },
+    {
+      name: "exactly 10,000 characters",
+      value: "x".repeat(10_000),
+      expected: "x".repeat(10_000),
+    },
+  ])("sends a conclusion with $name as typed", async ({ value, expected }) => {
+    const { api } = renderClose({ close: () => jsonResponse(makeDetail()) });
+    const dialog = await openCloseDialog();
+    await fillClosureFields(dialog, value);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close case" }));
+
+    await waitFor(() => {
+      expect(closeRequests(api)).toHaveLength(1);
+    });
+    const body = closeRequests(api)[0].body as { conclusion: string };
+    expect(body.conclusion).toBe(expected);
+  });
+
+  it("accepts a carriage return in the conclusion schema", () => {
+    const conclusion = "First\tSecond\nThird\rFourth";
+
+    const parsed = closeSchema.safeParse({
+      outcome: "ACCEPTED",
+      closureReason: "AUTHORIZED_ACTIVITY",
+      conclusion,
+    });
+
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.conclusion).toBe(conclusion);
+    }
+  });
+
+  it("keeps every input when the server answers 400", async () => {
+    const { api } = renderClose({
+      close: () => errorResponse(400, "VALIDATION_ERROR", "Invalid request"),
+    });
+    const dialog = await openCloseDialog();
+
+    await fillClosureFields(dialog, "Server says no.");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close case" }));
+
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "The server refused this close. Check the fields and try again.",
+    );
+    expect(within(dialog).getByLabelText("Conclusion")).toHaveValue(
+      "Server says no.",
+    );
+    expect(
+      within(dialog).getByRole("radio", { name: "Accepted" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(dialog).getByRole("combobox", { name: "Closure reason" }),
+    ).toHaveTextContent("Authorized activity");
+    expect(closeRequests(api)).toHaveLength(1);
+  });
+
   it("shows no dispositions list for a single alert", async () => {
     renderClose({ detail: () => jsonResponse(makeDetail({ alertCount: 1 })) });
     const dialog = await openCloseDialog();
@@ -750,6 +847,33 @@ describe("bulk close dialog", () => {
       screen.getByRole("toolbar", { name: "Selected cases" }),
     ).toHaveTextContent("1 selected");
     expect(checkbox).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("refuses a conclusion with a control character in bulk close", async () => {
+    const { api } = renderClose({}, "/cases?scope=all");
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, All",
+    });
+    await within(table).findByText("Brute force → success");
+    fireEvent.click(
+      within(table).getByRole("checkbox", { name: "Select case #312" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close selected" }));
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Close selected cases",
+    });
+    await fillClosureFields(dialog, "Bad\u0007value");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Close selected cases" }),
+    );
+
+    expect(
+      await within(dialog).findByText(
+        "Remove control characters from the conclusion.",
+      ),
+    ).toBeInTheDocument();
+    expect(api.requestsFor("/api/v1/cases/bulk-close")).toHaveLength(0);
   });
 });
 

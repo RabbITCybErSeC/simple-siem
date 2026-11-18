@@ -77,6 +77,11 @@ export function closureReasonLabel(value: unknown): string {
   return typeof value === "string" ? value : "unknown";
 }
 
+// Tab, line feed, and carriage return stay allowed; every other C0/C1 control
+// and the bidi controls (U+202A..U+202E, U+2066..U+2069) are refused.
+const CONCLUSION_CONTROL_CHARACTERS =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
+
 export const closeSchema = z.object({
   outcome: z.enum(["MALICIOUS", "ACCEPTED"], {
     error: "Choose an outcome.",
@@ -97,7 +102,10 @@ export const closeSchema = z.object({
     .string()
     .trim()
     .min(1, "Write a conclusion.")
-    .max(10_000, "The conclusion is too long."),
+    .max(10_000, "The conclusion is too long.")
+    .refine((value) => !CONCLUSION_CONTROL_CHARACTERS.test(value), {
+      message: "Remove control characters from the conclusion.",
+    }),
 });
 
 export type ClosureValues = z.infer<typeof closeSchema>;
@@ -544,5 +552,7 @@ function describeCloseFailure(error: unknown): CaseActionFailure {
       "This case changed since you opened it. Reload it and close again.",
     stateConflict: "This case is already closed.",
     forbidden: "You do not have permission to close this case.",
+    validation:
+      "The server refused this close. Check the fields and try again.",
   });
 }
