@@ -267,6 +267,7 @@ e2e: postgres build e2e-image
 volume: postgres toolchain
 	$(CONTAINER) exec $(POSTGRES_CONTAINER) sh -c 'psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -c "DROP DATABASE IF EXISTS $(VOLUME_DATABASE) WITH (FORCE)" -c "CREATE DATABASE $(VOLUME_DATABASE)"'
 	$(RUN) --env SIMPLE_SIEM_DATABASE_URL=$(VOLUME_DATABASE_URL) $(TOOLCHAIN_IMAGE) go run ./cmd/seed-cases $(ARGS)
+	$(RUN) --env SIMPLE_SIEM_VOLUME_DATABASE_URL=$(VOLUME_DATABASE_URL) $(TOOLCHAIN_IMAGE) go test -count=1 -v -timeout 30m -run TestVolumeBudgets ./internal/cases
 
 run: build
 	$(RUN) $(TOOLCHAIN_IMAGE) ./bin/simple-siem $(ARGS)
