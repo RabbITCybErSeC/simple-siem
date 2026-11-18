@@ -4,7 +4,6 @@
 package paging
 
 import (
-	"errors"
 	"time"
 )
 
@@ -19,7 +18,7 @@ const (
 
 // ErrInvalidCursor is returned for a cursor that is malformed, too large, or
 // was built for other filters.
-var ErrInvalidCursor = errors.New("invalid cursor")
+var ErrInvalidCursor = ValidationError{Parameter: "cursor", Message: "invalid cursor"}
 
 // ValidationError names the request parameter a rejected input belongs to.
 type ValidationError struct {

@@ -4,9 +4,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"slices"
-	"strconv"
-	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
@@ -102,98 +99,44 @@ func (handler alertHandler) evidence(c *gin.Context) {
 // parseAlertFilter checks the list's query parameters and builds the filter.
 // The reader validates the filter values it owns.
 func parseAlertFilter(c *gin.Context) (alerts.ListFilter, bool) {
-	allowed := slices.Concat(alertListQueryNames, alertCaseQueryNames)
-	query, ok := allowedQuery(c, allowed...)
+	for _, name := range alertCaseQueryNames {
+		if c.Request.URL.Query().Has(name) {
+			invalidParameter(c, name)
+			return alerts.ListFilter{}, false
+		}
+	}
+
+	query, caseFilter, ok := parseCaseFilter(c, alertListQueryNames...)
 	if !ok {
 		return alerts.ListFilter{}, false
 	}
-	for _, name := range allowed {
-		if len(query[name]) > 1 {
-			invalidParameter(c, name)
-			return alerts.ListFilter{}, false
-		}
+	filter := alerts.ListFilter{
+		Severities:     caseFilter.Severities,
+		DetectionIDs:   caseFilter.DetectionIDs,
+		Outcomes:       caseFilter.Outcomes,
+		Query:          caseFilter.Query,
+		FromExpression: caseFilter.FromExpression,
+		ToExpression:   caseFilter.ToExpression,
+		From:           caseFilter.From,
+		To:             caseFilter.To,
+		TimeField:      caseFilter.TimeField,
+		Sort:           caseFilter.Sort,
+		Limit:          caseFilter.Limit,
+		Cursor:         caseFilter.Cursor,
 	}
-	for _, name := range alertCaseQueryNames {
-		if query.Has(name) {
-			invalidParameter(c, name)
-			return alerts.ListFilter{}, false
-		}
-	}
-
-	var filter alerts.ListFilter
-	var parsed bool
-	if filter.Statuses, parsed = csvParameter(c, query, "status"); !parsed {
+	if filter.Statuses, ok = csvParameter(c, query, "status"); !ok {
 		return alerts.ListFilter{}, false
-	}
-	if filter.Severities, parsed = csvParameter(c, query, "severity"); !parsed {
-		return alerts.ListFilter{}, false
-	}
-	if filter.DetectionIDs, parsed = csvParameter(c, query, "detection"); !parsed {
-		return alerts.ListFilter{}, false
-	}
-	if filter.Outcomes, parsed = csvParameter(c, query, "outcome"); !parsed {
-		return alerts.ListFilter{}, false
-	}
-
-	filter.Query = query.Get("q")
-	filter.TimeField = query.Get("timeField")
-	filter.Sort = query.Get("sort")
-	filter.Cursor = query.Get("cursor")
-	if query.Has("limit") {
-		limit, err := strconv.Atoi(query.Get("limit"))
-		if err != nil {
-			invalidParameter(c, "limit")
-			return alerts.ListFilter{}, false
-		}
-		filter.Limit = &limit
-	}
-
-	// One now anchors both bounds, so a relative range is never a second wide.
-	now := time.Now()
-	if query.Has("from") {
-		filter.FromExpression = query.Get("from")
-		from, err := paging.ParseTime(filter.FromExpression, now)
-		if err != nil {
-			invalidParameter(c, "from")
-			return alerts.ListFilter{}, false
-		}
-		filter.From = &from
-	}
-	if query.Has("to") {
-		filter.ToExpression = query.Get("to")
-		to, err := paging.ParseTime(filter.ToExpression, now)
-		if err != nil {
-			invalidParameter(c, "to")
-			return alerts.ListFilter{}, false
-		}
-		filter.To = &to
 	}
 	return filter, true
 }
 
 // parseAlertPagination reads the shared limit and cursor of an alert sub-list.
 func parseAlertPagination(c *gin.Context) (*int, string, bool) {
-	query, ok := allowedQuery(c, "limit", "cursor")
+	_, filter, ok := parseCaseFilter(c, "limit", "cursor")
 	if !ok {
 		return nil, "", false
 	}
-	for _, name := range []string{"limit", "cursor"} {
-		if len(query[name]) > 1 {
-			invalidParameter(c, name)
-			return nil, "", false
-		}
-	}
-
-	var limit *int
-	if query.Has("limit") {
-		parsed, err := strconv.Atoi(query.Get("limit"))
-		if err != nil {
-			invalidParameter(c, "limit")
-			return nil, "", false
-		}
-		limit = &parsed
-	}
-	return limit, query.Get("cursor"), true
+	return filter.Limit, filter.Cursor, true
 }
 
 func writeAlertError(c *gin.Context, logger *slog.Logger, err error) {
@@ -201,8 +144,6 @@ func writeAlertError(c *gin.Context, logger *slog.Logger, err error) {
 	switch {
 	case errors.As(err, &validation):
 		writeError(c, http.StatusBadRequest, codeValidationError, "invalid "+validation.Parameter)
-	case errors.Is(err, paging.ErrInvalidCursor):
-		writeError(c, http.StatusBadRequest, codeValidationError, "invalid cursor")
 	case errors.Is(err, alerts.ErrAlertNotFound):
 		writeError(c, http.StatusNotFound, codeNotFound, "alert not found")
 	default:

@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +32,8 @@ const (
 	alertRolelessEmail    = "alert-roleless@example.com"
 	alertRolelessPassword = "alert roleless horse battery"
 
-	absentAlertID = "00000000-0000-4000-8000-000000000000"
+	absentAlertID      = "00000000-0000-4000-8000-000000000000"
+	alertTestSessionID = "00000000-0000-4000-8000-000000000002"
 )
 
 var (
@@ -53,6 +55,13 @@ var (
 	alertEvidenceKeys = []string{
 		"dataset", "eventTime", "fetcherInstanceId", "id", "observedAt", "sourceId",
 		"sourceIndex", "udm",
+	}
+	// alertSecretAdditions are the sensitive key shapes redaction must catch.
+	alertSecretAdditions = map[string]string{
+		"api-key":               "plain",
+		"private-key":           "private",
+		"X-Api-Key":             "mixed",
+		"headers.authorization": "path",
 	}
 )
 
@@ -80,20 +89,17 @@ type alertSeed struct {
 
 // alertFixture is the router, users, and alerts one alert route test reads.
 type alertFixture struct {
-	router        *gin.Engine
-	database      *gorm.DB
-	adminToken    string
-	analystToken  string
-	readerToken   string
-	rolelessToken string
-	rolelessID    string
-	alphaID       string
-	betaID        string
-	gammaID       string
-	deltaID       string
-	firstRunID    string
-	secondRunID   string
-	caseNumber    int64
+	router       *gin.Engine
+	database     *gorm.DB
+	service      *auth.Service
+	admin        auth.Actor
+	analystToken string
+	readerToken  string
+	alphaID      string
+	deltaID      string
+	firstRunID   string
+	secondRunID  string
+	caseNumber   int64
 }
 
 func newAlertFixture(t *testing.T) *alertFixture {
@@ -117,39 +123,52 @@ func newAlertFixture(t *testing.T) *alertFixture {
 		PublicURL:     authTestPublicURL,
 	})
 
-	admin, adminToken := apiAdmin(t, router, service)
-	analyst := apiCreateUser(t, service, admin, alertAnalystEmail, "Alert Analyst", "ANALYST")
-	apiActivateUser(t, service, admin, analyst.User.ID, alertAnalystPassword)
-	reader := apiCreateUser(t, service, admin, alertReaderEmail, "Alert Reader", "READ_ONLY")
-	apiActivateUser(t, service, admin, reader.User.ID, alertReaderPassword)
-	roleless := apiCreateUser(t, service, admin, alertRolelessEmail, "Alert Roleless")
-	apiActivateUser(t, service, admin, roleless.User.ID, alertRolelessPassword)
+	admin := createTestAdmin(t, service)
+	adminActor := auth.Actor{
+		UserID:      admin.ID,
+		SessionID:   alertTestSessionID,
+		Email:       admin.Email,
+		DisplayName: admin.DisplayName,
+		Roles:       []string{auth.RoleAdmin},
+	}
+	analyst := apiCreateUser(t, service, adminActor, alertAnalystEmail, "Alert Analyst", "ANALYST")
+	apiActivateUser(t, service, adminActor, analyst.User.ID, alertAnalystPassword)
+	reader := apiCreateUser(t, service, adminActor, alertReaderEmail, "Alert Reader", "READ_ONLY")
+	apiActivateUser(t, service, adminActor, reader.User.ID, alertReaderPassword)
 
 	caseID, caseNumber := insertCaseRow(t, database, caseSeed{Title: "Alert case"})
 	base := time.Now().UTC().Truncate(time.Second)
+	additional := map[string]string{"host": "web01"}
+	for key, value := range alertSecretAdditions {
+		additional[key] = value
+	}
+	subject, err := json.Marshal(map[string]any{"additional": additional})
+	if err != nil {
+		t.Fatalf("encode the alert subject: %v", err)
+	}
 	alphaID := insertAlertRow(t, database, alertSeed{
 		DetectionID:     "brute-force",
 		Title:           "Alpha alert",
 		Severity:        "HIGH",
 		LastEventAt:     base.Add(-3 * time.Hour),
-		Subject:         `{"additional":{"api-key":"plain","private-key":"private","X-Api-Key":"mixed","headers.authorization":"path","host":"web01"}}`,
+		Subject:         string(subject),
 		Details:         `{"apiKey":"secret","host":"h"}`,
 		EvidenceCount:   2,
 		OccurrenceCount: 2,
 	})
 	if err := database.Exec(
-		"INSERT INTO case_alerts (case_id, alert_id, outcome, closure_reason) VALUES (?, ?, 'MALICIOUS', 'resolved')",
+		"INSERT INTO case_alerts (case_id, alert_id, outcome, closure_reason) VALUES (?, ?, 'MALICIOUS', 'CONFIRMED_THREAT')",
 		caseID, alphaID,
 	).Error; err != nil {
 		t.Fatalf("link the alert to its case: %v", err)
 	}
-	betaID := insertAlertRow(t, database, alertSeed{
+	insertAlertRow(t, database, alertSeed{
 		DetectionID: "brute-force",
 		Title:       "Beta alert",
 		Severity:    "HIGH",
 		LastEventAt: base.Add(-2 * time.Hour),
 	})
-	gammaID := insertAlertRow(t, database, alertSeed{
+	insertAlertRow(t, database, alertSeed{
 		DetectionID: "other-detection",
 		Title:       "Gamma alert",
 		Severity:    "LOW",
@@ -184,14 +203,8 @@ func newAlertFixture(t *testing.T) *alertFixture {
 	cachedKey := dataset.SourceKey{FetcherInstanceID: "fixture", Index: "auth", DocumentID: "doc-1"}
 	cachedTime := base.Add(-3*time.Hour - 30*time.Minute)
 	cachedEvent := udm.Event{
-		Metadata: udm.Metadata{EventTimestamp: cachedTime, EventType: udm.EventTypeUserLogin},
-		Additional: map[string]string{
-			"api-key":               "plain",
-			"private-key":           "private",
-			"X-Api-Key":             "mixed",
-			"headers.authorization": "path",
-			"host":                  "web01",
-		},
+		Metadata:   udm.Metadata{EventTimestamp: cachedTime, EventType: udm.EventTypeUserLogin},
+		Additional: additional,
 	}
 	if err := database.Transaction(func(transaction *gorm.DB) error {
 		return store.WriteBatch(context.Background(), transaction, "auth_events", dataset.Batch{
@@ -206,37 +219,22 @@ func newAlertFixture(t *testing.T) *alertFixture {
 	insertEvidence(t, database, alphaID, goneHash[:], base.Add(-3*time.Hour-10*time.Minute), "doc-2")
 
 	return &alertFixture{
-		router:        router,
-		database:      database,
-		adminToken:    adminToken,
-		analystToken:  loginTokenFor(t, router, alertAnalystEmail, alertAnalystPassword),
-		readerToken:   loginTokenFor(t, router, alertReaderEmail, alertReaderPassword),
-		rolelessToken: loginTokenFor(t, router, alertRolelessEmail, alertRolelessPassword),
-		rolelessID:    roleless.User.ID,
-		alphaID:       alphaID,
-		betaID:        betaID,
-		gammaID:       gammaID,
-		deltaID:       deltaID,
-		firstRunID:    firstRunID,
-		secondRunID:   secondRunID,
-		caseNumber:    caseNumber,
+		router:       router,
+		database:     database,
+		service:      service,
+		admin:        adminActor,
+		analystToken: loginTokenFor(t, router, alertAnalystEmail, alertAnalystPassword),
+		readerToken:  loginTokenFor(t, router, alertReaderEmail, alertReaderPassword),
+		alphaID:      alphaID,
+		deltaID:      deltaID,
+		firstRunID:   firstRunID,
+		secondRunID:  secondRunID,
+		caseNumber:   caseNumber,
 	}
 }
 
 func insertAlertRow(t *testing.T, database *gorm.DB, seed alertSeed) string {
 	t.Helper()
-	if seed.DetectionID == "" {
-		seed.DetectionID = "brute-force"
-	}
-	if seed.Title == "" {
-		seed.Title = "Test alert"
-	}
-	if seed.Severity == "" {
-		seed.Severity = "HIGH"
-	}
-	if seed.LastEventAt.IsZero() {
-		seed.LastEventAt = time.Now().UTC()
-	}
 	if seed.Subject == "" {
 		seed.Subject = "{}"
 	}
@@ -359,8 +357,12 @@ func TestAlertRoutesRead(t *testing.T) {
 	})
 
 	t.Run("roleless user is denied and audited", func(t *testing.T) {
+		roleless := apiCreateUser(t, fixture.service, fixture.admin, alertRolelessEmail, "Alert Roleless")
+		apiActivateUser(t, fixture.service, fixture.admin, roleless.User.ID, alertRolelessPassword)
+		token := loginTokenFor(t, fixture.router, alertRolelessEmail, alertRolelessPassword)
+
 		for _, route := range routes {
-			response := get(fixture.router, route, "", bearer(fixture.rolelessToken))
+			response := get(fixture.router, route, "", bearer(token))
 			if response.Code != http.StatusForbidden {
 				t.Fatalf("GET %s = %d, want 403: %s", route, response.Code, response.Body)
 			}
@@ -376,7 +378,7 @@ func TestAlertRoutesRead(t *testing.T) {
 			  AND target_type = 'ROUTE'
 			  AND target_id = ?
 			  AND actor_id = ?`,
-			alertListPath, fixture.rolelessID,
+			alertListPath, roleless.User.ID,
 		).Scan(&denied).Error
 		if err != nil {
 			t.Fatalf("read the permission denial: %v", err)
@@ -448,8 +450,8 @@ func TestAlertRoutesRead(t *testing.T) {
 		if caseReference["caseNumber"] != float64(fixture.caseNumber) {
 			t.Errorf("alpha case number = %v, want %d", caseReference["caseNumber"], fixture.caseNumber)
 		}
-		if alpha["outcome"] != "MALICIOUS" || alpha["closureReason"] != "resolved" {
-			t.Errorf("alpha outcome/closure = %v/%v, want MALICIOUS/resolved", alpha["outcome"], alpha["closureReason"])
+		if alpha["outcome"] != "MALICIOUS" || alpha["closureReason"] != "CONFIRMED_THREAT" {
+			t.Errorf("alpha outcome/closure = %v/%v, want MALICIOUS/CONFIRMED_THREAT", alpha["outcome"], alpha["closureReason"])
 		}
 		if beta := alertItemByTitle(t, body.Data, "Beta alert"); beta["case"] != nil {
 			t.Errorf("beta case = %v, want null", beta["case"])
@@ -476,7 +478,7 @@ func TestAlertRoutesRead(t *testing.T) {
 
 		subject := detail["subject"].(map[string]any)
 		additional := subject["additional"].(map[string]any)
-		for _, key := range []string{"api-key", "private-key", "X-Api-Key", "headers.authorization"} {
+		for key := range alertSecretAdditions {
 			if additional[key] != "[REDACTED]" {
 				t.Errorf("subject.additional[%q] = %v, want [REDACTED]", key, additional[key])
 			}
@@ -533,7 +535,7 @@ func TestAlertRoutesRead(t *testing.T) {
 		}
 		udmEvent := cached["udm"].(map[string]any)
 		additional := udmEvent["additional"].(map[string]any)
-		for _, key := range []string{"api-key", "private-key", "X-Api-Key", "headers.authorization"} {
+		for key := range alertSecretAdditions {
 			if additional[key] != "[REDACTED]" {
 				t.Errorf("udm.additional[%q] = %v, want [REDACTED]", key, additional[key])
 			}
@@ -570,7 +572,7 @@ func TestAlertRoutesRead(t *testing.T) {
 
 		for _, test := range tests {
 			t.Run(test.name, func(t *testing.T) {
-				response := get(fixture.router, alertListPath+test.query, "", bearer(fixture.adminToken))
+				response := get(fixture.router, alertListPath+test.query, "", bearer(fixture.analystToken))
 				if response.Code != http.StatusBadRequest {
 					t.Fatalf("GET %s = %d, want 400: %s", test.query, response.Code, response.Body)
 				}
@@ -581,21 +583,16 @@ func TestAlertRoutesRead(t *testing.T) {
 	})
 
 	t.Run("not found", func(t *testing.T) {
-		targets := []string{
-			alertListPath + "/not-a-uuid",
-			alertListPath + "/" + absentAlertID,
-			alertListPath + "/not-a-uuid/occurrences",
-			alertListPath + "/" + absentAlertID + "/occurrences",
-			alertListPath + "/not-a-uuid/evidence",
-			alertListPath + "/" + absentAlertID + "/evidence",
-		}
-		for _, target := range targets {
-			response := get(fixture.router, target, "", bearer(fixture.analystToken))
-			if response.Code != http.StatusNotFound {
-				t.Fatalf("GET %s = %d, want 404: %s", target, response.Code, response.Body)
+		for _, alertID := range []string{"not-a-uuid", absentAlertID} {
+			for _, suffix := range []string{"", "/occurrences", "/evidence"} {
+				target := alertListPath + "/" + alertID + suffix
+				response := get(fixture.router, target, "", bearer(fixture.analystToken))
+				if response.Code != http.StatusNotFound {
+					t.Fatalf("GET %s = %d, want 404: %s", target, response.Code, response.Body)
+				}
+				assertErrorCode(t, response, "NOT_FOUND", "alert not found")
+				assertNoStore(t, response)
 			}
-			assertErrorCode(t, response, "NOT_FOUND", "alert not found")
-			assertNoStore(t, response)
 		}
 	})
 }
