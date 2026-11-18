@@ -1,8 +1,6 @@
 import type { Locator, Page } from "@playwright/test";
 import { expect, openCases, signIn, test } from "./support/test.ts";
 
-test.use({ caseFixture: false });
-
 // Tests that do not measure the queue table only need the shell and heading.
 async function openShell(page: Page): Promise<void> {
   await signIn(page);

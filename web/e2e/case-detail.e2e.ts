@@ -16,8 +16,6 @@ import {
   VIEWPORTS,
 } from "./support/test.ts";
 
-test.use({ caseFixture: false });
-
 function openTable(page: Page): Locator {
   return page.getByRole("table", { name: "Cases: Open, Mine" });
 }

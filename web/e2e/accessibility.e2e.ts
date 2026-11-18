@@ -3,8 +3,6 @@ import { expectAccessible } from "./support/accessibility.ts";
 import { seedCases, seedStartedAt } from "./support/seed.ts";
 import { expect, injectFault, signIn, test } from "./support/test.ts";
 
-test.use({ caseFixture: false });
-
 async function settleTheme(
   page: Page,
   scheme: "light" | "dark",

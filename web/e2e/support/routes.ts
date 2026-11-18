@@ -3,67 +3,141 @@
 // entry here is drift: the server may answer it, but the contract does not.
 export const API_PREFIX = "/api/v1";
 
-interface DocumentedRoute {
+// The documented query parameters of each read route. A route with no list
+// takes none.
+const CASE_LIST_PARAMETERS = [
+  "status",
+  "scope",
+  "assignee",
+  "severity",
+  "tag",
+  "detection",
+  "outcome",
+  "q",
+  "from",
+  "to",
+  "timeField",
+  "sort",
+  "cursor",
+  "limit",
+];
+const CASE_COUNT_PARAMETERS = [
+  "status",
+  "assignee",
+  "severity",
+  "tag",
+  "detection",
+  "outcome",
+  "q",
+  "from",
+  "to",
+  "timeField",
+];
+const CASE_HISTOGRAM_PARAMETERS = [
+  ...CASE_LIST_PARAMETERS,
+  "interval",
+  "splitBy",
+];
+const ALERT_PARAMETERS = [
+  "status",
+  "severity",
+  "detection",
+  "outcome",
+  "q",
+  "from",
+  "to",
+  "timeField",
+  "sort",
+  "cursor",
+  "limit",
+];
+const CURSOR_PARAMETERS = ["cursor", "limit"];
+const AUDIT_PARAMETERS = [
+  "eventName",
+  "eventCategory",
+  "eventOutcome",
+  "actorId",
+  "action",
+  "targetType",
+  "targetId",
+  "requestId",
+  "traceId",
+  "createdAfter",
+  "createdBefore",
+  "page",
+  "pageSize",
+];
+const DIRECTORY_PARAMETERS = ["q", "ids", "limit"];
+
+export interface DocumentedRoute {
   method: string;
   pattern: RegExp;
+  parameters: readonly string[];
 }
 
 const ROUTES = [
-  "GET /auth/providers",
-  "POST /auth/login",
-  "POST /auth/password-reset",
-  "POST /auth/logout",
-  "GET /me",
-  "POST /me/password",
-  "GET /me/sessions",
-  "POST /me/sessions/:sessionId/revoke",
+  route("GET /auth/providers"),
+  route("POST /auth/login"),
+  route("POST /auth/password-reset"),
+  route("POST /auth/logout"),
+  route("GET /me"),
+  route("POST /me/password"),
+  route("GET /me/sessions"),
+  route("POST /me/sessions/:sessionId/revoke"),
 
-  "GET /users",
-  "POST /users",
-  "GET /users/:userId",
-  "PATCH /users/:userId",
-  "PUT /users/:userId/on-call",
-  "POST /users/:userId/disable",
-  "POST /users/:userId/enable",
-  "POST /users/:userId/password-reset",
-  "POST /users/:userId/roles",
-  "DELETE /users/:userId/roles/:role",
-  "GET /roles",
-  "GET /directory/users",
+  route("GET /users"),
+  route("POST /users"),
+  route("GET /users/:userId"),
+  route("PATCH /users/:userId"),
+  route("PUT /users/:userId/on-call"),
+  route("POST /users/:userId/disable"),
+  route("POST /users/:userId/enable"),
+  route("POST /users/:userId/password-reset"),
+  route("POST /users/:userId/roles"),
+  route("DELETE /users/:userId/roles/:role"),
+  route("GET /roles"),
+  route("GET /directory/users", DIRECTORY_PARAMETERS),
 
-  "GET /audit-events",
-  "GET /audit-events/:auditEventId",
+  route("GET /audit-events", AUDIT_PARAMETERS),
+  route("GET /audit-events/:auditEventId"),
 
-  "GET /cases",
-  "GET /cases/counts",
-  "GET /cases/histogram",
-  "POST /cases/bulk-close",
-  "GET /cases/:caseId",
-  "PATCH /cases/:caseId",
-  "POST /cases/:caseId/close",
-  "GET /cases/:caseId/alerts",
-  "GET /cases/:caseId/timeline",
+  route("GET /cases", CASE_LIST_PARAMETERS),
+  route("GET /cases/counts", CASE_COUNT_PARAMETERS),
+  route("GET /cases/histogram", CASE_HISTOGRAM_PARAMETERS),
+  route("POST /cases/bulk-close"),
+  route("GET /cases/:caseId"),
+  route("PATCH /cases/:caseId"),
+  route("POST /cases/:caseId/close"),
+  route("GET /cases/:caseId/alerts", CURSOR_PARAMETERS),
+  route("GET /cases/:caseId/timeline", ["kind", ...CURSOR_PARAMETERS]),
 
-  "GET /alerts",
-  "GET /alerts/histogram",
-  "GET /alerts/:alertId",
-  "GET /alerts/:alertId/occurrences",
-  "GET /alerts/:alertId/evidence",
-  "GET /alerts/:alertId/related",
-].map(parseRoute);
+  route("GET /alerts", ALERT_PARAMETERS),
+  route("GET /alerts/histogram", [...ALERT_PARAMETERS, "interval", "splitBy"]),
+  route("GET /alerts/:alertId"),
+  route("GET /alerts/:alertId/occurrences", CURSOR_PARAMETERS),
+  route("GET /alerts/:alertId/evidence", CURSOR_PARAMETERS),
+  route("GET /alerts/:alertId/related"),
+];
 
-function parseRoute(spec: string): DocumentedRoute {
+function route(spec: string, parameters: readonly string[] = []): DocumentedRoute {
   const [method = "", path = ""] = spec.split(" ");
   return {
     method,
     pattern: new RegExp(
       `^${API_PREFIX}${path.replace(/:[^/]+/g, "[^/]+")}$`,
     ),
+    parameters,
   };
 }
 
-export function isDocumentedRoute(method: string, path: string): boolean {
-  return ROUTES.some(
-    (route) => route.method === method && route.pattern.test(path),
+export function findDocumentedRoute(
+  method: string,
+  path: string,
+): DocumentedRoute | null {
+  return (
+    ROUTES.find(
+      (candidate) =>
+        candidate.method === method && candidate.pattern.test(path),
+    ) ?? null
   );
 }

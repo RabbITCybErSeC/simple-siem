@@ -48,9 +48,7 @@ test("a case request without the session cookie is refused", async ({
   expect(status, "case response without a session").toBe(401);
 });
 
-test.describe("the contract guard without the case fixture", () => {
-  test.use({ caseFixture: false });
-
+test.describe("the contract guard", () => {
   test("records an undocumented route the server answers with 404", async ({
     page,
     api,
@@ -77,6 +75,31 @@ test.describe("the contract guard without the case fixture", () => {
     expect(status, "server status").toBe(403);
     expect(api.violations).toContain(
       "POST /api/v1/auth/logout: missing x-requested-with header",
+    );
+    api.violations.splice(0);
+  });
+
+  test("records an unknown case query parameter", async ({ page, api }) => {
+    await page.goto("/");
+    await page.evaluate(async (headers) => {
+      await fetch("/api/v1/cases?bogus=1", { headers });
+    }, BROWSER_HEADERS);
+    expect(api.violations).toContain(
+      "GET /api/v1/cases: unknown query parameter bogus",
+    );
+    api.violations.splice(0);
+  });
+
+  test("records an unknown case detail query parameter", async ({
+    page,
+    api,
+  }) => {
+    await page.goto("/");
+    await page.evaluate(async (headers) => {
+      await fetch("/api/v1/cases/312?bogus=1", { headers });
+    }, BROWSER_HEADERS);
+    expect(api.violations).toContain(
+      "GET /api/v1/cases/312: unknown query parameter bogus",
     );
     api.violations.splice(0);
   });

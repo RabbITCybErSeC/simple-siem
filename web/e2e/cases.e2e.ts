@@ -13,8 +13,6 @@ import {
 
 type Rgba = [number, number, number, number];
 
-test.use({ caseFixture: false });
-
 interface ScopeColour {
   label: string;
   checked: boolean;

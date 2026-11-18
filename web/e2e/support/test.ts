@@ -168,15 +168,13 @@ function isExpectedApiResourceFailure(message: ConsoleMessage): boolean {
 type Fixtures = {
   api: ContractGuard;
   browserGuard: void;
-  caseFixture: boolean;
 };
 
 export const test = base.extend<Fixtures>({
-  caseFixture: [true, { option: true }],
   api: [
-    async ({ page, caseFixture }, use) => {
-      const api = new ContractGuard(page, caseFixture);
-      await api.install();
+    async ({ page }, use) => {
+      const api = new ContractGuard(page);
+      api.install();
       await use(api);
       // A route handler can still be fetching /me when the test ends; let it
       // finish while the context is open, then check what it recorded.
