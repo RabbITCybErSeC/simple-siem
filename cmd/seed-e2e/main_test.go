@@ -552,18 +552,20 @@ func assertLongEvidenceValue(t *testing.T, manifest Manifest, timeline *cases.Se
 	longValue := strings.Repeat("a", longEvidenceRunes)
 	for _, item := range page.Items {
 		var event struct {
-			Metadata struct {
-				Description string `json:"description"`
-			} `json:"metadata"`
+			Principal struct {
+				User struct {
+					UserID string `json:"userid"`
+				} `json:"user"`
+			} `json:"principal"`
 		}
 		if err := json.Unmarshal(item.UDM, &event); err != nil {
 			t.Fatalf("decode manyEvidence UDM: %v", err)
 		}
-		if event.Metadata.Description == longValue {
+		if event.Principal.User.UserID == longValue {
 			return
 		}
 	}
-	t.Fatalf("manyEvidence timeline has no %d-character description", longEvidenceRunes)
+	t.Fatalf("manyEvidence timeline has no %d-character principal user id", longEvidenceRunes)
 }
 
 // normalizedCase is one case reduced to what must be equal across runs.

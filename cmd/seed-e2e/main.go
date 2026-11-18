@@ -798,9 +798,11 @@ func incidentEvent(item incident, eventIndex int, eventTime time.Time) udm.Event
 	if userID == "" {
 		userID = fmt.Sprintf("%s-user", item.ID)
 	}
-	description := fmt.Sprintf("Seeded %s incident for the %s purpose", item.DetectionID, item.Purpose)
+	principal := udm.Noun{IP: []string{fmt.Sprintf("192.0.2.%d", item.Number%254+1)}}
 	if item.LongValue && eventIndex == 0 {
-		description = strings.Repeat("a", longEvidenceRunes)
+		// The evidence table's User column is a nowrap summary column, so the
+		// long value widens the table and exercises its scroll frame.
+		principal.User.UserID = strings.Repeat("a", longEvidenceRunes)
 	}
 	return udm.Event{
 		Metadata: udm.Metadata{
@@ -811,9 +813,9 @@ func incidentEvent(item incident, eventIndex int, eventTime time.Time) udm.Event
 			ProductName:       "e2e-seed",
 			ProductEventType:  item.DetectionID,
 			ProductLogID:      item.ID,
-			Description:       description,
+			Description:       fmt.Sprintf("Seeded %s incident for the %s purpose", item.DetectionID, item.Purpose),
 		},
-		Principal: udm.Noun{IP: []string{fmt.Sprintf("192.0.2.%d", item.Number%254+1)}},
+		Principal: principal,
 		Target: udm.Noun{
 			Hostname: fmt.Sprintf("e2e-host-%02d.example.test", item.Number%20),
 			User:     udm.User{UserID: userID},
