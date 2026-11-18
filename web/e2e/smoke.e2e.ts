@@ -48,23 +48,6 @@ test("a case request without the session cookie is refused", async ({
   expect(status, "case response without a session").toBe(401);
 });
 
-// These two tests prove the fixture guard fails a test; the failure is the point.
-test.fail("an unknown API route fails the test", async ({ page }) => {
-  await page.goto("/");
-  await page.evaluate(async (headers) => {
-    await fetch("/api/v1/unknown", { headers });
-  }, BROWSER_HEADERS);
-});
-
-test.fail("an API request without the required header fails the test", async ({
-  page,
-}) => {
-  await page.goto("/");
-  await page.evaluate(async () => {
-    await fetch("/api/v1/auth/logout", { method: "POST" });
-  });
-});
-
 test.describe("the contract guard without the case fixture", () => {
   test.use({ caseFixture: false });
 

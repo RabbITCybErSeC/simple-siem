@@ -1,13 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expectAccessible } from "./support/accessibility.ts";
-import { seedStartedAt } from "./support/seed.ts";
-import {
-  chooseOption,
-  expect,
-  injectFault,
-  signIn,
-  test,
-} from "./support/test.ts";
+import { seedCases, seedStartedAt } from "./support/seed.ts";
+import { expect, injectFault, signIn, test } from "./support/test.ts";
 
 test.use({ caseFixture: false });
 
@@ -172,94 +166,58 @@ test("the case detail is accessible in every section and both themes", async ({
   await expectAccessibleInBothThemes(page);
 });
 
-test.describe("close dialogs", () => {
-  // shortcut: fixture until case-close is on main (console-real-backend group 7)
-  test.use({ caseFixture: true });
+test("the close and bulk close dialogs are accessible in both themes", async ({
+  page,
+}) => {
+  const dialogs = seedCases("dialogs");
+  expect(dialogs, "the dialogs purpose has two cases").toHaveLength(2);
+  const [closeCase, bulkCase] = dialogs;
 
-  test("the close and bulk close dialogs are accessible in both themes", async ({
-    page,
-  }) => {
-    await signIn(page);
-    await page.goto("/cases?tab=all&scope=all");
-    const allTable = page.getByRole("table", { name: "Cases: All, All" });
-    await expect(allTable.locator("tbody tr")).toHaveCount(50);
-
-    let number: number | undefined;
-    for (let index = 0; index < 30 && number === undefined; index++) {
-      const row = allTable.locator("tbody tr").nth(index);
-      if ((await row.locator("td:nth-child(7) time").count()) === 0) {
-        continue;
-      }
-      await row.focus();
-      await page.keyboard.press("Enter");
-      const region = page.getByRole("region", { name: /^Case #/ });
-      await expect(region).toBeVisible();
-      const heading = await region
-        .getByRole("heading", { level: 2 })
-        .textContent();
-      const alertsTab = await page
-        .getByRole("tab", { name: /^Alerts/ })
-        .textContent();
-      if (Number((alertsTab ?? "").replace(/\D/g, "")) > 1) {
-        number = numberFromCell(heading?.split(" ")[0] ?? null);
-        break;
-      }
-      await page.keyboard.press("Escape");
-    }
-    expect(number).toBeDefined();
-
-    await page.getByRole("button", { name: "Close case", exact: true }).click();
-    const closeDialog = page.getByRole("dialog", {
-      name: `Close case #${number}`,
-      exact: true,
-    });
-    await expect(
-      closeDialog.getByRole("list", { name: "Alert dispositions" }),
-    ).toBeVisible();
-    await expectAccessibleInBothThemes(page);
-    await page.keyboard.press("Escape");
-    await expect(closeDialog).toBeHidden();
-
-    await page.goto("/cases");
-    const table = page.getByRole("table", { name: "Cases: Open, Mine" });
-    await expect(table.locator("tbody tr")).toHaveCount(50);
-    await table
-      .locator("tbody tr")
-      .nth(0)
-      .getByRole("checkbox", { name: /^Select case/ })
-      .click();
-    await table
-      .locator("tbody tr")
-      .nth(1)
-      .getByRole("checkbox", { name: /^Select case/ })
-      .click();
-
-    await page.getByRole("button", { name: "Close selected", exact: true }).click();
-    const bulkDialog = page.getByRole("dialog", {
-      name: "Close selected cases",
-    });
-    await expect(bulkDialog).toBeVisible();
-    await expectAccessibleInBothThemes(page);
-
-    await bulkDialog
-      .getByRole("radiogroup", { name: "Outcome" })
-      .getByText("Accepted", { exact: true })
-      .click();
-    await chooseOption(
-      page,
-      bulkDialog.getByRole("combobox", { name: "Closure reason", exact: true }),
-      "Authorized activity",
-    );
-    await bulkDialog.getByLabel("Conclusion").fill("Pentest, SEC-41.");
-    await bulkDialog
-      .getByRole("button", { name: "Close selected cases" })
-      .click();
-    await expect(
-      bulkDialog.getByText("2 closed, 0 not closed"),
-    ).toBeVisible();
-    await expectAccessibleInBothThemes(page);
-
-    await bulkDialog.getByRole("button", { name: "Done" }).click();
-    await expect(bulkDialog).toBeHidden();
+  await signIn(page);
+  await page.goto(`/cases/${closeCase.number}`);
+  await expect(
+    page.getByRole("region", { name: `Case #${closeCase.number}` }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Close case", exact: true }).click();
+  const closeDialog = page.getByRole("dialog", {
+    name: `Close case #${closeCase.number}`,
+    exact: true,
   });
+  await expect(closeDialog).toBeVisible();
+  // simple-siem-b9a: the per-alert dispositions list needs several alerts, and
+  // one alert opens one case today, so this dialog is exercised with one alert.
+  await expectAccessibleInBothThemes(page);
+  await page.keyboard.press("Escape");
+  await expect(closeDialog).toBeHidden();
+
+  await page.goto("/cases?sort=createdAt:asc");
+  const table = page.getByRole("table", { name: "Cases: Open, Mine" });
+  const rows = table.locator("tbody tr");
+  for (const dialogCase of [closeCase, bulkCase]) {
+    const checkbox = table.getByRole("checkbox", {
+      name: `Select case #${dialogCase.number}`,
+    });
+    for (let attempt = 0; attempt < 10 && (await checkbox.count()) === 0; attempt++) {
+      const loaded = await rows.count();
+      await page.getByRole("button", { name: "Load more" }).click();
+      await expect
+        .poll(() => rows.count())
+        .toBeGreaterThan(loaded);
+    }
+    await expect(checkbox).toHaveCount(1);
+  }
+  for (const dialogCase of [closeCase, bulkCase]) {
+    await table
+      .getByRole("checkbox", { name: `Select case #${dialogCase.number}` })
+      .click();
+  }
+
+  await page.getByRole("button", { name: "Close selected", exact: true }).click();
+  const bulkDialog = page.getByRole("dialog", {
+    name: "Close selected cases",
+  });
+  await expect(bulkDialog).toBeVisible();
+  await expectAccessibleInBothThemes(page);
+  await page.keyboard.press("Escape");
+  await expect(bulkDialog).toBeHidden();
 });

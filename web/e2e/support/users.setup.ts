@@ -165,6 +165,34 @@ async function startWork(
   expect(after.status, `case ${seededCase.number} is in progress`).toBe(
     "IN_PROGRESS",
   );
+  seededCase.status = after.status;
+}
+
+async function closeCase(
+  request: APIRequestContext,
+  seededCase: SeededCase,
+): Promise<void> {
+  const before = await readCase(request, seededCase);
+  expect(before.status, `case ${seededCase.number} is open before close`).toBe(
+    "OPEN",
+  );
+
+  const closed = await request.post(
+    `${API_PREFIX}/cases/${seededCase.id}/close`,
+    {
+      headers: BROWSER_HEADERS,
+      data: {
+        outcome: "ACCEPTED",
+        closureReason: "AUTHORIZED_ACTIVITY",
+        conclusion: "Closed by the e2e setup.",
+        version: before.version,
+      },
+    },
+  );
+  expect(closed.status(), `close case ${seededCase.number}`).toBe(200);
+  const after = (await closed.json()) as CaseDetail;
+  expect(after.status, `case ${seededCase.number} is closed`).toBe("CLOSED");
+  seededCase.status = after.status;
 }
 
 setup("creates the analysts and seeds the corpus through the real API", async ({
@@ -217,6 +245,12 @@ setup("creates the analysts and seeds the corpus through the real API", async ({
     );
     await Promise.all(
       toStart.map((seededCase) => startWork(aliceRequest, seededCase, aliceId)),
+    );
+    const toClose = purposes.closed.cases.filter(
+      (seededCase) => seededCase.status !== purposes.closed.targetStatus,
+    );
+    await Promise.all(
+      toClose.map((seededCase) => closeCase(aliceRequest, seededCase)),
     );
   } finally {
     await aliceRequest.dispose();

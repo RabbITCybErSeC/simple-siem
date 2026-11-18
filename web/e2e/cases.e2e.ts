@@ -49,11 +49,13 @@ function listRequests(page: Page): string[] {
   return requests;
 }
 
-async function readCounts(page: Page): Promise<CaseCountsResponse> {
-  const response = await page.request.get(
-    "/api/v1/cases/counts?status=OPEN&from=now-24h&to=now&timeField=lastEventAt",
-    { headers: BROWSER_HEADERS },
-  );
+async function readCounts(
+  page: Page,
+  query = "status=OPEN&from=now-24h&to=now&timeField=lastEventAt",
+): Promise<CaseCountsResponse> {
+  const response = await page.request.get(`/api/v1/cases/counts?${query}`, {
+    headers: BROWSER_HEADERS,
+  });
   expect(response.status(), "read the case counts").toBe(200);
   return (await response.json()) as CaseCountsResponse;
 }
@@ -277,9 +279,28 @@ test("restores a shared link and falls back for an invalid value", async ({
   await expect(
     page.getByRole("combobox", { name: "Time field" }),
   ).toContainText("Closed");
+  const closedTable = page.getByRole("table", { name: "Cases: Closed, All" });
+  await expect(closedTable).toBeVisible();
+
+  const counts = await readCounts(
+    page,
+    "status=CLOSED&from=now-7d&to=now&timeField=closedAt",
+  );
+  expect(
+    counts.status.CLOSED,
+    "the setup closed the closed purpose",
+  ).toBeGreaterThanOrEqual(seedCases("closed").length);
   await expect(
-    page.getByRole("table", { name: "Cases: Closed, All" }),
+    page.getByRole("tab", {
+      name: `Closed ${countLabel(counts.status.CLOSED, counts.cap)}`,
+    }),
   ).toBeVisible();
+  await expect(closedTable.locator("tbody tr")).toHaveCount(
+    Math.min(counts.status.CLOSED, 50),
+  );
+  await expect(closedTable.locator("tbody tr").first()).toContainText(
+    "Accepted",
+  );
 
   await page.goto("/cases?tab=bogus&scope=unassigned");
 
@@ -312,7 +333,9 @@ test("Back steps through the views", async ({ page }) => {
 });
 
 test("changes tabs, scopes, and rows with the keyboard", async ({ page }) => {
-  await openCases(page);
+  await signIn(page);
+  await page.goto("/cases?field=closedAt");
+  await expect(openCasesTable(page)).toBeVisible();
 
   const closedTab = page.getByRole("tab", { name: /^Closed/ });
   await closedTab.focus();
@@ -322,6 +345,25 @@ test("changes tabs, scopes, and rows with the keyboard", async ({ page }) => {
     "true",
   );
   await expect(new URL(page.url()).searchParams.get("tab")).toBe("closed");
+
+  const closedCounts = await readCounts(
+    page,
+    "status=CLOSED&from=now-24h&to=now&timeField=closedAt",
+  );
+  expect(
+    closedCounts.status.CLOSED,
+    "the setup closed the closed purpose",
+  ).toBeGreaterThanOrEqual(seedCases("closed").length);
+  await expect(
+    page.getByRole("tab", {
+      name: `Closed ${countLabel(closedCounts.status.CLOSED, closedCounts.cap)}`,
+    }),
+  ).toBeVisible();
+  await expect(
+    page
+      .getByRole("table", { name: "Cases: Closed, Mine" })
+      .locator("tbody tr"),
+  ).toHaveCount(Math.min(closedCounts.status.CLOSED, 50));
 
   const unassigned = page.getByRole("radio", { name: /^Unassigned/ });
   await unassigned.focus();
