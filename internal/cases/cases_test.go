@@ -1516,6 +1516,100 @@ func TestQueueReadsWithoutStatusUseAnIndex(t *testing.T) {
 	}
 }
 
+func TestOpenTabsUseOpenCaseIndexes(t *testing.T) {
+	_, db := newTestService(t, 50)
+	// Most rows closed, as in production, so the planner weighs the partial
+	// indexes instead of just scanning a handful of open rows.
+	insertBulkCases(t, db, 2000, StatusClosed, testNow)
+	insertBulkCases(t, db, 100, StatusOpen, testNow)
+	insertBulkCases(t, db, 100, StatusInProgress, testNow)
+	if err := db.Exec("ANALYZE cases").Error; err != nil {
+		t.Fatalf("analyze cases: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		filter ListFilter
+		index  string
+	}{
+		{
+			name: "open tab oldest first",
+			filter: ListFilter{
+				Statuses: []string{StatusOpen}, Sort: SortCreatedAtAsc, Limit: intPointer(50),
+			},
+			index: "cases_open_created_idx",
+		},
+		{
+			name: "in progress tab by last event",
+			filter: ListFilter{
+				Statuses: []string{StatusInProgress}, Sort: SortLastEventAtDesc, Limit: intPointer(50),
+			},
+			index: "cases_open_last_event_idx",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			plan, err := explainListPlan(db, test.filter)
+			if err != nil {
+				t.Fatalf("explain %s: %v", test.name, err)
+			}
+			joined := strings.Join(plan, "\n")
+			if !strings.Contains(joined, test.index) {
+				t.Errorf("plan does not use %s:\n%s", test.index, joined)
+			}
+			for _, line := range plan {
+				node := strings.TrimLeft(strings.TrimSpace(line), "-> ")
+				if strings.HasPrefix(node, "Sort") || strings.HasPrefix(node, "Incremental Sort") {
+					t.Errorf("plan sorts the cases read:\n%s", joined)
+				}
+			}
+		})
+	}
+}
+
+func TestClosedTabByClosedAtUsesClosedAtIndex(t *testing.T) {
+	_, db := newTestService(t, 50)
+	// Recent open work sits at the top of the last-event order, so scanning
+	// that index for the closed range would wade through it first.
+	insertBulkCases(t, db, 2000, StatusClosed, testNow.Add(-24*time.Hour))
+	insertBulkCases(t, db, 4000, StatusOpen, testNow)
+	if err := db.Exec("ANALYZE cases").Error; err != nil {
+		t.Fatalf("analyze cases: %v", err)
+	}
+
+	plan, err := explainListPlan(db, ListFilter{
+		Statuses:  []string{StatusClosed},
+		TimeField: TimeFieldClosedAt,
+		From:      timePointer(testNow.Add(-26 * time.Hour)),
+		Sort:      SortLastEventAtDesc,
+		Limit:     intPointer(50),
+	})
+	if err != nil {
+		t.Fatalf("explain closed tab: %v", err)
+	}
+	joined := strings.Join(plan, "\n")
+	if !strings.Contains(joined, "cases_closed_at_idx") {
+		t.Errorf("plan does not use cases_closed_at_idx:\n%s", joined)
+	}
+}
+
+// explainListPlan explains the statement listQuery builds inside a
+// transaction that disables sequential scans.
+func explainListPlan(db *gorm.DB, filter ListFilter) ([]string, error) {
+	var plan []string
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL enable_seqscan = off").Error; err != nil {
+			return err
+		}
+		statement, arguments, err := listQuery(normalizeFilter(filter), "", nil)
+		if err != nil {
+			return err
+		}
+		return tx.Raw("EXPLAIN "+statement, arguments...).Scan(&plan).Error
+	})
+	return plan, err
+}
+
 func TestCaseSummaryJSONShape(t *testing.T) {
 	service, db := newTestService(t, 50)
 	inserted := insertCase(t, db, caseFixture{Title: "Shape"})

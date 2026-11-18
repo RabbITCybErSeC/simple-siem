@@ -2,6 +2,7 @@ package cases
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -47,6 +48,12 @@ type volumeResult struct {
 	name   string
 	p95    time.Duration
 	budget time.Duration
+}
+
+// caseIndexSize is one index of the cases table and its size.
+type caseIndexSize struct {
+	Name string `gorm:"column:name"`
+	Size string `gorm:"column:size"`
 }
 
 // volumeQuery is the list query the measurement varies; the other parameters
@@ -97,6 +104,7 @@ func TestVolumeBudgets(t *testing.T) {
 	if caseCount < volumeMinimumCases {
 		t.Fatalf("volume seed missing: %d cases, want at least %d", caseCount, volumeMinimumCases)
 	}
+	logCaseIndexSizes(t, ctx, volumeDatabase)
 
 	now := time.Now()
 	var mineActorID string
@@ -124,6 +132,7 @@ func TestVolumeBudgets(t *testing.T) {
 		explainShape(t, ctx, volumeDatabase, shape)
 	}
 
+	measureIndexBuilds(t, ctx, volumeDatabase, caseCount)
 	burstP95 := measureAlertBurst(t, ctx, volumeDatabase, now)
 	results = append(results, volumeResult{name: "alert apply burst", p95: burstP95, budget: volumeApplyBudget})
 
@@ -136,6 +145,25 @@ func TestVolumeBudgets(t *testing.T) {
 			t.Errorf("%s: p95 %.1f ms over budget %d ms", result.name, milliseconds, result.budget.Milliseconds())
 		}
 		t.Logf("%-30s %8.1f ms %8d ms  %s", result.name, milliseconds, result.budget.Milliseconds(), status)
+	}
+}
+
+// logCaseIndexSizes prints the size of every cases index, so each volume run
+// records the write and disk cost the indexes carry.
+func logCaseIndexSizes(t *testing.T, ctx context.Context, volumeDatabase *gorm.DB) {
+	t.Helper()
+	var sizes []caseIndexSize
+	err := volumeDatabase.WithContext(ctx).Raw(`
+		SELECT indexrelname AS name,
+		       pg_size_pretty(pg_relation_size(indexrelid)) AS size
+		FROM pg_stat_user_indexes
+		WHERE relname = 'cases'
+		ORDER BY 1`).Scan(&sizes).Error
+	if err != nil {
+		t.Fatalf("read case index sizes: %v", err)
+	}
+	for _, index := range sizes {
+		t.Logf("index %s: %s", index.Name, index.Size)
 	}
 }
 
@@ -358,6 +386,45 @@ func explainStatement(ctx context.Context, volumeDatabase *gorm.DB, statement st
 		plan.WriteString("\n")
 	}
 	return plan.String(), rows.Err()
+}
+
+// measureIndexBuilds builds every new cases index under a temporary name in a
+// transaction it rolls back, and logs the time each build took.
+func measureIndexBuilds(t *testing.T, ctx context.Context, volumeDatabase *gorm.DB, caseCount int64) {
+	t.Helper()
+	builds := []struct {
+		name       string
+		temporary  string
+		definition string
+	}{
+		{
+			name: "cases_open_created_idx", temporary: "cases_open_created_timing_idx",
+			definition: "ON cases (created_at, id) WHERE status IN ('OPEN', 'IN_PROGRESS')",
+		},
+		{
+			name: "cases_open_last_event_idx", temporary: "cases_open_last_event_timing_idx",
+			definition: "ON cases (last_event_at DESC, id DESC) WHERE status IN ('OPEN', 'IN_PROGRESS')",
+		},
+		{
+			name: "cases_closed_at_idx", temporary: "cases_closed_at_timing_idx",
+			definition: "ON cases (closed_at DESC, id DESC) WHERE status = 'CLOSED'",
+		},
+	}
+	rollback := errors.New("roll back the timing index")
+	for _, build := range builds {
+		start := time.Now()
+		err := volumeDatabase.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec("CREATE INDEX " + build.temporary + " " + build.definition).Error; err != nil {
+				return err
+			}
+			return rollback
+		})
+		if !errors.Is(err, rollback) {
+			t.Fatalf("time %s build: %v", build.name, err)
+		}
+		t.Logf("index build %s: %.1f ms on %d cases",
+			build.name, float64(time.Since(start).Microseconds())/1000, caseCount)
+	}
 }
 
 // measureAlertBurst enables every detection, applies one thousand proposals in
