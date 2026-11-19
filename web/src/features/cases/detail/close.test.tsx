@@ -430,6 +430,40 @@ describe("close case dialog", () => {
     expect(closeRequests(api)).toHaveLength(0);
   });
 
+  it("sends 10,000 emoji, counting code points like the server", async () => {
+    const { api } = renderClose({ close: () => jsonResponse(makeDetail()) });
+    const dialog = await openCloseDialog();
+    const emoji = "😀".repeat(10_000);
+    expect(emoji.length).toBe(20_000);
+
+    await fillClosureFields(dialog, emoji);
+    fireEvent.blur(within(dialog).getByLabelText("Conclusion"));
+    expect(await within(dialog).findByRole("status")).toHaveTextContent(
+      "10,000 of 10,000 characters",
+    );
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close case" }));
+
+    await waitFor(() => {
+      expect(closeRequests(api)).toHaveLength(1);
+    });
+    const body = closeRequests(api)[0].body as { conclusion: string };
+    expect(body.conclusion).toBe(emoji);
+  });
+
+  it("rejects 10,001 emoji with the too-long message", async () => {
+    const { api } = renderClose();
+    const dialog = await openCloseDialog();
+
+    await fillClosureFields(dialog, "😀".repeat(10_001));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close case" }));
+
+    expect(
+      await within(dialog).findByText("The conclusion is too long."),
+    ).toBeInTheDocument();
+    expect(closeRequests(api)).toHaveLength(0);
+  });
+
   const CONTROL_CONCLUSION = "Remove control characters from the conclusion.";
 
   it.each([
@@ -501,9 +535,10 @@ describe("close case dialog", () => {
     }
   });
 
-  it("keeps every input when the server answers 400", async () => {
+  it("keeps every input and shows the server's reason on a 400", async () => {
     const { api } = renderClose({
-      close: () => errorResponse(400, "VALIDATION_ERROR", "Invalid request"),
+      close: () =>
+        errorResponse(400, "VALIDATION_ERROR", "conclusion: too long"),
     });
     const dialog = await openCloseDialog();
 
@@ -512,7 +547,7 @@ describe("close case dialog", () => {
 
     const alert = await within(dialog).findByRole("alert");
     expect(alert).toHaveTextContent(
-      "The server refused this close. Check the fields and try again.",
+      "The server refused this close: conclusion: too long",
     );
     expect(within(dialog).getByLabelText("Conclusion")).toHaveValue(
       "Server says no.",
@@ -524,6 +559,20 @@ describe("close case dialog", () => {
       within(dialog).getByRole("combobox", { name: "Closure reason" }),
     ).toHaveTextContent("Authorized activity");
     expect(closeRequests(api)).toHaveLength(1);
+  });
+
+  it("falls back to the generic 400 text when the message is empty", async () => {
+    renderClose({
+      close: () => errorResponse(400, "VALIDATION_ERROR", ""),
+    });
+    const dialog = await openCloseDialog();
+
+    await fillClosureFields(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close case" }));
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "The server refused this close. Check the fields and try again.",
+    );
   });
 
   it("shows no dispositions list for a single alert", async () => {

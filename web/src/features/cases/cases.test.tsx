@@ -199,6 +199,14 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function errorResponse(
+  status: number,
+  code: string,
+  message: string,
+): Response {
+  return jsonResponse({ error: { code, message, details: {} } }, status);
+}
+
 function listResponse(
   data: CaseSummary[],
   nextCursor: string | null = null,
@@ -2551,6 +2559,59 @@ describe("bulk close", () => {
     );
     expect(within(dialog).getByLabelText("Conclusion")).toHaveValue(
       "Pentest, SEC-41.",
+    );
+  });
+
+  it("keeps the inputs and shows the server's reason on a 400", async () => {
+    const { recorded } = renderCases("/cases", {
+      bulkClose: () =>
+        errorResponse(400, "VALIDATION_ERROR", "conclusion: too long"),
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+    fireEvent.click(rowCheckbox(table, 312));
+
+    const dialog = await openBulkCloseDialog();
+    await fillBulkClosureFields(dialog);
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Close selected cases" }),
+    );
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "The server refused this close: conclusion: too long",
+    );
+    expect(within(dialog).getByLabelText("Conclusion")).toHaveValue(
+      "Pentest, SEC-41.",
+    );
+    expect(
+      within(dialog).getByRole("radio", { name: "Accepted" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(dialog).getByRole("combobox", { name: "Closure reason" }),
+    ).toHaveTextContent("Authorized activity");
+    expect(bulkCloseRequests(recorded)).toHaveLength(1);
+  });
+
+  it("falls back to the generic 400 text when the message is empty", async () => {
+    renderCases("/cases", {
+      bulkClose: () => errorResponse(400, "VALIDATION_ERROR", ""),
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+    fireEvent.click(rowCheckbox(table, 312));
+
+    const dialog = await openBulkCloseDialog();
+    await fillBulkClosureFields(dialog);
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Close selected cases" }),
+    );
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "The server refused this close. Check the fields and try again.",
     );
   });
 });

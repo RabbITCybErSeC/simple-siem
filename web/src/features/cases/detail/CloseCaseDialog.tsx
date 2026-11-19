@@ -32,7 +32,7 @@ import {
 import { Textarea } from "../../../components/ui/textarea";
 import { OUTCOME_LABELS } from "../CaseTable";
 import type { CaseOutcome } from "../types";
-import { describeCaseFailure } from "./failures";
+import { closeValidationFailure, describeCaseFailure } from "./failures";
 import { useAllCaseAlerts, useCloseCase } from "./queries";
 import type {
   AlertSummary,
@@ -82,6 +82,13 @@ export function closureReasonLabel(value: unknown): string {
 const CONCLUSION_CONTROL_CHARACTERS =
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
 
+const CONCLUSION_MAX_LENGTH = 10_000;
+
+/** The server counts Unicode code points, which an emoji uses one of. */
+function conclusionLength(value: string): number {
+  return [...value].length;
+}
+
 export const closeSchema = z.object({
   outcome: z.enum(["MALICIOUS", "ACCEPTED"], {
     error: "Choose an outcome.",
@@ -102,7 +109,9 @@ export const closeSchema = z.object({
     .string()
     .trim()
     .min(1, "Write a conclusion.")
-    .max(10_000, "The conclusion is too long.")
+    .refine((value) => conclusionLength(value) <= CONCLUSION_MAX_LENGTH, {
+      message: "The conclusion is too long.",
+    })
     .refine((value) => !CONCLUSION_CONTROL_CHARACTERS.test(value), {
       message: "Remove control characters from the conclusion.",
     }),
@@ -392,7 +401,9 @@ export function ClosureFields({ form, idPrefix }: ClosureFieldsProps) {
           {...conclusion}
           onBlur={(event) => {
             conclusion.onBlur(event);
-            setCharacterCount(event.currentTarget.value.trim().length);
+            setCharacterCount(
+              conclusionLength(event.currentTarget.value.trim()),
+            );
           }}
           onFocus={() => setCharacterCount(null)}
         />
@@ -402,7 +413,7 @@ export function ClosureFields({ form, idPrefix }: ClosureFieldsProps) {
         />
         {characterCount === null ? null : (
           <p role="status" className="text-xs text-muted-foreground">
-            {`${characterCount.toLocaleString("en-US")} of 10,000 characters`}
+            {`${characterCount.toLocaleString("en-US")} of ${CONCLUSION_MAX_LENGTH.toLocaleString("en-US")} characters`}
           </p>
         )}
       </Field>
@@ -547,12 +558,15 @@ function buildDispositions(
 }
 
 function describeCloseFailure(error: unknown): CaseActionFailure {
-  return describeCaseFailure(error, {
-    versionConflict:
-      "This case changed since you opened it. Reload it and close again.",
-    stateConflict: "This case is already closed.",
-    forbidden: "You do not have permission to close this case.",
-    validation:
-      "The server refused this close. Check the fields and try again.",
-  });
+  return (
+    closeValidationFailure(error) ??
+    describeCaseFailure(error, {
+      versionConflict:
+        "This case changed since you opened it. Reload it and close again.",
+      stateConflict: "This case is already closed.",
+      forbidden: "You do not have permission to close this case.",
+      validation:
+        "The server refused this close. Check the fields and try again.",
+    })
+  );
 }

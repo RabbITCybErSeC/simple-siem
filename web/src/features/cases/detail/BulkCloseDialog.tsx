@@ -20,6 +20,7 @@ import {
   ClosureFields,
   closeSchema,
 } from "./CloseCaseDialog";
+import { closeValidationFailure } from "./failures";
 import { useBulkCloseCases, cachedCaseVersions } from "./queries";
 import type { BulkCloseResponse, BulkCloseStatus } from "./types";
 
@@ -176,6 +177,10 @@ export function BulkCloseDialog({
 }
 
 function bulkCloseFailure(error: unknown): string {
+  const validation = closeValidationFailure(error);
+  if (validation !== null) {
+    return validation.message;
+  }
   if (error instanceof ApiError && error.code === "NETWORK_ERROR") {
     return "Cannot reach Simple SIEM. Try again.";
   }
