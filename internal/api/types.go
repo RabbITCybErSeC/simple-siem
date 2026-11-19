@@ -23,9 +23,9 @@ const (
 	maxAuditPageSize    = 200
 	maxRequestBodyBytes = 4096
 
-	// maxCaseCloseBodyBytes fits a 10,000-character conclusion of four-byte
-	// runes plus 100 dispositions or 100 cases.
-	maxCaseCloseBodyBytes = 64 << 10
+	// maxCaseCloseBodyBytes fits a 10,000-character conclusion sent as escaped
+	// surrogate pairs (12 bytes each) plus 100 dispositions.
+	maxCaseCloseBodyBytes = 160 << 10
 
 	codeVersionConflict = "VERSION_CONFLICT"
 	codeStateConflict   = "STATE_CONFLICT"

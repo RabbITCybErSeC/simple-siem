@@ -266,6 +266,12 @@ func validateCloseInput(outcome, closureReason, conclusion string) (string, erro
 		if unicode.IsControl(character) {
 			return "", invalid("conclusion", "conclusion must not hold control characters")
 		}
+		// Bidi embeddings, overrides, and isolates reorder how the text
+		// displays, so the stored conclusion could read unlike its bytes.
+		if (character >= 0x202A && character <= 0x202E) ||
+			(character >= 0x2066 && character <= 0x2069) {
+			return "", invalid("conclusion", "conclusion must not hold bidirectional controls")
+		}
 	}
 	return conclusion, nil
 }

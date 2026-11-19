@@ -192,6 +192,18 @@ func TestCloseValidation(t *testing.T) {
 		{"invalid utf8 conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\xffclosed" }), "conclusion"},
 		{"nel conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\u0085closed" }), "conclusion"},
 		{"csi conclusion", modify(func(request *CloseRequest) { request.Conclusion = "case\u009bclosed" }), "conclusion"},
+		{"left-to-right embedding conclusion", modify(func(request *CloseRequest) {
+			request.Conclusion = "text \u202a more"
+		}), "conclusion"},
+		{"right-to-left override conclusion", modify(func(request *CloseRequest) {
+			request.Conclusion = "text \u202e more"
+		}), "conclusion"},
+		{"left-to-right isolate conclusion", modify(func(request *CloseRequest) {
+			request.Conclusion = "text \u2066 more"
+		}), "conclusion"},
+		{"pop directional isolate conclusion", modify(func(request *CloseRequest) {
+			request.Conclusion = "text \u2069 more"
+		}), "conclusion"},
 		{"too many dispositions", modify(func(request *CloseRequest) {
 			request.AlertDispositions = closeDispositions(MaxAlertDispositions + 1)
 		}), "alertDispositions"},
@@ -223,6 +235,14 @@ func TestCloseValidation(t *testing.T) {
 	var validation ValidationError
 	if errors.As(err, &validation) {
 		t.Errorf("boundary conclusion error = %v, want it to pass validation", err)
+	}
+	expectNoCloseWrites(t, db)
+
+	joined := newCloseRequest(1)
+	joined.Conclusion = "José \u200d\u00adtest"
+	_, err = service.Close(context.Background(), testActor(unknownCaseID), unknownCaseID, joined)
+	if errors.As(err, &validation) {
+		t.Errorf("joiner conclusion error = %v, want it to pass validation", err)
 	}
 	expectNoCloseWrites(t, db)
 }
