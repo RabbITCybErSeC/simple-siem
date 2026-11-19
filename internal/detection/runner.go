@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
+	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
@@ -25,6 +26,7 @@ var (
 	ErrInputNotReady     = errors.New("input is not ready")
 	ErrInvalidWindow     = errors.New("invalid window")
 	ErrRunInProgress     = errors.New("a run of this detection window is in progress")
+	ErrInvalidSkipReason = errors.New("invalid skip reason")
 )
 
 // errApplyAlerts marks an alert application failure, so the run records a
@@ -306,6 +308,82 @@ func (runner *Runner) applyEnabledProposals(ctx context.Context, transaction *go
 	return applied, nil
 }
 
+// RecordSkip writes the skip record of a window the scheduler gives up on: a
+// SCHEDULED FAILED run row with the reason as its error, and its audit event,
+// in one transaction under the window lock.
+func (runner *Runner) RecordSkip(ctx context.Context, registration Registration,
+	windowStart, windowEnd time.Time, reason string) (RunResult, error) {
+	manifest, err := config.ParseDetectionManifest(registration.Manifest)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("detection manifest: %w", err)
+	}
+	if reason != SkipReasonFailedAttempts && reason != SkipReasonRetention {
+		return RunResult{}, fmt.Errorf("%w: %q", ErrInvalidSkipReason, reason)
+	}
+	if windowStart.Nanosecond() != 0 || windowEnd.Nanosecond() != 0 {
+		return RunResult{}, fmt.Errorf("%w: window start and end must be whole seconds", ErrInvalidWindow)
+	}
+	if !windowStart.Before(windowEnd) {
+		return RunResult{}, fmt.Errorf("%w: window start must be before window end", ErrInvalidWindow)
+	}
+
+	runAllowance := RunBound(manifest)
+	var skip runRow
+	err = runner.Database.WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+		revision, err := reserveRun(transaction, manifest, windowStart, windowEnd, runAllowance, false)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		skip = runRow{
+			DetectionID:      manifest.ID,
+			DetectionVersion: manifest.Version,
+			Status:           string(RunStatusFailed),
+			WindowStart:      windowStart,
+			WindowEnd:        windowEnd,
+			Revision:         revision,
+			Mode:             string(RunModeShadow),
+			Trigger:          string(TriggerScheduled),
+			Error:            dataset.OptionalText(reason),
+			StartedAt:        now,
+			FinishedAt:       &now,
+		}
+		if err := transaction.Create(&skip).Error; err != nil {
+			return fmt.Errorf("insert the skip record: %w", err)
+		}
+		return audit.Record(transaction, audit.Event{
+			EventName:     "simple_siem.detection.window_skipped",
+			EventCategory: "DETECTION",
+			EventOutcome:  "SKIPPED",
+			ActorType:     "SYSTEM",
+			TargetType:    "DETECTION",
+			TargetID:      manifest.ID,
+			Action:        "skip_window",
+			Changes: map[string]any{
+				"runId":       skip.ID,
+				"windowStart": formatInstant(windowStart),
+				"windowEnd":   formatInstant(windowEnd),
+				"reason":      reason,
+			},
+		})
+	})
+	if err != nil {
+		return RunResult{}, fmt.Errorf("detection %q: record the skip: %w", manifest.ID, err)
+	}
+	return RunResult{
+		RunID:       skip.ID,
+		Status:      RunStatus(skip.Status),
+		Trigger:     Trigger(skip.Trigger),
+		WindowStart: skip.WindowStart,
+		WindowEnd:   skip.WindowEnd,
+		Revision:    skip.Revision,
+		RowsRead:    skip.RowsRead,
+		Mode:        RunMode(skip.Mode),
+		DurationMs:  skip.FinishedAt.Sub(skip.StartedAt).Milliseconds(),
+		Error:       *skip.Error,
+	}, nil
+}
+
 // recordApplyFailure writes the FAILED row for a window whose alert
 // application failed. Its own transaction takes the window lock, so the
 // rolled-back attempt left no row and this one gets the next revision.
@@ -540,6 +618,60 @@ func LastRuns(ctx context.Context, db *gorm.DB, detectionIDs []string) (map[stri
 		}
 	}
 	return summaries, nil
+}
+
+// ScheduledProgress returns where each detection's scheduled windows stand,
+// keyed by detection id. Manual runs never count, and a detection without a
+// finished scheduled window or a failed attempt is absent.
+func ScheduledProgress(ctx context.Context, db *gorm.DB, detectionIDs []string) (map[string]Progress, error) {
+	progress := make(map[string]Progress, len(detectionIDs))
+	if len(detectionIDs) == 0 {
+		return progress, nil
+	}
+
+	// Ordering by started_at is enough because the loop runs one detection's
+	// scheduled rows oldest window first, so a later start is a later window
+	// (design D4).
+	array, arguments := database.TextArray(detectionIDs)
+	arguments = append(arguments, SkipReasonFailedAttempts, SkipReasonRetention,
+		SkipReasonFailedAttempts, SkipReasonRetention)
+	var rows []progressRow
+	err := db.WithContext(ctx).Raw(`
+		SELECT ids.detection_id, done.window_end AS last_done,
+		       pending.window_end AS pending_end, coalesce(pending.failures, 0) AS failures
+		FROM unnest(`+array+`) AS ids(detection_id)
+		LEFT JOIN LATERAL (
+			SELECT window_end, started_at FROM detection_runs
+			WHERE detection_id = ids.detection_id AND trigger = 'SCHEDULED'
+			  AND (status = 'OK' OR error IN (?, ?))
+			ORDER BY started_at DESC, id DESC LIMIT 1
+		) AS done ON true
+		LEFT JOIN LATERAL (
+			SELECT window_end, count(*) AS failures FROM detection_runs
+			WHERE detection_id = ids.detection_id AND trigger = 'SCHEDULED'
+			  AND status <> 'OK' AND error IS DISTINCT FROM ? AND error IS DISTINCT FROM ?
+			  AND (done.started_at IS NULL OR started_at > done.started_at)
+			GROUP BY window_end ORDER BY window_end LIMIT 1
+		) AS pending ON true`, arguments...).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("read the scheduled progress of %d detections: %w", len(detectionIDs), err)
+	}
+
+	for _, row := range rows {
+		var entry Progress
+		if row.LastDone != nil {
+			entry.LastDone = *row.LastDone
+		}
+		if row.PendingEnd != nil {
+			entry.PendingEnd = *row.PendingEnd
+		}
+		entry.Failures = row.Failures
+		if entry.LastDone.IsZero() && entry.PendingEnd.IsZero() {
+			continue
+		}
+		progress[row.DetectionID] = entry
+	}
+	return progress, nil
 }
 
 func formatWatermark(value time.Time) string {

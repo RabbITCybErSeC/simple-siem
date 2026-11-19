@@ -208,6 +208,37 @@ func loadProposals(t *testing.T, database *gorm.DB) []proposalRow {
 	return proposals
 }
 
+// testRunRow describes one detection_runs row a test inserts directly, so it
+// needs no window evaluation.
+type testRunRow struct {
+	detectionID string
+	status      RunStatus
+	trigger     Trigger
+	windowStart time.Time
+	windowEnd   time.Time
+	startedAt   time.Time
+	revision    int
+	runError    string
+}
+
+func insertTestRun(t *testing.T, database *gorm.DB, row testRunRow) string {
+	t.Helper()
+	var id string
+	err := database.Raw(`
+		INSERT INTO detection_runs (detection_id, detection_version, status,
+		                            window_start, window_end, revision, rows_read,
+		                            proposals, mode, trigger, error, started_at, finished_at)
+		VALUES (?, '1.0.0', ?, ?, ?, ?, 0, 0, 'SHADOW', ?, ?, ?, ?)
+		RETURNING id::text`,
+		row.detectionID, string(row.status), row.windowStart, row.windowEnd, row.revision,
+		string(row.trigger), dataset.OptionalText(row.runError), row.startedAt,
+		row.startedAt.Add(time.Second)).Scan(&id).Error
+	if err != nil {
+		t.Fatalf("insert a detection run: %v", err)
+	}
+	return id
+}
+
 func zeroRunResult(result RunResult) bool {
 	return result.RunID == "" && result.Status == "" &&
 		result.WindowStart.IsZero() && result.WindowEnd.IsZero() &&
@@ -1900,5 +1931,349 @@ func TestLastRunsReturnsNewestPerDetection(t *testing.T) {
 	}
 	if empty == nil || len(empty) != 0 {
 		t.Fatalf("LastRuns() with no ids = %v, want an empty map", empty)
+	}
+}
+
+func TestRecordSkip(t *testing.T) {
+	t.Run("writes the failed row and its audit event", func(t *testing.T) {
+		fixture := newRunnerFixture(t, noopDetection{}, configFilesWriting("auth_events"))
+		start, end := fixture.window()
+		base := end.Add(-2 * time.Hour)
+		for revision := 1; revision <= 2; revision++ {
+			insertTestRun(t, fixture.database, testRunRow{
+				detectionID: fixture.manifest.ID,
+				status:      RunStatusFailed,
+				trigger:     TriggerScheduled,
+				windowStart: start,
+				windowEnd:   end,
+				startedAt:   base.Add(time.Duration(revision) * time.Minute),
+				revision:    revision,
+				runError:    "evaluation failed",
+			})
+		}
+
+		result, err := fixture.runner.RecordSkip(context.Background(), fixture.registration,
+			start, end, SkipReasonFailedAttempts)
+		if err != nil {
+			t.Fatalf("RecordSkip() error = %v, want nil", err)
+		}
+		if result.Status != RunStatusFailed || result.Trigger != TriggerScheduled ||
+			result.Revision != 3 || result.RowsRead != 0 || result.Mode != RunModeShadow {
+			t.Fatalf("RecordSkip() result = %+v, want FAILED/SCHEDULED revision 3, 0 rows, SHADOW", result)
+		}
+		if result.Error != SkipReasonFailedAttempts {
+			t.Errorf("result error = %q, want %q", result.Error, SkipReasonFailedAttempts)
+		}
+		if !result.WindowStart.Equal(start) || !result.WindowEnd.Equal(end) {
+			t.Errorf("result window = [%s, %s), want [%s, %s)", result.WindowStart, result.WindowEnd, start, end)
+		}
+
+		runs := loadRuns(t, fixture.database)
+		if len(runs) != 3 {
+			t.Fatalf("detection_runs rows = %d, want 3", len(runs))
+		}
+		run := runs[2]
+		if run.ID != result.RunID {
+			t.Errorf("skip row id = %q, want the returned %q", run.ID, result.RunID)
+		}
+		if run.Status != string(RunStatusFailed) || run.Trigger != string(TriggerScheduled) ||
+			run.Revision != 3 || run.RowsRead != 0 || run.Mode != string(RunModeShadow) {
+			t.Errorf("skip row = %+v, want FAILED/SCHEDULED revision 3, 0 rows, SHADOW", run)
+		}
+		if run.Error == nil || *run.Error != SkipReasonFailedAttempts {
+			t.Errorf("skip row error = %v, want %q", run.Error, SkipReasonFailedAttempts)
+		}
+		if !run.WindowStart.Equal(start) || !run.WindowEnd.Equal(end) {
+			t.Errorf("skip row window = [%s, %s), want [%s, %s)", run.WindowStart, run.WindowEnd, start, end)
+		}
+		if run.StartedAt.IsZero() || run.FinishedAt == nil {
+			t.Errorf("skip row started/finished = %s/%v, want both set", run.StartedAt, run.FinishedAt)
+		}
+
+		var event struct {
+			EventCategory string `gorm:"column:event_category"`
+			EventOutcome  string `gorm:"column:event_outcome"`
+			ActorType     string `gorm:"column:actor_type"`
+			TargetType    string `gorm:"column:target_type"`
+			TargetID      string `gorm:"column:target_id"`
+			Action        string `gorm:"column:action"`
+			RunID         string `gorm:"column:run_id"`
+			WindowStart   string `gorm:"column:window_start"`
+			WindowEnd     string `gorm:"column:window_end"`
+			Reason        string `gorm:"column:reason"`
+		}
+		err = fixture.database.Raw(`
+			SELECT event_category, event_outcome, actor_type, target_type, target_id, action,
+			       changes->>'runId' AS run_id,
+			       changes->>'windowStart' AS window_start,
+			       changes->>'windowEnd' AS window_end,
+			       changes->>'reason' AS reason
+			FROM audit_events
+			WHERE event_name = 'simple_siem.detection.window_skipped'`).Scan(&event).Error
+		if err != nil {
+			t.Fatalf("read the skip audit event: %v", err)
+		}
+		if event.EventCategory != "DETECTION" || event.EventOutcome != "SKIPPED" ||
+			event.ActorType != "SYSTEM" || event.TargetType != "DETECTION" ||
+			event.TargetID != fixture.manifest.ID || event.Action != "skip_window" {
+			t.Errorf("skip audit event = %+v, want DETECTION/SKIPPED/SYSTEM targeting %q with action skip_window",
+				event, fixture.manifest.ID)
+		}
+		if event.RunID != result.RunID {
+			t.Errorf("skip audit event run id = %q, want %q", event.RunID, result.RunID)
+		}
+		if event.WindowStart != start.Format(time.RFC3339) || event.WindowEnd != end.Format(time.RFC3339) {
+			t.Errorf("skip audit event window = [%s, %s), want [%s, %s)",
+				event.WindowStart, event.WindowEnd, start.Format(time.RFC3339), end.Format(time.RFC3339))
+		}
+		if event.Reason != SkipReasonFailedAttempts {
+			t.Errorf("skip audit event reason = %q, want %q", event.Reason, SkipReasonFailedAttempts)
+		}
+		var count int
+		if err := fixture.database.Raw(
+			"SELECT count(*) FROM audit_events WHERE event_name = 'simple_siem.detection.window_skipped'",
+		).Scan(&count).Error; err != nil {
+			t.Fatalf("count skip audit events: %v", err)
+		}
+		if count != 1 {
+			t.Errorf("skip audit events = %d, want exactly 1", count)
+		}
+	})
+
+	t.Run("accepts a retention range of many windows", func(t *testing.T) {
+		fixture := newRunnerFixture(t, noopDetection{}, configFilesWriting("auth_events"))
+		_, end := fixture.window()
+		start := end.Add(-60 * time.Minute)
+
+		result, err := fixture.runner.RecordSkip(context.Background(), fixture.registration,
+			start, end, SkipReasonRetention)
+		if err != nil {
+			t.Fatalf("RecordSkip() error = %v, want a range longer than window.size accepted", err)
+		}
+		if result.Revision != 1 || result.Error != SkipReasonRetention {
+			t.Errorf("RecordSkip() result = %+v, want revision 1 with the retention reason", result)
+		}
+		runs := loadRuns(t, fixture.database)
+		if len(runs) != 1 {
+			t.Fatalf("detection_runs rows = %d, want 1", len(runs))
+		}
+		if !runs[0].WindowStart.Equal(start) || !runs[0].WindowEnd.Equal(end) {
+			t.Errorf("skip row window = [%s, %s), want the whole [%s, %s) range",
+				runs[0].WindowStart, runs[0].WindowEnd, start, end)
+		}
+	})
+
+	t.Run("rejects an unknown reason", func(t *testing.T) {
+		fixture := newRunnerFixture(t, noopDetection{}, configFilesWriting("auth_events"))
+		start, end := fixture.window()
+
+		_, err := fixture.runner.RecordSkip(context.Background(), fixture.registration,
+			start, end, "skipped because the test said so")
+		if !errors.Is(err, ErrInvalidSkipReason) {
+			t.Fatalf("RecordSkip() error = %v, want ErrInvalidSkipReason", err)
+		}
+		if count := countRows(t, fixture.database, &runRow{}); count != 0 {
+			t.Errorf("detection_runs rows = %d, want 0", count)
+		}
+		var count int
+		if err := fixture.database.Raw(
+			"SELECT count(*) FROM audit_events WHERE event_name = 'simple_siem.detection.window_skipped'",
+		).Scan(&count).Error; err != nil {
+			t.Fatalf("count skip audit events: %v", err)
+		}
+		if count != 0 {
+			t.Errorf("skip audit events = %d, want 0", count)
+		}
+	})
+
+	t.Run("leaves no run row when the audit insert fails", func(t *testing.T) {
+		fixture := newRunnerFixture(t, noopDetection{}, configFilesWriting("auth_events"))
+		start, end := fixture.window()
+		err := fixture.database.Exec(`
+			CREATE FUNCTION reject_audit_events() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				RAISE EXCEPTION 'audit insert rejected by the test';
+			END $$`).Error
+		if err != nil {
+			t.Fatalf("create the rejecting function: %v", err)
+		}
+		err = fixture.database.Exec(`
+			CREATE TRIGGER reject_audit_events BEFORE INSERT ON audit_events
+			FOR EACH ROW EXECUTE FUNCTION reject_audit_events()`).Error
+		if err != nil {
+			t.Fatalf("create the rejecting trigger: %v", err)
+		}
+		t.Cleanup(func() {
+			fixture.database.Exec("DROP TRIGGER IF EXISTS reject_audit_events ON audit_events")
+			fixture.database.Exec("DROP FUNCTION IF EXISTS reject_audit_events()")
+		})
+
+		_, err = fixture.runner.RecordSkip(context.Background(), fixture.registration,
+			start, end, SkipReasonFailedAttempts)
+		if err == nil {
+			t.Fatal("RecordSkip() error = nil, want the audit failure")
+		}
+		if count := countRows(t, fixture.database, &runRow{}); count != 0 {
+			t.Errorf("detection_runs rows = %d, want 0 after the audit failure", count)
+		}
+		var count int
+		if err := fixture.database.Raw(
+			"SELECT count(*) FROM audit_events WHERE event_name = 'simple_siem.detection.window_skipped'",
+		).Scan(&count).Error; err != nil {
+			t.Fatalf("count skip audit events: %v", err)
+		}
+		if count != 0 {
+			t.Errorf("skip audit events = %d, want 0", count)
+		}
+	})
+}
+
+func TestScheduledProgress(t *testing.T) {
+	database := databasetest.New(t)
+	base := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
+	end := func(minutes int) time.Time {
+		return base.Add(time.Duration(minutes) * time.Minute)
+	}
+	insertDoneWindows := func(detectionID string, lastMinute int) {
+		for _, minute := range []int{0, lastMinute} {
+			insertTestRun(t, database, testRunRow{
+				detectionID: detectionID,
+				status:      RunStatusOK,
+				trigger:     TriggerScheduled,
+				windowStart: end(minute).Add(-15 * time.Minute),
+				windowEnd:   end(minute),
+				startedAt:   end(minute).Add(-time.Minute),
+				revision:    1,
+			})
+		}
+	}
+
+	// detection-done: two OK scheduled windows and nothing after them.
+	insertDoneWindows("detection-done", 5)
+	// detection-pending: the same done windows plus two failed attempts at 10:10.
+	insertDoneWindows("detection-pending", 5)
+	for revision := 1; revision <= 2; revision++ {
+		insertTestRun(t, database, testRunRow{
+			detectionID: "detection-pending",
+			status:      RunStatusFailed,
+			trigger:     TriggerScheduled,
+			windowStart: end(10).Add(-15 * time.Minute),
+			windowEnd:   end(10),
+			startedAt:   end(10).Add(time.Duration(revision) * time.Minute),
+			revision:    revision,
+			runError:    "evaluation failed",
+		})
+	}
+	// detection-skipped: the done windows plus a skip record at 10:10.
+	insertDoneWindows("detection-skipped", 5)
+	insertTestRun(t, database, testRunRow{
+		detectionID: "detection-skipped",
+		status:      RunStatusFailed,
+		trigger:     TriggerScheduled,
+		windowStart: end(10).Add(-15 * time.Minute),
+		windowEnd:   end(10),
+		startedAt:   end(10).Add(time.Minute),
+		revision:    1,
+		runError:    SkipReasonFailedAttempts,
+	})
+	// detection-manual-only: a manual OK run that must not move the schedule.
+	insertTestRun(t, database, testRunRow{
+		detectionID: "detection-manual-only",
+		status:      RunStatusOK,
+		trigger:     TriggerManual,
+		windowStart: end(15).Add(-15 * time.Minute),
+		windowEnd:   end(15),
+		startedAt:   end(14),
+		revision:    1,
+	})
+	// detection-failing: one failed attempt, no finished window before it.
+	insertTestRun(t, database, testRunRow{
+		detectionID: "detection-failing",
+		status:      RunStatusFailed,
+		trigger:     TriggerScheduled,
+		windowStart: end(0).Add(-15 * time.Minute),
+		windowEnd:   end(0),
+		startedAt:   end(-1),
+		revision:    1,
+		runError:    "evaluation failed",
+	})
+	// detection-retention: one skip record covering a whole 08:00-09:00 range.
+	insertTestRun(t, database, testRunRow{
+		detectionID: "detection-retention",
+		status:      RunStatusFailed,
+		trigger:     TriggerScheduled,
+		windowStart: base.Add(-2 * time.Hour),
+		windowEnd:   base.Add(-time.Hour),
+		startedAt:   base.Add(-30 * time.Minute),
+		revision:    1,
+		runError:    SkipReasonRetention,
+	})
+
+	progress, err := ScheduledProgress(context.Background(), database, []string{
+		"detection-done", "detection-pending", "detection-skipped",
+		"detection-manual-only", "detection-failing", "detection-retention",
+		"detection-without-runs",
+	})
+	if err != nil {
+		t.Fatalf("ScheduledProgress() error = %v, want nil", err)
+	}
+
+	done := progress["detection-done"]
+	if !done.LastDone.Equal(end(5)) {
+		t.Errorf("detection-done LastDone = %s, want %s", done.LastDone, end(5))
+	}
+	if !done.PendingEnd.IsZero() || done.Failures != 0 {
+		t.Errorf("detection-done pending = %s/%d, want none", done.PendingEnd, done.Failures)
+	}
+
+	pending := progress["detection-pending"]
+	if !pending.LastDone.Equal(end(5)) {
+		t.Errorf("detection-pending LastDone = %s, want %s", pending.LastDone, end(5))
+	}
+	if !pending.PendingEnd.Equal(end(10)) || pending.Failures != 2 {
+		t.Errorf("detection-pending pending = %s/%d, want %s/2",
+			pending.PendingEnd, pending.Failures, end(10))
+	}
+
+	skipped := progress["detection-skipped"]
+	if !skipped.LastDone.Equal(end(10)) {
+		t.Errorf("detection-skipped LastDone = %s, want the skip record's %s", skipped.LastDone, end(10))
+	}
+	if !skipped.PendingEnd.IsZero() || skipped.Failures != 0 {
+		t.Errorf("detection-skipped pending = %s/%d, want none", skipped.PendingEnd, skipped.Failures)
+	}
+
+	if _, found := progress["detection-manual-only"]; found {
+		t.Error("ScheduledProgress() contains a detection with only manual runs")
+	}
+
+	failing := progress["detection-failing"]
+	if !failing.LastDone.IsZero() {
+		t.Errorf("detection-failing LastDone = %s, want zero", failing.LastDone)
+	}
+	if !failing.PendingEnd.Equal(end(0)) || failing.Failures != 1 {
+		t.Errorf("detection-failing pending = %s/%d, want %s/1",
+			failing.PendingEnd, failing.Failures, end(0))
+	}
+
+	retention := progress["detection-retention"]
+	if !retention.LastDone.Equal(base.Add(-time.Hour)) {
+		t.Errorf("detection-retention LastDone = %s, want the range end %s",
+			retention.LastDone, base.Add(-time.Hour))
+	}
+	if !retention.PendingEnd.IsZero() || retention.Failures != 0 {
+		t.Errorf("detection-retention pending = %s/%d, want none", retention.PendingEnd, retention.Failures)
+	}
+
+	if _, found := progress["detection-without-runs"]; found {
+		t.Error("ScheduledProgress() contains a detection without runs")
+	}
+
+	empty, err := ScheduledProgress(context.Background(), database, nil)
+	if err != nil {
+		t.Fatalf("ScheduledProgress(nil) error = %v, want nil", err)
+	}
+	if len(empty) != 0 {
+		t.Errorf("ScheduledProgress(nil) = %v, want an empty map", empty)
 	}
 }

@@ -273,6 +273,44 @@ func TestLastRuns(t *testing.T) {
 	}
 }
 
+func TestLastScheduledStarts(t *testing.T) {
+	database := databasetest.New(t)
+	registerDatasetWithWatermark(t, database, time.Now().UTC().Truncate(time.Second))
+	base := time.Now().UTC().Truncate(time.Second).Add(-3 * time.Hour)
+	insertLastRun(t, database, testPipelineID, StatusOK, TriggerScheduled, 1, base)
+	want := base.Add(time.Hour)
+	insertLastRun(t, database, testPipelineID, StatusFailed, TriggerScheduled, 2, want)
+	insertLastRun(t, database, testPipelineID, StatusOK, TriggerManual, 3, base.Add(2*time.Hour))
+	insertLastRun(t, database, secondPipelineID, StatusOK, TriggerManual, 4, base.Add(time.Hour))
+
+	starts, err := LastScheduledStarts(context.Background(), database,
+		[]string{testPipelineID, secondPipelineID, "no-runs"})
+	if err != nil {
+		t.Fatalf("LastScheduledStarts() error = %v", err)
+	}
+	start, found := starts[testPipelineID]
+	if !found {
+		t.Fatalf("LastScheduledStarts() = %v, want the newest scheduled start of %q", starts, testPipelineID)
+	}
+	if !start.Equal(want) {
+		t.Errorf("scheduled start of %q = %s, want %s (the newer manual run is ignored)", testPipelineID, start, want)
+	}
+	if _, found := starts[secondPipelineID]; found {
+		t.Errorf("LastScheduledStarts() contains %q, which has only manual runs", secondPipelineID)
+	}
+	if _, found := starts["no-runs"]; found {
+		t.Error("LastScheduledStarts() contains a pipeline without runs")
+	}
+
+	empty, err := LastScheduledStarts(context.Background(), database, nil)
+	if err != nil {
+		t.Fatalf("LastScheduledStarts(nil) error = %v", err)
+	}
+	if len(empty) != 0 {
+		t.Errorf("LastScheduledStarts(nil) = %v, want an empty map", empty)
+	}
+}
+
 func TestManualRunsStartAndFinish(t *testing.T) {
 	fake := newManualFetcher()
 	manualRuns, database := newManualRunner(t, fake)

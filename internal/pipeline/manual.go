@@ -198,3 +198,38 @@ func LastRuns(ctx context.Context, db *gorm.DB, pipelineIDs []string) (map[strin
 	}
 	return summaries, nil
 }
+
+// lastScheduledRow is one row of the newest-scheduled-run probe.
+type lastScheduledRow struct {
+	PipelineID string    `gorm:"column:pipeline_id"`
+	StartedAt  time.Time `gorm:"column:started_at"`
+}
+
+// LastScheduledStarts returns when the newest SCHEDULED run of each pipeline
+// started, keyed by pipeline id; pipelines without one are absent.
+func LastScheduledStarts(ctx context.Context, db *gorm.DB, pipelineIDs []string) (map[string]time.Time, error) {
+	starts := make(map[string]time.Time, len(pipelineIDs))
+	if len(pipelineIDs) == 0 {
+		return starts, nil
+	}
+
+	array, arguments := database.TextArray(pipelineIDs)
+	var rows []lastScheduledRow
+	err := db.WithContext(ctx).Raw(`
+		SELECT runs.pipeline_id, runs.started_at FROM unnest(`+array+`) AS ids(pipeline_id)
+		CROSS JOIN LATERAL (
+			SELECT pipeline_id, started_at
+			FROM pipeline_runs
+			WHERE pipeline_runs.pipeline_id = ids.pipeline_id
+			  AND trigger = 'SCHEDULED'
+			ORDER BY started_at DESC, id DESC
+			LIMIT 1
+		) AS runs`, arguments...).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("read the last scheduled start of %d pipelines: %w", len(pipelineIDs), err)
+	}
+	for _, row := range rows {
+		starts[row.PipelineID] = row.StartedAt
+	}
+	return starts, nil
+}

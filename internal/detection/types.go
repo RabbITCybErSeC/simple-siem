@@ -95,6 +95,14 @@ const (
 	RunModeShadow  RunMode = "SHADOW"
 )
 
+// SkipReasonFailedAttempts and SkipReasonRetention are the exact error texts of
+// a skip record: a FAILED SCHEDULED run the scheduler gave up on. Scheduled
+// progress tells them apart by these texts because no column records a skip.
+const (
+	SkipReasonFailedAttempts = "skipped after 3 failed attempts"
+	SkipReasonRetention      = "skipped: window older than input retention"
+)
+
 // RunResult describes one run after it was evaluated and recorded.
 type RunResult struct {
 	RunID                 string
@@ -121,6 +129,21 @@ type RunSummary struct {
 	Trigger    Trigger
 	Proposals  int
 	DurationMs int64 // finished_at - started_at
+}
+
+// Progress is where a detection's scheduled windows stand.
+type Progress struct {
+	LastDone   time.Time // newest window_end of a SCHEDULED run that is OK or a skip record; zero when none
+	PendingEnd time.Time // smallest window_end of a later SCHEDULED run that is neither; zero when none
+	Failures   int       // SCHEDULED runs for PendingEnd that are neither OK nor skip records
+}
+
+// progressRow is one row of the ScheduledProgress probe.
+type progressRow struct {
+	DetectionID string     `gorm:"column:detection_id"`
+	LastDone    *time.Time `gorm:"column:last_done"`
+	PendingEnd  *time.Time `gorm:"column:pending_end"`
+	Failures    int        `gorm:"column:failures"`
 }
 
 // Identity is an alert proposal's coalescing key: the hash and the normalized
