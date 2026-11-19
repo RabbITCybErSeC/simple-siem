@@ -469,7 +469,7 @@ func TestCaseCloseRoutes(t *testing.T) {
 				"invalid request body"},
 			{"oversized body",
 				`{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"` +
-					strings.Repeat("a", 66000) + `","version":1}`,
+					strings.Repeat("a", 164000) + `","version":1}`,
 				"invalid request body"},
 		}
 		for _, test := range tests {
@@ -491,6 +491,27 @@ func TestCaseCloseRoutes(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("escaped conclusion at the limit", func(t *testing.T) {
+		caseID, _ := insertCaseRow(t, database, caseSeed{
+			Title: "Escaped conclusion", Status: cases.StatusInProgress,
+		})
+		insertCaseAlert(t, database, caseID)
+		dispositions := make([]string, 100)
+		for index := range dispositions {
+			dispositions[index] = fmt.Sprintf(
+				`{"alertId":%q,"outcome":"ACCEPTED","closureReason":"OTHER"}`, newTestUUID())
+		}
+		body := `{"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"` +
+			strings.Repeat(`\ud83d\ude00`, 10000) +
+			`","alertDispositions":[` + strings.Join(dispositions, ",") + `],"version":1}`
+
+		response := caseRequest(router, http.MethodPost, "/api/v1/cases/"+caseID+"/close", body, analystToken)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("POST close = %d, want 400 naming alertDispositions: %s", response.Code, response.Body)
+		}
+		assertErrorCode(t, response, "VALIDATION_ERROR", "alertDispositions")
 	})
 
 	t.Run("close forbidden", func(t *testing.T) {
@@ -630,6 +651,22 @@ func TestCaseCloseRoutes(t *testing.T) {
 				t.Fatalf("POST bulk-close = %d, want 400: %s", response.Code, response.Body)
 			}
 			assertErrorCode(t, response, "VALIDATION_ERROR", "cases")
+			if after := loadCaseState(t, database, caseID); after != before {
+				t.Errorf("case changed on a rejected bulk close: %+v, want %+v", after, before)
+			}
+		})
+
+		t.Run("oversized body", func(t *testing.T) {
+			caseID, _ := insertCaseRow(t, database, caseSeed{Title: "Oversized bulk"})
+			before := loadCaseState(t, database, caseID)
+			body := fmt.Sprintf(
+				`{"cases":[{"id":%q,"version":1}],"outcome":"ACCEPTED","closureReason":"OTHER","conclusion":"`,
+				caseID) + strings.Repeat("a", 164000) + `"}`
+			response := caseRequest(router, http.MethodPost, "/api/v1/cases/bulk-close", body, analystToken)
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("POST bulk-close = %d, want 400: %s", response.Code, response.Body)
+			}
+			assertErrorCode(t, response, "VALIDATION_ERROR", "invalid request body")
 			if after := loadCaseState(t, database, caseID); after != before {
 				t.Errorf("case changed on a rejected bulk close: %+v, want %+v", after, before)
 			}

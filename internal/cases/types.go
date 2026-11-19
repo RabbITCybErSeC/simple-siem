@@ -520,7 +520,9 @@ type Service struct {
 
 	countsLock  sync.Mutex
 	countsCache map[string]countsCacheEntry
-	// shortcut: per-process cache; shared cache or case_counts table if replicas disagree visibly (case-volume measurement).
+	// shortcut: per-process cache; cold counts p95 was at most 10 ms against
+	// 300 ms (case-volume measurement), so a shared cache or case_counts table
+	// follows only when replicas' counts visibly disagree, or at Phase 7.
 }
 
 // caseRow is one cases row. The database supplies ID, CaseNumber, the
