@@ -602,7 +602,8 @@ func (runner *Runner) expireDataset(ctx context.Context, datasetName string, now
 	defer cancel()
 
 	err := runner.Database.WithContext(expireContext).Transaction(func(transaction *gorm.DB) error {
-		return runner.Store.Expire(expireContext, transaction, datasetName, now)
+		_, err := runner.Store.Expire(expireContext, transaction, datasetName, now)
+		return err
 	})
 	if err != nil {
 		runner.logger().Error("pipeline run: expire dataset", "dataset", datasetName, "error", err)

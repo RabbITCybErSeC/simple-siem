@@ -76,6 +76,16 @@ type Watermark struct {
 // Filter narrows a window read; zero values do not filter.
 type Filter struct{ EventTypes []udm.EventType }
 
+// ExpireResult is what one Expire call removed.
+type ExpireResult struct {
+	PartitionsDropped     int
+	QuarantineRowsDeleted int64
+}
+
+// ExpireBatchRows bounds the quarantine rows one Expire call deletes.
+// shortcut: fixed batch size, Phase 8 config registry makes it configurable.
+const ExpireBatchRows = 10000
+
 // Store reads and writes dataset records. Writes take the caller's
 // transaction so the runner commits records, quarantine, and run progress
 // together.
@@ -91,7 +101,10 @@ type Store interface {
 	// Watermarks reads several watermarks in one query. A name that does not
 	// name a dataset is absent from the map.
 	Watermarks(ctx context.Context, datasetNames []string) (map[string]Watermark, error)
-	Expire(ctx context.Context, transaction *gorm.DB, datasetName string, now time.Time) error
+	// Expire drops the day partitions older than retention and deletes at most
+	// ExpireBatchRows expired quarantine rows; call it again while it reports
+	// a full batch.
+	Expire(ctx context.Context, transaction *gorm.DB, datasetName string, now time.Time) (ExpireResult, error)
 }
 
 var (

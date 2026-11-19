@@ -474,7 +474,8 @@ func expireSeedDataset(ctx context.Context, databaseConnection *gorm.DB, store d
 	datasetName string, at time.Time) error {
 	return runStoreTransaction(ctx, databaseConnection, datasetName, "expire",
 		func(ctx context.Context, transaction *gorm.DB) error {
-			return store.Expire(ctx, transaction, datasetName, at)
+			_, err := store.Expire(ctx, transaction, datasetName, at)
+			return err
 		})
 }
 

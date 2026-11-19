@@ -356,7 +356,7 @@ func TestRejectsHostileDatasetNames(t *testing.T) {
 			if err := store.WriteBatch(context.Background(), counting, name, Batch{RunID: "run-1", FetchWatermark: end}); !errors.Is(err, ErrInvalidDatasetName) {
 				t.Errorf("WriteBatch(%q) = %v, want ErrInvalidDatasetName", name, err)
 			}
-			if err := store.Expire(context.Background(), counting, name, end); !errors.Is(err, ErrInvalidDatasetName) {
+			if _, err := store.Expire(context.Background(), counting, name, end); !errors.Is(err, ErrInvalidDatasetName) {
 				t.Errorf("Expire(%q) = %v, want ErrInvalidDatasetName", name, err)
 			}
 			readErrors := 0
@@ -1081,8 +1081,15 @@ func TestExpire(t *testing.T) {
 	insertQuarantine(t, db, registration.Name, "old", now.Add(-100*time.Hour))
 	insertQuarantine(t, db, registration.Name, "recent", now.Add(-time.Hour))
 
-	if err := expireDataset(t, store, db, registration.Name, now); err != nil {
+	result, err := expireDataset(t, store, db, registration.Name, now)
+	if err != nil {
 		t.Fatalf("Expire: %v", err)
+	}
+	if result.PartitionsDropped != 1 {
+		t.Errorf("Expire dropped %d partitions, want 1", result.PartitionsDropped)
+	}
+	if result.QuarantineRowsDeleted != 1 {
+		t.Errorf("Expire deleted %d quarantine rows, want 1", result.QuarantineRowsDeleted)
 	}
 
 	if dayPartitionExists(t, db, registration.Name, today.Add(-4*24*time.Hour)) {
@@ -1105,12 +1112,74 @@ func TestExpire(t *testing.T) {
 	if partitionDefinition(t, db, registration.Name) == "" {
 		t.Error("Expire dropped the list partition")
 	}
+
+	again, err := expireDataset(t, store, db, registration.Name, now)
+	if err != nil {
+		t.Fatalf("second Expire: %v", err)
+	}
+	if again.PartitionsDropped != 0 || again.QuarantineRowsDeleted != 0 {
+		t.Errorf("second Expire = %+v, want nothing left to remove", again)
+	}
+}
+
+func TestExpireDeletesQuarantineInBatches(t *testing.T) {
+	db := databasetest.New(t)
+	store := NewPostgresStore(db)
+	registration := registerTestDataset(t, store, db)
+	now := time.Now().UTC()
+	expired := ExpireBatchRows + 5
+
+	// One statement so the batch sees no intermediate state. Every row but
+	// the last is older than the retention; only the last stays.
+	err := db.Exec(`
+		INSERT INTO dataset_quarantine
+			(dataset, source_key_hash, fetcher_instance_id, source_index, document_id,
+			 payload, payload_truncated, errors, pipeline_run_id, created_at)
+		SELECT ?, sha256(i::text::bytea), 'fetcher', 'logs', 'doc-' || i,
+		       'payload', false, '[]', 'run-1',
+		       now() - CASE WHEN i <= ? THEN interval '100 hours' ELSE interval '1 hour' END
+		FROM generate_series(1, ?) AS i`,
+		registration.Name, expired, expired+1).Error
+	if err != nil {
+		t.Fatalf("insert quarantine rows: %v", err)
+	}
+
+	first, err := expireDataset(t, store, db, registration.Name, now)
+	if err != nil {
+		t.Fatalf("first Expire: %v", err)
+	}
+	if first.QuarantineRowsDeleted != ExpireBatchRows {
+		t.Errorf("first Expire deleted %d quarantine rows, want %d",
+			first.QuarantineRowsDeleted, ExpireBatchRows)
+	}
+	if got := countQuarantineRows(t, db, registration.Name); got != 6 {
+		t.Errorf("quarantine holds %d rows after the first batch, want 6", got)
+	}
+
+	second, err := expireDataset(t, store, db, registration.Name, now)
+	if err != nil {
+		t.Fatalf("second Expire: %v", err)
+	}
+	if second.QuarantineRowsDeleted != 5 {
+		t.Errorf("second Expire deleted %d quarantine rows, want 5", second.QuarantineRowsDeleted)
+	}
+	if got := countQuarantineRows(t, db, registration.Name); got != 1 {
+		t.Errorf("quarantine holds %d rows after the second batch, want the recent one", got)
+	}
+
+	third, err := expireDataset(t, store, db, registration.Name, now)
+	if err != nil {
+		t.Fatalf("third Expire: %v", err)
+	}
+	if third.QuarantineRowsDeleted != 0 {
+		t.Errorf("third Expire deleted %d quarantine rows, want 0", third.QuarantineRowsDeleted)
+	}
 }
 
 func TestExpireUnknownDataset(t *testing.T) {
 	db := databasetest.New(t)
 	store := NewPostgresStore(db)
-	err := expireDataset(t, store, db, "missing", time.Now().UTC())
+	_, err := expireDataset(t, store, db, "missing", time.Now().UTC())
 	if !errors.Is(err, ErrUnknownDataset) {
 		t.Fatalf("Expire on a missing dataset = %v, want ErrUnknownDataset", err)
 	}
@@ -1383,7 +1452,7 @@ func TestWriteBatchAndExpireRejectMonthIntervals(t *testing.T) {
 	if err := writeBatch(t, store, db, registration.Name, batch); !errors.Is(err, ErrInvalidRetention) {
 		t.Errorf("WriteBatch with a month retention = %v, want ErrInvalidRetention", err)
 	}
-	if err := expireDataset(t, store, db, registration.Name, now); !errors.Is(err, ErrInvalidRetention) {
+	if _, err := expireDataset(t, store, db, registration.Name, now); !errors.Is(err, ErrInvalidRetention) {
 		t.Errorf("Expire with a month retention = %v, want ErrInvalidRetention", err)
 	}
 	if got := countEventRows(t, db, registration.Name); got != 0 {
@@ -1565,11 +1634,15 @@ func partitionDefinition(t *testing.T, db *gorm.DB, datasetName string) string {
 	return row.KeyDefinition + "|" + row.Bound
 }
 
-func expireDataset(t *testing.T, store *PostgresStore, db *gorm.DB, datasetName string, now time.Time) error {
+func expireDataset(t *testing.T, store *PostgresStore, db *gorm.DB, datasetName string, now time.Time) (ExpireResult, error) {
 	t.Helper()
-	return db.Transaction(func(transaction *gorm.DB) error {
-		return store.Expire(context.Background(), transaction, datasetName, now)
+	var result ExpireResult
+	err := db.Transaction(func(transaction *gorm.DB) error {
+		var err error
+		result, err = store.Expire(context.Background(), transaction, datasetName, now)
+		return err
 	})
+	return result, err
 }
 
 func insertQuarantine(t *testing.T, db *gorm.DB, datasetName, documentID string, createdAt time.Time) {

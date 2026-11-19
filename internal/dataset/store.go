@@ -590,51 +590,62 @@ func watermarkFromRow(row datasetRow) Watermark {
 }
 
 // Expire drops the day partitions that ended at or before now minus the
-// dataset's retention, and deletes quarantine rows older than that. The DROP
-// stays in the caller's transaction: the runner calls Expire in a short
-// transaction of its own, so the locks are not held while it writes a batch.
-func (store *PostgresStore) Expire(ctx context.Context, transaction *gorm.DB, datasetName string, now time.Time) error {
+// dataset's retention and deletes at most ExpireBatchRows expired quarantine
+// rows, reporting what it removed. The DROP stays in the caller's transaction:
+// the runner calls Expire in a short transaction of its own, so the locks are
+// not held while it writes a batch.
+func (store *PostgresStore) Expire(ctx context.Context, transaction *gorm.DB, datasetName string, now time.Time) (ExpireResult, error) {
 	if err := validateDatasetName(datasetName); err != nil {
-		return err
+		return ExpireResult{}, err
 	}
 	database := transaction.WithContext(ctx)
 	if err := lockDataset(database, datasetName); err != nil {
-		return err
+		return ExpireResult{}, err
 	}
 	stored, err := loadDataset(database, datasetName)
 	if err != nil {
-		return err
+		return ExpireResult{}, err
 	}
 	retention, err := datasetDurations(stored)
 	if err != nil {
-		return fmt.Errorf("dataset %q: %w", datasetName, err)
+		return ExpireResult{}, fmt.Errorf("dataset %q: %w", datasetName, err)
 	}
 	cutoff := now.Add(-retention)
-	if err := dropExpiredDayPartitions(database, datasetName, cutoff); err != nil {
-		return err
-	}
-	err = database.Exec(
-		"DELETE FROM dataset_quarantine WHERE dataset = ? AND created_at < ?",
-		datasetName, cutoff,
-	).Error
+	partitionsDropped, err := dropExpiredDayPartitions(database, datasetName, cutoff)
 	if err != nil {
-		return fmt.Errorf("delete expired quarantine of dataset %q: %w", datasetName, err)
+		return ExpireResult{}, err
 	}
-	return nil
+	deleted := database.Exec(`
+		DELETE FROM dataset_quarantine
+		WHERE id IN (
+			SELECT id FROM dataset_quarantine
+			WHERE dataset = ? AND created_at < ?
+			ORDER BY id
+			LIMIT ?
+		)`, datasetName, cutoff, ExpireBatchRows)
+	if deleted.Error != nil {
+		return ExpireResult{}, fmt.Errorf("delete expired quarantine of dataset %q: %w", datasetName, deleted.Error)
+	}
+	return ExpireResult{
+		PartitionsDropped:     partitionsDropped,
+		QuarantineRowsDeleted: deleted.RowsAffected,
+	}, nil
 }
 
 // dropExpiredDayPartitions derives each day partition's upper bound from its
-// name, which only this package writes: dsd_<dataset>_<yyyymmdd>.
-func dropExpiredDayPartitions(transaction *gorm.DB, datasetName string, cutoff time.Time) error {
+// name, which only this package writes: dsd_<dataset>_<yyyymmdd>. It returns
+// how many partitions it dropped.
+func dropExpiredDayPartitions(transaction *gorm.DB, datasetName string, cutoff time.Time) (int, error) {
 	if err := validateDatasetName(datasetName); err != nil {
-		return err
+		return 0, err
 	}
 	partitions, err := listDayPartitionNames(transaction, datasetName)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	prefix := "dsd_" + datasetName + "_"
+	dropped := 0
 	for partitionName := range partitions {
 		dayText, found := strings.CutPrefix(partitionName, prefix)
 		if !found || len(dayText) != 8 {
@@ -649,10 +660,11 @@ func dropExpiredDayPartitions(transaction *gorm.DB, datasetName string, cutoff t
 		}
 		statement := fmt.Sprintf(`DROP TABLE "%s"`, partitionName)
 		if err := transaction.Exec(statement).Error; err != nil {
-			return fmt.Errorf("drop partition %q: %w", partitionName, err)
+			return 0, fmt.Errorf("drop partition %q: %w", partitionName, err)
 		}
+		dropped++
 	}
-	return nil
+	return dropped, nil
 }
 
 // partitionExists reports whether relationName is a partition of parentName.
