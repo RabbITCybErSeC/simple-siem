@@ -73,9 +73,13 @@ var (
 		detection.SeverityLow, detection.SeverityMedium, detection.SeverityHigh,
 	}
 
-	// rangeEdgeExpressions are the console's relative presets; a seed event
-	// must stay clear of every edge so a slow run cannot move a case across it.
-	rangeEdgeExpressions = []string{"now-24h", "now-7d", "now/d", "now/w"}
+	// rangeEdgeExpressions mirrors the console time picker's "Commonly used"
+	// presets (web/src/features/cases/timeRange.ts): a seed event must stay
+	// clear of every edge so a slow run cannot move a case across it.
+	rangeEdgeExpressions = []string{
+		"now-15m", "now-1h", "now-4h", "now-24h",
+		"now-7d", "now-30d", "now/d", "now/w",
+	}
 )
 
 func main() {
@@ -246,7 +250,7 @@ func seedCorpus(ctx context.Context, databaseConnection *gorm.DB, publicURL, par
 		return Manifest{}, err
 	}
 	selected := selectPart(incidents, part)
-	registry, err := seedRegistry()
+	registry, registrations, err := seedRegistry()
 	if err != nil {
 		return Manifest{}, fmt.Errorf("validate the seed detections: %w", err)
 	}
@@ -263,7 +267,8 @@ func seedCorpus(ctx context.Context, databaseConnection *gorm.DB, publicURL, par
 		}
 	}
 
-	if err := runIncidentWindows(ctx, databaseConnection, store, registry, publicURL, selected, logger); err != nil {
+	if err := runIncidentWindows(ctx, databaseConnection, store, registry, registrations,
+		publicURL, selected, true, logger); err != nil {
 		return Manifest{}, err
 	}
 	if len(records[e2eExpiringDatasetName]) > 0 {
@@ -280,11 +285,35 @@ func seedCorpus(ctx context.Context, databaseConnection *gorm.DB, publicURL, par
 func seedCase(ctx context.Context, databaseConnection *gorm.DB, publicURL, title string,
 	severity detection.Severity, now time.Time, logger *slog.Logger) (CaseRef, error) {
 	now = now.UTC().Truncate(time.Second)
-	marker, err := addMarker()
+	item, err := addIncident(title, severity, now)
 	if err != nil {
 		return CaseRef{}, err
 	}
-	item := incident{
+	registry, registrations, err := seedRegistry()
+	if err != nil {
+		return CaseRef{}, fmt.Errorf("validate the seed detections: %w", err)
+	}
+
+	store := dataset.NewPostgresStore(databaseConnection)
+	if err := writeAddEvents(ctx, databaseConnection, store, []incident{item}, now); err != nil {
+		return CaseRef{}, err
+	}
+	if err := runIncidentWindows(ctx, databaseConnection, store, registry, registrations,
+		publicURL, []incident{item}, false, logger); err != nil {
+		return CaseRef{}, err
+	}
+	return readAddedCase(ctx, databaseConnection, item.ID)
+}
+
+// addIncident places one add event inside a window that ends before the
+// database clock, so the run never asks for a future window.
+func addIncident(title string, severity detection.Severity, now time.Time) (incident, error) {
+	marker, err := addMarker()
+	if err != nil {
+		return incident{}, err
+	}
+	windowEnd := now.Add(-eventFutureMargin).Truncate(time.Second)
+	return incident{
 		ID:          marker,
 		Purpose:     "add",
 		Part:        "add",
@@ -292,24 +321,22 @@ func seedCase(ctx context.Context, databaseConnection *gorm.DB, publicURL, title
 		Severity:    severity,
 		DetectionID: seedDetections[0].ID,
 		EventCount:  1,
-		WindowStart: now.Add(-time.Hour),
-		Events:      []time.Time{now.Add(-time.Minute)},
-	}
-	registry, err := seedRegistry()
-	if err != nil {
-		return CaseRef{}, fmt.Errorf("validate the seed detections: %w", err)
-	}
+		WindowStart: windowEnd.Add(-time.Hour),
+		Events:      []time.Time{windowEnd.Add(-time.Minute)},
+	}, nil
+}
 
-	store := dataset.NewPostgresStore(databaseConnection)
+// writeAddEvents writes the add events before any of their windows runs.
+func writeAddEvents(ctx context.Context, databaseConnection *gorm.DB, store dataset.Store,
+	items []incident, watermark time.Time) error {
 	runID := seedPipelineID + "-add"
-	records := buildIncidentRecords([]incident{item}, runID)
-	if err := writeSeedEvents(ctx, databaseConnection, store, e2eDatasetName, runID, records[e2eDatasetName], now); err != nil {
-		return CaseRef{}, err
-	}
-	if err := runIncidentWindows(ctx, databaseConnection, store, registry, publicURL, []incident{item}, logger); err != nil {
-		return CaseRef{}, err
-	}
+	records := buildIncidentRecords(items, runID)
+	return writeSeedEvents(ctx, databaseConnection, store, e2eDatasetName, runID,
+		records[e2eDatasetName], watermark)
+}
 
+// readAddedCase finds the case created for one add marker.
+func readAddedCase(ctx context.Context, databaseConnection *gorm.DB, marker string) (CaseRef, error) {
 	rows, err := readSeededCases(ctx, databaseConnection, []string{marker})
 	if err != nil {
 		return CaseRef{}, err
@@ -331,8 +358,20 @@ func addMarker() (string, error) {
 }
 
 // checkPartCases refuses a part whose predecessors are incomplete or whose
-// database already holds the part's cases.
+// database already holds the part's cases. The unassigned part also needs an
+// empty database, not merely no unassigned markers.
 func checkPartCases(ctx context.Context, databaseConnection *gorm.DB, part string) error {
+	if part == partUnassigned {
+		var cases int64
+		if err := databaseConnection.WithContext(ctx).
+			Raw("SELECT count(*) FROM cases").Scan(&cases).Error; err != nil {
+			return fmt.Errorf("count cases: %w", err)
+		}
+		if cases > 0 {
+			return fmt.Errorf("%w: --part unassigned needs an empty database", ErrWrongPartOrder)
+		}
+	}
+
 	rows, err := readSeededCases(ctx, databaseConnection, nil)
 	if err != nil {
 		return err
@@ -348,9 +387,6 @@ func checkPartCases(ctx context.Context, databaseConnection *gorm.DB, part strin
 			for _, marker := range markers {
 				if !present[marker] {
 					continue
-				}
-				if part == partUnassigned {
-					return fmt.Errorf("%w: --part unassigned needs an empty database", ErrWrongPartOrder)
 				}
 				return fmt.Errorf("%w: --part %s already ran", ErrWrongPartOrder, part)
 			}
@@ -456,15 +492,13 @@ func newSeedRunner(databaseConnection *gorm.DB, store dataset.Store, registry de
 }
 
 // runIncidentWindows runs one window per detection and window that holds seed
-// incidents, and refuses any run that did not create exactly those cases.
+// incidents. The registrations are compiled once by seedRegistry and keyed by
+// manifest ID. With expectAlerts it refuses any run that did not create exactly
+// those cases; the add path turns that off because another add in the same
+// window may create its own alert, and the caller finds its case by marker.
 func runIncidentWindows(ctx context.Context, databaseConnection *gorm.DB, store dataset.Store,
-	registry detection.Registry, publicURL string, selected []incident, logger *slog.Logger) error {
-	compiled := seedRegistrations()
-	registrations := make(map[string]detection.Registration, len(compiled))
-	for index, registration := range compiled {
-		registrations[seedDetections[index].ID] = registration
-	}
-
+	registry detection.Registry, registrations map[string]detection.Registration,
+	publicURL string, selected []incident, expectAlerts bool, logger *slog.Logger) error {
 	windows := make(map[corpusWindowKey][]incident)
 	for _, item := range selected {
 		key := corpusWindowKey{DetectionID: item.DetectionID, Start: item.WindowStart}
@@ -496,7 +530,7 @@ func runIncidentWindows(ctx context.Context, databaseConnection *gorm.DB, store 
 			return fmt.Errorf("run %s window %s: status %s: %s",
 				key.DetectionID, formatInstant(windowEnd), result.Status, result.Error)
 		}
-		if expected := len(windows[key]); result.AlertsCreated != expected {
+		if expected := len(windows[key]); expectAlerts && result.AlertsCreated != expected {
 			return fmt.Errorf("run %s window %s: created %d alerts, want %d",
 				key.DetectionID, formatInstant(windowEnd), result.AlertsCreated, expected)
 		}
@@ -618,6 +652,17 @@ func buildCorpus(seed int64, now time.Time) ([]incident, error) {
 	windows, err := safeWindows(now)
 	if err != nil {
 		return nil, err
+	}
+	return placeCorpusIncidents(plans, windows, now)
+}
+
+// placeCorpusIncidents spreads the active plans over the safe windows and
+// gives the expired plans their own older window.
+func placeCorpusIncidents(plans []incident, windows []time.Time, now time.Time) ([]incident, error) {
+	if len(windows) == 0 {
+		return nil, fmt.Errorf(
+			"no safe windows: every one-hour window in the last %d days touches a console range edge",
+			int(corpusSpan.Hours()/24))
 	}
 
 	active := make([]incident, 0, len(plans))

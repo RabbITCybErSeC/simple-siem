@@ -18,6 +18,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
+	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
 	"gorm.io/gorm"
 )
@@ -700,6 +701,79 @@ func TestAddCreatesOneCase(t *testing.T) {
 	}
 }
 
+func TestAddUsesDatabaseClockMargin(t *testing.T) {
+	fixture := newSeedFixture(t)
+	var databaseNow time.Time
+	if err := fixture.database.Raw("SELECT now()").Scan(&databaseNow).Error; err != nil {
+		t.Fatalf("read the database clock: %v", err)
+	}
+
+	reference, err := seedCase(t.Context(), fixture.database, fixture.publicURL,
+		"Add at the database clock", detection.SeverityHigh, databaseNow, testLogger())
+	if err != nil {
+		t.Fatalf("seedCase() error = %v", err)
+	}
+	if reference.Number < 1 {
+		t.Fatalf("add returned case number %d", reference.Number)
+	}
+
+	var windowEnd time.Time
+	if err := fixture.database.Raw(
+		"SELECT window_end FROM detection_runs ORDER BY started_at DESC LIMIT 1",
+	).Scan(&windowEnd).Error; err != nil {
+		t.Fatalf("read the add run window: %v", err)
+	}
+	want := databaseNow.Add(-eventFutureMargin).Truncate(time.Second)
+	if !windowEnd.Equal(want) {
+		t.Fatalf("add window end = %s, want %s", windowEnd, want)
+	}
+}
+
+func TestAddsInOneWindowFindTheirOwnCases(t *testing.T) {
+	fixture := newSeedFixture(t)
+	now := fixedNow()
+
+	first, err := addIncident("First add in one window", detection.SeverityHigh, now)
+	if err != nil {
+		t.Fatalf("build the first add: %v", err)
+	}
+	second, err := addIncident("Second add in one window", detection.SeverityHigh, now)
+	if err != nil {
+		t.Fatalf("build the second add: %v", err)
+	}
+
+	store := dataset.NewPostgresStore(fixture.database)
+	if err := writeAddEvents(t.Context(), fixture.database, store,
+		[]incident{first, second}, now); err != nil {
+		t.Fatalf("write two add events: %v", err)
+	}
+	registry, registrations, err := seedRegistry()
+	if err != nil {
+		t.Fatalf("build the seed registry: %v", err)
+	}
+
+	var references []CaseRef
+	for index, item := range []incident{first, second} {
+		if err := runIncidentWindows(t.Context(), fixture.database, store, registry, registrations,
+			fixture.publicURL, []incident{item}, false, testLogger()); err != nil {
+			t.Fatalf("run add %d: %v", index+1, err)
+		}
+		reference, err := readAddedCase(t.Context(), fixture.database, item.ID)
+		if err != nil {
+			t.Fatalf("read add %d: %v", index+1, err)
+		}
+		references = append(references, reference)
+	}
+
+	if references[0].ID == references[1].ID || references[0].Number == references[1].Number {
+		t.Fatalf("two adds in one window returned the same case: %+v and %+v",
+			references[0], references[1])
+	}
+	if count := countCases(t, fixture.database); count != 2 {
+		t.Fatalf("cases after two adds = %d, want 2", count)
+	}
+}
+
 func TestAddMarkersAreUnique(t *testing.T) {
 	fixture := newSeedFixture(t)
 	now := fixedNow()
@@ -796,6 +870,47 @@ func casesOfPart(t *testing.T, fixture *seedFixture, part string) []caseRowForTe
 		}
 	}
 	return selected
+}
+
+func TestRangeEdgesCoverEveryConsolePreset(t *testing.T) {
+	want := []string{
+		"now/d", "now/w", "now-15m", "now-1h",
+		"now-4h", "now-24h", "now-7d", "now-30d",
+	}
+	got := slices.Clone(rangeEdgeExpressions)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("rangeEdgeExpressions = %v, want the console presets %v", got, want)
+	}
+}
+
+func TestPlaceCorpusNeedsSafeWindows(t *testing.T) {
+	_, err := placeCorpusIncidents(corpusPlans(1), nil, fixedNow())
+	if err == nil {
+		t.Fatal("placeCorpusIncidents with no safe windows returned no error")
+	}
+	if !strings.Contains(err.Error(), "no safe") {
+		t.Fatalf("placeCorpusIncidents error = %q, want it to name the missing safe windows", err)
+	}
+}
+
+func TestUnassignedPartNeedsEmptyDatabase(t *testing.T) {
+	fixture := newSeedFixture(t)
+	now := fixedNow()
+	if _, err := seedCase(t.Context(), fixture.database, fixture.publicURL,
+		"Existing add case", detection.SeverityHigh, now, testLogger()); err != nil {
+		t.Fatalf("seed an add case: %v", err)
+	}
+
+	_, err := seedCorpus(t.Context(), fixture.database, fixture.publicURL,
+		partUnassigned, 1, now, testLogger())
+	if !errors.Is(err, ErrWrongPartOrder) {
+		t.Fatalf("seedCorpus(unassigned) error = %v, want ErrWrongPartOrder", err)
+	}
+	if !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("seedCorpus(unassigned) error = %q, want it to ask for an empty database", err)
+	}
 }
 
 func TestCorpusPartsRefuseOutOfOrder(t *testing.T) {

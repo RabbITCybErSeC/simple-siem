@@ -41,19 +41,24 @@ var expiryDetection = seedDetection{
 	"e2e-expired-evidence", "Incident whose cached event has expired", "MEDIUM", e2eExpiringDatasetName,
 }
 
-// seedDetections is every seed detection in registration order.
-var seedDetections = append(corpusDetections, expiryDetection)
+// seedDetections is every seed detection in registration order. Concat copies,
+// so a later append to corpusDetections cannot alias this slice.
+var seedDetections = slices.Concat(corpusDetections, []seedDetection{expiryDetection})
 
-// seedRegistrations compiles the seed detections over their datasets.
-func seedRegistrations() []detection.Registration {
-	registrations := make([]detection.Registration, len(seedDetections))
-	for index, seed := range seedDetections {
-		registrations[index] = detection.Registration{
+// seedCatalog compiles the seed detections once: in registration order for
+// validation and keyed by manifest ID for the window runs.
+func seedCatalog() ([]detection.Registration, map[string]detection.Registration) {
+	ordered := make([]detection.Registration, 0, len(seedDetections))
+	byID := make(map[string]detection.Registration, len(seedDetections))
+	for _, seed := range seedDetections {
+		registration := detection.Registration{
 			Manifest: seedManifest(seed),
 			Logic:    incidentDetection{detection: seed},
 		}
+		ordered = append(ordered, registration)
+		byID[seed.ID] = registration
 	}
-	return registrations
+	return ordered, byID
 }
 
 // seedManifest builds the YAML manifest of one seed detection. Every seed
@@ -175,10 +180,14 @@ func incidentSeverity(event udm.Event, fallback string) (detection.Severity, err
 }
 
 // seedRegistry validates the seed detections against an in-memory pipeline
-// that writes both seed datasets, so every seed detection is active.
-func seedRegistry() (detection.Registry, error) {
+// that writes both seed datasets, so every seed detection is active. It also
+// returns the registrations it compiled, keyed by manifest ID, so a window run
+// does not compile them again.
+func seedRegistry() (detection.Registry, map[string]detection.Registration, error) {
+	ordered, byID := seedCatalog()
+
 	retention := config.Duration(corpusRetention)
-	return detection.ValidateRegistrations(seedRegistrations(), config.Files{
+	registry, err := detection.ValidateRegistrations(ordered, config.Files{
 		Pipelines: []config.Pipeline{{
 			ID: seedPipelineID,
 			Outputs: map[string]config.Output{
@@ -187,4 +196,8 @@ func seedRegistry() (detection.Registry, error) {
 			},
 		}},
 	})
+	if err != nil {
+		return detection.Registry{}, nil, err
+	}
+	return registry, byID, nil
 }
