@@ -265,6 +265,7 @@ e2e: postgres build e2e-image
 	$(WEB_RUN) --env SIMPLE_SIEM_DATABASE_URL=$(E2E_DATABASE_URL) --env SIMPLE_SIEM_LISTEN=127.0.0.1:8090 --env SIMPLE_SIEM_PUBLIC_URL=http://127.0.0.1:8090 $(E2E_IMAGE) sh -c 'pnpm install --frozen-lockfile && pnpm exec playwright test'
 
 volume: postgres toolchain
+	@case "$(VOLUME_DATABASE)" in *_volume) ;; *) echo "refusing VOLUME_DATABASE=$(VOLUME_DATABASE): it must end in _volume" >&2; exit 1;; esac
 	$(CONTAINER) exec $(POSTGRES_CONTAINER) sh -c 'psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -c "DROP DATABASE IF EXISTS $(VOLUME_DATABASE) WITH (FORCE)" -c "CREATE DATABASE $(VOLUME_DATABASE)"'
 	$(RUN) --env SIMPLE_SIEM_DATABASE_URL=$(VOLUME_DATABASE_URL) $(TOOLCHAIN_IMAGE) go run ./cmd/seed-cases $(ARGS)
 	$(RUN) --env SIMPLE_SIEM_VOLUME_DATABASE_URL=$(VOLUME_DATABASE_URL) $(TOOLCHAIN_IMAGE) go test -count=1 -v -timeout 30m -run TestVolumeBudgets ./internal/cases

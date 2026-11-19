@@ -3,20 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"io"
 	"math"
-	"net"
-	"net/url"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
+	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"gorm.io/gorm"
 )
 
@@ -29,6 +24,9 @@ const (
 	// spread over weeks, so the old-open arithmetic is visible.
 	smallHourly = 1
 	smallBurst  = 10
+	// nonAnalystUserID sorts before every seeded analyst id, so an
+	// unrestricted round-robin would hand it cases first.
+	nonAnalystUserID = "00000000-0000-0000-0000-000000000001"
 )
 
 type seededRow struct {
@@ -53,7 +51,17 @@ func smallOptions() seedOptions {
 }
 
 func TestSeedSmallVolume(t *testing.T) {
-	databaseURL := newVolumeDatabase(t)
+	db, databaseURL := newVolumeDatabase(t)
+	if _, err := database.Migrate(context.Background(), db); err != nil {
+		t.Fatalf("migrate test database: %v", err)
+	}
+	// The seed refuses only a non-empty cases table, so another user may exist.
+	if err := db.Exec(`
+		INSERT INTO users (id, email, display_name, status)
+		VALUES (?, 'observer@example.com', 'Observer', 'ACTIVE')`,
+		nonAnalystUserID).Error; err != nil {
+		t.Fatalf("insert a non-analyst user: %v", err)
+	}
 
 	summary, err := seed(context.Background(), databaseURL, smallOptions())
 	if err != nil {
@@ -64,7 +72,6 @@ func TestSeedSmallVolume(t *testing.T) {
 		t.Errorf("summary = %+v, want 2000 cases, 60 open, 40 in progress, 1900 closed, 4 analysts", summary)
 	}
 
-	db := openDatabase(t, databaseURL)
 	for _, check := range []struct {
 		name  string
 		query string
@@ -121,6 +128,12 @@ func TestSeedSmallVolume(t *testing.T) {
 		}
 	}
 
+	if got := queryCount(t, db,
+		"SELECT count(*) FROM cases WHERE assignee_user_id = ? OR closed_by = ?",
+		nonAnalystUserID, nonAnalystUserID); got != 0 {
+		t.Errorf("%d cases assigned to or closed by the non-analyst user, want 0", got)
+	}
+
 	unassigned := queryCount(t, db, "SELECT count(*) FROM cases WHERE status <> 'CLOSED' AND assignee_user_id IS NULL")
 	if share := float64(unassigned) / float64(smallOpen); math.Abs(share-0.20) > 0.02 {
 		t.Errorf("unassigned share of open cases = %.2f, want 0.20 ± 0.02", share)
@@ -132,19 +145,19 @@ func TestSeedSmallVolume(t *testing.T) {
 }
 
 func TestSeedIsDeterministic(t *testing.T) {
-	firstURL := newVolumeDatabase(t)
+	firstDatabase, firstURL := newVolumeDatabase(t)
 	firstSummary, err := seed(context.Background(), firstURL, smallOptions())
 	if err != nil {
 		t.Fatalf("first seed: %v", err)
 	}
-	secondURL := newVolumeDatabase(t)
+	secondDatabase, secondURL := newVolumeDatabase(t)
 	secondSummary, err := seed(context.Background(), secondURL, smallOptions())
 	if err != nil {
 		t.Fatalf("second seed: %v", err)
 	}
 
-	first := loadSeededRows(t, openDatabase(t, firstURL), firstSummary.end)
-	second := loadSeededRows(t, openDatabase(t, secondURL), secondSummary.end)
+	first := loadSeededRows(t, firstDatabase, firstSummary.end)
+	second := loadSeededRows(t, secondDatabase, secondSummary.end)
 	if len(first) != len(second) {
 		t.Fatalf("rows = %d and %d, want the same count", len(first), len(second))
 	}
@@ -156,7 +169,7 @@ func TestSeedIsDeterministic(t *testing.T) {
 }
 
 func TestSeedRefusesOtherDatabase(t *testing.T) {
-	databaseURL := newTestDatabase(t, "seed_"+randomSuffix(t))
+	db, databaseURL := databasetest.NewUnmigrated(t)
 
 	_, err := seed(context.Background(), databaseURL, smallOptions())
 	if err == nil {
@@ -166,7 +179,6 @@ func TestSeedRefusesOtherDatabase(t *testing.T) {
 		t.Errorf("error %q does not name the rule", err)
 	}
 
-	db := openDatabase(t, databaseURL)
 	var hasCases bool
 	if err := db.Raw("SELECT to_regclass('public.cases') IS NOT NULL").Scan(&hasCases).Error; err != nil {
 		t.Fatalf("check cases table: %v", err)
@@ -177,13 +189,12 @@ func TestSeedRefusesOtherDatabase(t *testing.T) {
 }
 
 func TestSeedRefusesSeededDatabase(t *testing.T) {
-	databaseURL := newVolumeDatabase(t)
+	db, databaseURL := newVolumeDatabase(t)
 	options := seedOptions{cases: 100, open: 10, analysts: 2, detections: 2, hourly: 1, burst: 10}
 	if _, err := seed(context.Background(), databaseURL, options); err != nil {
 		t.Fatalf("first seed: %v", err)
 	}
 
-	db := openDatabase(t, databaseURL)
 	before := queryCount(t, db, "SELECT count(*) FROM cases")
 
 	_, err := seed(context.Background(), databaseURL, options)
@@ -199,7 +210,7 @@ func TestSeedRefusesSeededDatabase(t *testing.T) {
 }
 
 func TestRunSeedsAndPrintsCounts(t *testing.T) {
-	databaseURL := newVolumeDatabase(t)
+	_, databaseURL := newVolumeDatabase(t)
 
 	var stdout, stderr bytes.Buffer
 	status := run(context.Background(), []string{
@@ -243,6 +254,11 @@ func TestRunRejectsInvalidFlags(t *testing.T) {
 	}
 }
 
+func newVolumeDatabase(t *testing.T) (*gorm.DB, string) {
+	t.Helper()
+	return databasetest.NewUnmigratedWithSuffix(t, "_volume")
+}
+
 func loadSeededRows(t *testing.T, db *gorm.DB, end time.Time) []seededRow {
 	t.Helper()
 	var rows []seededRow
@@ -275,98 +291,4 @@ func queryCount(t *testing.T, db *gorm.DB, query string, args ...any) int64 {
 		t.Fatalf("query count: %v\n%s", err, query)
 	}
 	return count
-}
-
-func newVolumeDatabase(t *testing.T) string {
-	t.Helper()
-	return newTestDatabase(t, "seed_"+randomSuffix(t)+"_volume")
-}
-
-func newTestDatabase(t *testing.T, name string) string {
-	t.Helper()
-	checkDatabaseEnvironment(t)
-	admin := adminConnection(t)
-	adminDatabase, err := admin.DB()
-	if err != nil {
-		t.Fatalf("get PostgreSQL connection pool: %v", err)
-	}
-	if err := admin.Exec("CREATE DATABASE " + name).Error; err != nil {
-		_ = adminDatabase.Close()
-		t.Fatalf("create database %s: %v", name, err)
-	}
-	_ = adminDatabase.Close()
-
-	t.Cleanup(func() { dropDatabase(t, name) })
-	return connectionURL(name)
-}
-
-func dropDatabase(t *testing.T, name string) {
-	t.Helper()
-	admin := adminConnection(t)
-	adminDatabase, err := admin.DB()
-	if err != nil {
-		t.Errorf("get PostgreSQL connection pool to drop %s: %v", name, err)
-		return
-	}
-	defer func() { _ = adminDatabase.Close() }()
-	if err := admin.Exec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)").Error; err != nil {
-		t.Errorf("drop database %s: %v", name, err)
-	}
-}
-
-func adminConnection(t *testing.T) *gorm.DB {
-	t.Helper()
-	admin, err := database.Open(context.Background(), config.Config{
-		DatabaseURL: connectionURL(os.Getenv("POSTGRES_DB")),
-	})
-	if err != nil {
-		t.Fatalf("connect to PostgreSQL: %v", err)
-	}
-	return admin
-}
-
-func openDatabase(t *testing.T, databaseURL string) *gorm.DB {
-	t.Helper()
-	db, err := database.Open(context.Background(), config.Config{DatabaseURL: databaseURL})
-	if err != nil {
-		t.Fatalf("connect to test database: %v", err)
-	}
-	t.Cleanup(func() {
-		sqlDatabase, err := db.DB()
-		if err == nil {
-			_ = sqlDatabase.Close()
-		}
-	})
-	return db
-}
-
-func checkDatabaseEnvironment(t *testing.T) {
-	t.Helper()
-	for _, name := range []string{"POSTGRES_HOST", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"} {
-		if os.Getenv(name) == "" {
-			t.Fatalf("%s is not set; run tests through make", name)
-		}
-	}
-}
-
-func connectionURL(databaseName string) string {
-	address := url.URL{
-		Scheme: "postgres",
-		User:   url.UserPassword(os.Getenv("POSTGRES_USER"), os.Getenv("POSTGRES_PASSWORD")),
-		Host:   net.JoinHostPort(os.Getenv("POSTGRES_HOST"), "5432"),
-		Path:   "/" + databaseName,
-	}
-	query := address.Query()
-	query.Set("sslmode", "disable")
-	address.RawQuery = query.Encode()
-	return address.String()
-}
-
-func randomSuffix(t *testing.T) string {
-	t.Helper()
-	suffix := make([]byte, 6)
-	if _, err := rand.Read(suffix); err != nil {
-		t.Fatalf("generate database suffix: %v", err)
-	}
-	return hex.EncodeToString(suffix)
 }

@@ -357,6 +357,14 @@ var (
 	validOutcomes = map[string]struct{}{OutcomeMalicious: {}, OutcomeAccepted: {}}
 )
 
+// statusLiterals renders each allowlisted status as the SQL literal the list
+// binds instead of a parameter.
+var statusLiterals = map[string]string{
+	StatusOpen:       "'" + StatusOpen + "'",
+	StatusInProgress: "'" + StatusInProgress + "'",
+	StatusClosed:     "'" + StatusClosed + "'",
+}
+
 // transitionAllowed reports whether the table moves from to to by trigger.
 func transitionAllowed(from, to, trigger string) bool {
 	return slices.Contains(transitions, Transition{From: from, To: to, Trigger: trigger})
@@ -649,8 +657,16 @@ func caseConditions(filter ListFilter, actorUserID string) ([]string, []any, err
 	arguments := make([]any, 0, 8)
 
 	if len(filter.Statuses) > 0 {
-		conditions = append(conditions, "cases.status IN ?")
-		arguments = append(arguments, filter.Statuses)
+		literals := make([]string, len(filter.Statuses))
+		for index, status := range filter.Statuses {
+			literal, ok := statusLiterals[status]
+			if !ok {
+				return nil, nil, invalid("status", "status %q is not OPEN, IN_PROGRESS, or CLOSED", status)
+			}
+			literals[index] = literal
+		}
+		// Partial indexes need the status predicate as a literal under generic plans.
+		conditions = append(conditions, "cases.status IN ("+strings.Join(literals, ", ")+")")
 	}
 	switch filter.Scope {
 	case ScopeMine:

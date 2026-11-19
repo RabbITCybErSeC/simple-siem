@@ -1593,6 +1593,134 @@ func TestClosedTabByClosedAtUsesClosedAtIndex(t *testing.T) {
 	}
 }
 
+func TestOpenTabPlanUnderGenericPlans(t *testing.T) {
+	_, db := newTestService(t, 50)
+	// Mostly closed rows, so the planner weighs the partial indexes instead of
+	// just scanning a handful of open ones.
+	insertBulkCases(t, db, 2000, StatusClosed, testNow.Add(-24*time.Hour))
+	insertBulkCases(t, db, 4000, StatusOpen, testNow)
+	if err := db.Exec("ANALYZE cases").Error; err != nil {
+		t.Fatalf("analyze cases: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		filter ListFilter
+		index  string
+	}{
+		{
+			name: "open tab oldest first",
+			filter: ListFilter{
+				Statuses: []string{StatusOpen}, Sort: SortCreatedAtAsc, Limit: intPointer(50),
+			},
+			index: "cases_open_created_idx",
+		},
+		{
+			name: "closed tab by close time",
+			filter: ListFilter{
+				Statuses:  []string{StatusClosed},
+				TimeField: TimeFieldClosedAt,
+				From:      timePointer(testNow.Add(-26 * time.Hour)),
+				To:        timePointer(testNow),
+				Sort:      SortLastEventAtDesc,
+				Limit:     intPointer(50),
+			},
+			index: "cases_closed_at_idx",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			plan, err := explainGenericListPlan(db, test.filter)
+			if err != nil {
+				t.Fatalf("explain %s: %v", test.name, err)
+			}
+			joined := strings.Join(plan, "\n")
+			if !strings.Contains(joined, test.index) {
+				t.Errorf("generic plan does not use %s:\n%s", test.index, joined)
+			}
+		})
+	}
+}
+
+// explainGenericListPlan explains the statement listQuery builds under a
+// forced generic plan, the plan a cached prepared statement may switch to
+// after five executions.
+func explainGenericListPlan(db *gorm.DB, filter ListFilter) ([]string, error) {
+	body, arguments, err := numberedListStatement(filter)
+	if err != nil {
+		return nil, err
+	}
+	var plan []string
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL plan_cache_mode = force_generic_plan").Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("PREPARE open_tab_plan AS " + body).Error; err != nil {
+			return err
+		}
+		if err := tx.Raw("EXPLAIN EXECUTE open_tab_plan(" + arguments + ")").Scan(&plan).Error; err != nil {
+			return err
+		}
+		return tx.Exec("DEALLOCATE open_tab_plan").Error
+	})
+	return plan, err
+}
+
+// numberedListStatement renders a list statement as PREPARE takes it: numbered
+// placeholders, and the arguments as the text literals EXPLAIN EXECUTE takes.
+func numberedListStatement(filter ListFilter) (string, string, error) {
+	statement, arguments, err := listQuery(normalizeFilter(filter), "", nil)
+	if err != nil {
+		return "", "", err
+	}
+
+	parts := strings.Split(statement, "?")
+	if len(parts) != len(arguments)+1 {
+		return "", "", fmt.Errorf("list statement has %d placeholders for %d arguments",
+			len(parts)-1, len(arguments))
+	}
+
+	var body strings.Builder
+	literals := make([]string, 0, len(arguments))
+	placeholder := 0
+	body.WriteString(parts[0])
+	for index, argument := range arguments {
+		if values, isList := argument.([]string); isList {
+			body.WriteByte('(')
+			for valueIndex, value := range values {
+				if valueIndex > 0 {
+					body.WriteString(", ")
+				}
+				placeholder++
+				_, _ = fmt.Fprintf(&body, "$%d", placeholder)
+				literals = append(literals, sqlLiteral(value))
+			}
+			if len(values) == 0 {
+				body.WriteString("NULL")
+			}
+			body.WriteByte(')')
+		} else {
+			placeholder++
+			_, _ = fmt.Fprintf(&body, "$%d", placeholder)
+			literals = append(literals, sqlLiteral(argument))
+		}
+		body.WriteString(parts[index+1])
+	}
+	return body.String(), strings.Join(literals, ", "), nil
+}
+
+// sqlLiteral renders one list argument as a SQL text literal.
+func sqlLiteral(argument any) string {
+	switch value := argument.(type) {
+	case string:
+		return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	case time.Time:
+		return "'" + value.UTC().Format(time.RFC3339Nano) + "'"
+	default:
+		return fmt.Sprint(value)
+	}
+}
+
 // explainListPlan explains the statement listQuery builds inside a
 // transaction that disables sequential scans.
 func explainListPlan(db *gorm.DB, filter ListFilter) ([]string, error) {

@@ -120,8 +120,10 @@ closed AS (
     FROM classified
 ),
 analyst_order AS (
-    SELECT id, row_number() OVER (ORDER BY id) - 1 AS position
+    SELECT users.id, row_number() OVER (ORDER BY users.id) - 1 AS position
     FROM users
+    JOIN user_roles ON user_roles.user_id = users.id
+    WHERE user_roles.role_name = 'ANALYST'
 )
 INSERT INTO cases (
     case_number, title, status, severity, detection_id, assignee_user_id,

@@ -33,9 +33,17 @@ func New(t *testing.T) *gorm.DB {
 // finishes and fails instead of skipping when PostgreSQL is unreachable.
 func NewUnmigrated(t *testing.T) (*gorm.DB, string) {
 	t.Helper()
+	return NewUnmigratedWithSuffix(t, "")
+}
+
+// NewUnmigratedWithSuffix does what NewUnmigrated does with suffix appended to
+// the generated name, so a test can control a name the code under test reads,
+// such as the _volume rule of the seed command.
+func NewUnmigratedWithSuffix(t *testing.T, suffix string) (*gorm.DB, string) {
+	t.Helper()
 	checkEnvironment(t)
 
-	name := databaseName(t)
+	name := databaseName(t) + suffix
 	databaseURL := connectionURL(name)
 	adminURL := connectionURL(os.Getenv("POSTGRES_DB"))
 

@@ -368,24 +368,31 @@ func explainShape(t *testing.T, ctx context.Context, volumeDatabase *gorm.DB, sh
 	}
 }
 
-// explainStatement returns the analyzed plan of one statement.
+// explainStatement returns the analyzed plan of one statement, in UTC so the
+// zone-less time literals GORM inlined name the instants the service queried.
 func explainStatement(ctx context.Context, volumeDatabase *gorm.DB, statement string) (string, error) {
-	rows, err := volumeDatabase.WithContext(ctx).Raw("EXPLAIN (ANALYZE, BUFFERS) " + statement).Rows()
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = rows.Close() }()
-
 	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			return "", err
+	err := volumeDatabase.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL TIME ZONE 'UTC'").Error; err != nil {
+			return err
 		}
-		plan.WriteString(line)
-		plan.WriteString("\n")
-	}
-	return plan.String(), rows.Err()
+		rows, err := tx.Raw("EXPLAIN (ANALYZE, BUFFERS) " + statement).Rows()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				return err
+			}
+			plan.WriteString(line)
+			plan.WriteString("\n")
+		}
+		return rows.Err()
+	})
+	return plan.String(), err
 }
 
 // measureIndexBuilds builds every new cases index under a temporary name in a
