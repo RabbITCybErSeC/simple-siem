@@ -1776,7 +1776,7 @@ func TestRunWindowNoWaitReportsWindowInProgress(t *testing.T) {
 func TestLastRunsClampsNegativeDuration(t *testing.T) {
 	database := databasetest.New(t)
 	startedAt := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
-	// Rows written before migration 00014 finished at the transaction start,
+	// Rows written before migration 00015 finished at the transaction start,
 	// which can precede the run's own start.
 	finishedAt := startedAt.Add(-time.Second)
 	run := runRow{
