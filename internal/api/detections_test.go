@@ -275,6 +275,26 @@ func detectionRunAuditMode(t *testing.T, db *gorm.DB) string {
 	return mode
 }
 
+// detectionRunRejected reads the newest run_rejected event of the test
+// detection and returns its outcome and reason.
+func detectionRunRejected(t *testing.T, db *gorm.DB) (outcome, reason string) {
+	t.Helper()
+	err := db.Raw(`
+		SELECT event_outcome, changes->>'reason'
+		FROM audit_events
+		WHERE event_name = 'simple_siem.detection.run_rejected'
+		  AND event_category = 'DETECTION'
+		  AND target_type = 'DETECTION'
+		  AND target_id = ?
+		  AND action = 'run'
+		ORDER BY id DESC
+		LIMIT 1`, runtimeDetectionID).Row().Scan(&outcome, &reason)
+	if err != nil {
+		t.Fatalf("read the rejected detection run event: %v", err)
+	}
+	return outcome, reason
+}
+
 func TestDetectionRuns(t *testing.T) {
 	fixture := newRuntimeFixture(t, roleSecurity, roleAnalyst)
 	windowEnd := time.Date(2026, 5, 11, 10, 15, 0, 0, time.UTC)
@@ -327,13 +347,15 @@ func TestDetectionRuns(t *testing.T) {
 
 	t.Run("rejects conflicts without recording a run", func(t *testing.T) {
 		conflicts := []struct {
-			name          string
-			inactive      bool
-			writeTimeout  time.Duration
-			prepare       func(t *testing.T)
-			body          string
-			wantErrorCode string
-			wantMessage   string
+			name              string
+			inactive          bool
+			writeTimeout      time.Duration
+			prepare           func(t *testing.T)
+			body              string
+			wantErrorCode     string
+			wantMessage       string
+			wantRejectOutcome string
+			wantRejectReason  string
 		}{
 			{
 				name:          "inactive detection",
@@ -370,10 +392,12 @@ func TestDetectionRuns(t *testing.T) {
 				wantErrorCode: codeStateConflictName,
 			},
 			{
-				name:          "input not ready",
-				body:          windowBody,
-				wantErrorCode: codeStateConflictName,
-				wantMessage:   runtimeDataset,
+				name:              "input not ready",
+				body:              windowBody,
+				wantErrorCode:     codeStateConflictName,
+				wantMessage:       runtimeDataset,
+				wantRejectOutcome: "VALIDATION_FAILED",
+				wantRejectReason:  "INPUT_NOT_READY",
 			},
 			{
 				name: "window locked",
@@ -390,8 +414,10 @@ func TestDetectionRuns(t *testing.T) {
 					}
 					t.Cleanup(func() { _ = transaction.Rollback() })
 				},
-				body:          windowBody,
-				wantErrorCode: "RUN_IN_PROGRESS",
+				body:              windowBody,
+				wantErrorCode:     "RUN_IN_PROGRESS",
+				wantRejectOutcome: "SKIPPED",
+				wantRejectReason:  "RUN_IN_PROGRESS",
 			},
 		}
 
@@ -412,6 +438,12 @@ func TestDetectionRuns(t *testing.T) {
 				if test.prepare != nil {
 					test.prepare(t)
 				}
+				requestedEvents := countRows(t, fixture.db,
+					"SELECT count(*) FROM audit_events WHERE event_name = ?",
+					"simple_siem.detection.run_requested")
+				rejectedEvents := countRows(t, fixture.db,
+					"SELECT count(*) FROM audit_events WHERE event_name = ?",
+					"simple_siem.detection.run_rejected")
 
 				response := sendJSONWithHeaders(router, http.MethodPost,
 					"/api/v1/detections/"+runtimeDetectionID+"/runs", bearer(fixture.token(t, roleSecurity)), test.body)
@@ -433,6 +465,24 @@ func TestDetectionRuns(t *testing.T) {
 				}
 				if count := countRows(t, fixture.db, "SELECT count(*) FROM detection_runs"); count != 0 {
 					t.Errorf("detection runs = %d, want 0", count)
+				}
+				if test.wantRejectReason == "" {
+					return
+				}
+				if count := countRows(t, fixture.db,
+					"SELECT count(*) FROM audit_events WHERE event_name = ?",
+					"simple_siem.detection.run_requested"); count != requestedEvents+1 {
+					t.Errorf("run_requested events = %d, want %d", count, requestedEvents+1)
+				}
+				if count := countRows(t, fixture.db,
+					"SELECT count(*) FROM audit_events WHERE event_name = ?",
+					"simple_siem.detection.run_rejected"); count != rejectedEvents+1 {
+					t.Errorf("run_rejected events = %d, want %d", count, rejectedEvents+1)
+				}
+				outcome, reason := detectionRunRejected(t, fixture.db)
+				if outcome != test.wantRejectOutcome || reason != test.wantRejectReason {
+					t.Errorf("run_rejected outcome/reason = %q/%q, want %q/%q",
+						outcome, reason, test.wantRejectOutcome, test.wantRejectReason)
 				}
 			})
 		}
@@ -544,6 +594,24 @@ func TestFixtureTests(t *testing.T) {
 		}
 		if len(body.Proposals) == 1 {
 			assertJSONKeys(t, body.Proposals[0], []string{"details", "evidence", "severity", "subject", "summary"})
+		}
+	})
+
+	t.Run("rejects a budget longer than the write timeout", func(t *testing.T) {
+		dependencies := fixture.dependencies
+		dependencies.WriteTimeout = 10 * time.Second
+		router := api.NewRouter(dependencies)
+		target := "/api/v1/detections/" + runtimeDetectionID + "/test"
+		token := fixture.token(t, roleSecurity)
+		// A malformed body proves the check runs before the body is read.
+		for _, body := range []string{string(positiveFixtureBytes(t)), `{"window":`} {
+			response := sendJSONWithHeaders(router, http.MethodPost, target, bearer(token), body)
+			if response.Code != http.StatusConflict {
+				t.Fatalf("POST fixture test with a long budget = %d, want 409: %s", response.Code, response.Body)
+			}
+			if !strings.Contains(response.Body.String(), "budget too long for a synchronous run; use simple-siem detect --fixture") {
+				t.Errorf("body = %s, want the budget message", response.Body)
+			}
 		}
 	})
 

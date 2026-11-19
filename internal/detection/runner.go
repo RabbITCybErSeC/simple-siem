@@ -519,7 +519,7 @@ func LastRuns(ctx context.Context, db *gorm.DB, detectionIDs []string) (map[stri
 		SELECT runs.* FROM unnest(`+array+`) AS ids(detection_id)
 		CROSS JOIN LATERAL (
 			SELECT id, detection_id, status, mode, trigger, proposals,
-			       (extract(epoch FROM finished_at - started_at) * 1000)::bigint AS duration_ms
+			       greatest(0, (extract(epoch FROM finished_at - started_at) * 1000)::bigint) AS duration_ms
 			FROM detection_runs
 			WHERE detection_runs.detection_id = ids.detection_id
 			ORDER BY started_at DESC, id DESC

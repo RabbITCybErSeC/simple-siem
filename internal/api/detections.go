@@ -205,9 +205,8 @@ func (handler detectionHandler) run(c *gin.Context) {
 		denyPermission(c, handler.auth, handler.logger, actor, "detection:write")
 		return
 	}
-	if detection.RunBound(manifest)+5*time.Second > handler.writeTimeout {
-		writeError(c, http.StatusConflict, codeStateConflict,
-			"budget too long for a synchronous run; use simple-siem detect")
+	if handler.rejectLongBudget(c, manifest,
+		"budget too long for a synchronous run; use simple-siem detect") {
 		return
 	}
 	if warning, inactive := handler.registry.Inactive[manifest.ID]; inactive {
@@ -246,6 +245,7 @@ func (handler detectionHandler) run(c *gin.Context) {
 	result, err := handler.runner.RunWindow(c.Request.Context(), handler.registry.Registrations[manifest.ID], end,
 		detection.RunOptions{Shadow: mode != "ENABLED", NoWait: true})
 	if err != nil {
+		handler.recordRunRejected(c, manifest.ID, mode, start, end, err)
 		writeDetectionRunError(c, handler.logger, err)
 		return
 	}
@@ -268,6 +268,16 @@ func (handler detectionHandler) run(c *gin.Context) {
 		response.Error = &result.Error
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+// rejectLongBudget answers 409 when a synchronous run of the manifest could
+// outlive the write timeout, and reports whether it rejected.
+func (handler detectionHandler) rejectLongBudget(c *gin.Context, manifest config.DetectionManifest, message string) bool {
+	if detection.RunBound(manifest)+5*time.Second <= handler.writeTimeout {
+		return false
+	}
+	writeError(c, http.StatusConflict, codeStateConflict, message)
+	return true
 }
 
 // parseDetectionRunWindow checks the posted window against the manifest size.
@@ -300,10 +310,50 @@ func writeDetectionRunError(c *gin.Context, logger *slog.Logger, err error) {
 	}
 }
 
+// recordRunRejected audits a run the runner refused without writing a run row.
+// A failure to record it does not change the response.
+func (handler detectionHandler) recordRunRejected(c *gin.Context, detectionID, mode string,
+	start, end time.Time, err error) {
+	var outcome, reason string
+	switch {
+	case errors.Is(err, detection.ErrRunInProgress):
+		outcome, reason = "SKIPPED", "RUN_IN_PROGRESS"
+	case errors.Is(err, detection.ErrInputNotReady):
+		outcome, reason = "VALIDATION_FAILED", "INPUT_NOT_READY"
+	case errors.Is(err, detection.ErrDetectionInactive):
+		outcome, reason = "VALIDATION_FAILED", "INACTIVE"
+	case errors.Is(err, detection.ErrInvalidWindow):
+		outcome, reason = "VALIDATION_FAILED", "INVALID_WINDOW"
+	default:
+		return
+	}
+	event := audit.Event{
+		EventName:     "simple_siem.detection.run_rejected",
+		EventCategory: "DETECTION",
+		EventOutcome:  outcome,
+		TargetType:    "DETECTION",
+		TargetID:      detectionID,
+		Action:        "run",
+		Changes: map[string]any{
+			"mode":        mode,
+			"windowStart": formatInstant(start),
+			"windowEnd":   formatInstant(end),
+			"reason":      reason,
+		},
+	}
+	if auditErr := recordUserAudit(c, handler.auditDB, event); auditErr != nil {
+		handler.logger.Error("record the rejected detection run", "detection", detectionID, "error", auditErr)
+	}
+}
+
 func (handler detectionHandler) test(c *gin.Context) {
 	manifest, found := handler.registry.Manifests[c.Param("detectionId")]
 	if !found {
 		writeError(c, http.StatusNotFound, codeNotFound, "detection not found")
+		return
+	}
+	if handler.rejectLongBudget(c, manifest,
+		"budget too long for a synchronous run; use simple-siem detect --fixture") {
 		return
 	}
 	if !handler.running.begin(manifest.ID) {

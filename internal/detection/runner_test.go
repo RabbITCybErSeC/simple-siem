@@ -1773,6 +1773,37 @@ func TestRunWindowNoWaitReportsWindowInProgress(t *testing.T) {
 	}
 }
 
+func TestLastRunsClampsNegativeDuration(t *testing.T) {
+	database := databasetest.New(t)
+	startedAt := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
+	// Rows written before migration 00014 finished at the transaction start,
+	// which can precede the run's own start.
+	finishedAt := startedAt.Add(-time.Second)
+	run := runRow{
+		DetectionID:      "detection-backwards",
+		DetectionVersion: "1.0.0",
+		Status:           string(RunStatusOK),
+		WindowStart:      startedAt.Add(-15 * time.Minute),
+		WindowEnd:        startedAt,
+		Revision:         1,
+		Mode:             string(RunModeShadow),
+		Trigger:          string(TriggerManual),
+		StartedAt:        startedAt,
+		FinishedAt:       &finishedAt,
+	}
+	if err := database.Create(&run).Error; err != nil {
+		t.Fatalf("insert the run: %v", err)
+	}
+
+	summaries, err := LastRuns(context.Background(), database, []string{run.DetectionID})
+	if err != nil {
+		t.Fatalf("LastRuns() error = %v, want nil", err)
+	}
+	if got := summaries[run.DetectionID].DurationMs; got != 0 {
+		t.Fatalf("LastRuns()[%q].DurationMs = %d, want 0", run.DetectionID, got)
+	}
+}
+
 func TestLastRunsReturnsNewestPerDetection(t *testing.T) {
 	database := databasetest.New(t)
 	base := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
