@@ -164,7 +164,7 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string, options RunOpt
 	if !known {
 		return failBeforeStart(fmt.Errorf("pipeline %q: unknown fetcher instance %q", pipeline.ID, shape.Step.Ref))
 	}
-	retention, lateness := outputDurations(runner.Files, shape.Output)
+	retention, lateness := OutputDurations(runner.Files, shape.Output)
 	eventTimeSource := instance.Defaults.FetchTimeField == instance.Defaults.TimeField
 
 	start, err := runner.startRun(ctx, pipeline, shape, retention, lateness, eventTimeSource,
@@ -473,7 +473,7 @@ func (runner *Runner) recordFailedBeforeStart(ctx context.Context, pipeline conf
 func (runner *Runner) recordEndedRun(ctx context.Context, pipeline config.Pipeline,
 	shape phaseOnePipeline, status RunStatus, trigger Trigger, runID string, window *Window,
 	message string) (RunResult, error) {
-	retention, lateness := outputDurations(runner.Files, shape.Output)
+	retention, lateness := OutputDurations(runner.Files, shape.Output)
 	result := RunResult{Status: status, Trigger: trigger, Error: message, Warnings: []string{}}
 	if window != nil {
 		result.WindowStart = window.Start
@@ -718,7 +718,9 @@ func mappingPaths(directory string, mappings []string) []string {
 	return paths
 }
 
-func outputDurations(files config.Files, output config.Output) (time.Duration, time.Duration) {
+// OutputDurations returns the output's retention and allowed lateness, using
+// the system defaults where the output does not set them.
+func OutputDurations(files config.Files, output config.Output) (time.Duration, time.Duration) {
 	retention := time.Duration(files.System.Stores.DatasetCache.DefaultRetention)
 	if output.Retention != nil {
 		retention = time.Duration(*output.Retention)

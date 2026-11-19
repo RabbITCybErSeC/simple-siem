@@ -54,7 +54,7 @@ func (manualRuns *ManualRuns) Start(ctx context.Context, pipelineID string, wind
 		return "", fmt.Errorf("pipeline %q: read the database clock and reserve a run id: %w", pipelineID, err)
 	}
 	shape, _ := phaseOneShape(pipeline)
-	retention, _ := outputDurations(runner.Files, shape.Output)
+	retention, _ := OutputDurations(runner.Files, shape.Output)
 	if err := validateManualWindow(window, pipeline.Schedule.MaxCatchUp, retention, now); err != nil {
 		return "", err
 	}

@@ -134,7 +134,7 @@ func registerPipelineDatasets(t *testing.T, runner *Runner) {
 		if !ok {
 			t.Fatalf("pipeline %q is not a Phase 1 shape", configured.ID)
 		}
-		retention, lateness := outputDurations(runner.Files, shape.Output)
+		retention, lateness := OutputDurations(runner.Files, shape.Output)
 		err := runner.Database.WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
 			return runner.Store.RegisterDataset(ctx, transaction, dataset.Dataset{
 				Name:            shape.Dataset,
