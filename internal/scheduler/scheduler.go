@@ -155,10 +155,6 @@ func (loop *Loop) startDetections(ctx context.Context, now time.Time) error {
 	}
 	slices.Sort(detectionIDs)
 
-	progress, err := detection.ScheduledProgress(ctx, loop.dependencies.Database, detectionIDs)
-	if err != nil {
-		return fmt.Errorf("scheduler: %w", err)
-	}
 	watermarks, err := loop.dependencies.Store.Watermarks(ctx, inputDatasets)
 	if err != nil {
 		return fmt.Errorf("scheduler: %w", err)
@@ -167,9 +163,8 @@ func (loop *Loop) startDetections(ctx context.Context, now time.Time) error {
 	for _, detectionID := range detectionIDs {
 		registration := loop.dependencies.Registry.Registrations[detectionID]
 		manifest := loop.dependencies.Registry.Manifests[detectionID]
-		detectionProgress := progress[detectionID]
 		loop.start("detection:"+detectionID, func() {
-			loop.runDetection(registration, manifest, detectionProgress, watermarks, now)
+			loop.runDetection(registration, manifest, watermarks, now)
 		})
 	}
 	return nil
@@ -178,14 +173,22 @@ func (loop *Loop) startDetections(ctx context.Context, now time.Time) error {
 // runDetection runs a detection's due windows oldest first, stopping at the
 // first window that does not finish OK.
 func (loop *Loop) runDetection(registration detection.Registration, manifest config.DetectionManifest,
-	progress detection.Progress, watermarks map[string]dataset.Watermark, now time.Time) {
+	watermarks map[string]dataset.Watermark, now time.Time) {
+	progress, err := detection.ScheduledProgress(loop.workContext, loop.dependencies.Database,
+		[]string{manifest.ID})
+	if err != nil {
+		loop.logger().Error("read the scheduled progress of a detection",
+			"detection", manifest.ID, "error", err)
+		return
+	}
+	detectionProgress := progress[manifest.ID]
 	ready, ok := smallestWatermark(manifest.Inputs, watermarks)
 	if !ok {
 		return
 	}
 	every := time.Duration(manifest.Window.Every)
 	size := time.Duration(manifest.Window.Size)
-	next := nextWindowEnd(progress, ready, every)
+	next := nextWindowEnd(detectionProgress, ready, every)
 	if retention := loop.shortestRetention(manifest.Inputs); retention > 0 {
 		floor := now.Add(-retention)
 		if next.Add(-size).Before(floor) {
@@ -206,7 +209,7 @@ func (loop *Loop) runDetection(registration detection.Registration, manifest con
 			next = first
 		}
 	}
-	if next.Equal(progress.PendingEnd) && progress.Failures >= maxFailedAttempts {
+	if next.Equal(detectionProgress.PendingEnd) && detectionProgress.Failures >= maxFailedAttempts {
 		_, err := loop.dependencies.Detections.RecordSkip(loop.workContext, registration,
 			next.Add(-size), next, detection.SkipReasonFailedAttempts)
 		if err != nil {

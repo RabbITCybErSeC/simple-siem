@@ -920,6 +920,38 @@ func TestLoopSkipsWindowsOlderThanInputRetention(t *testing.T) {
 	}
 }
 
+func TestRunDetectionDoesNotRerunAWindowFinishedSinceTheTick(t *testing.T) {
+	anchor := detectionAnchor()
+	registration := schedulerRegistration(t, "detection-fresh", "SHADOW", schedulerDataset,
+		stubDetection(nil))
+	fixture := newSchedulerFixture(t, []detection.Registration{registration})
+	finishedEnd := anchor.Add(5 * time.Minute)
+	fixture.registerDataset(t, schedulerDataset, 24*time.Hour, finishedEnd)
+	insertDetectionRun(t, fixture.database, detectionRunSpec{
+		detectionID: "detection-fresh",
+		status:      detection.RunStatusOK,
+		trigger:     detection.TriggerScheduled,
+		windowStart: finishedEnd.Add(-15 * time.Minute),
+		windowEnd:   finishedEnd,
+		startedAt:   anchor.Add(-time.Minute),
+		revision:    1,
+	})
+
+	watermarks := map[string]dataset.Watermark{
+		schedulerDataset: {DatasetWatermark: finishedEnd},
+	}
+	fixture.loop.runDetection(registration, fixture.registry.Manifests["detection-fresh"],
+		watermarks, time.Now().UTC())
+
+	runs := loadDetectionRuns(t, fixture.database, "detection-fresh")
+	if len(runs) != 1 {
+		t.Fatalf("detection runs = %d, want the window finished since the tick only", len(runs))
+	}
+	if runs[0].Revision != 1 {
+		t.Errorf("run revision = %d, want the finished window's revision 1", runs[0].Revision)
+	}
+}
+
 func TestLoopIsolatesFailures(t *testing.T) {
 	fixture := newSchedulerFixture(t, nil, addExtraScheduledPipelines(1))
 	fixture.registerPipelineDatasets(t)
