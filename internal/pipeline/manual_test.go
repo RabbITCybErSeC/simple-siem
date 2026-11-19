@@ -3,11 +3,14 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
+	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher"
 	"gorm.io/gorm"
 )
@@ -86,6 +89,64 @@ func addSecondPipeline(files *config.Files) {
 		secondDataset: {From: "udm.edr_events"},
 	}
 	files.Pipelines = append(files.Pipelines, second)
+}
+
+// addExtraPipelines appends count more Phase 1 pipelines with distinct ids and
+// datasets, so a test can fill the manual-run cap.
+func addExtraPipelines(count int) func(*config.Files) {
+	return func(files *config.Files) {
+		base := files.Pipelines[0]
+		for index := 0; index < count; index++ {
+			id := fmt.Sprintf("extra-%d", index)
+			datasetName := fmt.Sprintf("extra_%d", index)
+			extra := base
+			extra.ID = id
+			extra.Fetchers = []config.FetcherStep{{
+				ID:  id,
+				Ref: base.Fetchers[0].Ref,
+				Inputs: map[string]config.Input{
+					"index":          {Literal: "extra-*"},
+					"query_template": {Literal: "auth-events"},
+				},
+			}}
+			extra.Processors = []config.Processor{{
+				ID:       id + "-to-udm",
+				Type:     "converter",
+				From:     id + ".records",
+				Mappings: base.Processors[0].Mappings,
+				Output:   "udm." + datasetName,
+			}}
+			extra.Outputs = map[string]config.Output{
+				datasetName: {From: "udm." + datasetName},
+			}
+			files.Pipelines = append(files.Pipelines, extra)
+		}
+	}
+}
+
+// registerPipelineDatasets registers every configured pipeline's dataset, so
+// runs that start at once do not race their list-partition DDL.
+func registerPipelineDatasets(t *testing.T, runner *Runner) {
+	t.Helper()
+	ctx := context.Background()
+	for _, configured := range runner.Files.Pipelines {
+		shape, ok := phaseOneShape(configured)
+		if !ok {
+			t.Fatalf("pipeline %q is not a Phase 1 shape", configured.ID)
+		}
+		retention, lateness := outputDurations(runner.Files, shape.Output)
+		err := runner.Database.WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+			return runner.Store.RegisterDataset(ctx, transaction, dataset.Dataset{
+				Name:            shape.Dataset,
+				PipelineID:      configured.ID,
+				Retention:       retention,
+				AllowedLateness: lateness,
+			})
+		})
+		if err != nil {
+			t.Fatalf("register dataset %q: %v", shape.Dataset, err)
+		}
+	}
 }
 
 // eventually polls condition until it holds or the test times out.
@@ -294,6 +355,109 @@ func TestManualRunsRejectsConcurrentRun(t *testing.T) {
 	}
 }
 
+func TestManualRunsRejectsPipelineLockHolder(t *testing.T) {
+	fake := newManualFetcher()
+	manualRuns, database := newManualRunner(t, fake)
+	connection := holdAdvisoryLock(t, database, advisoryLockStatement, testPipelineID)
+	defer releaseAdvisoryLock(t, connection, advisoryUnlockStatement, testPipelineID)
+
+	beforeRunCalled := false
+	rowsBefore := countRunRows(t, database)
+	_, err := manualRuns.Start(context.Background(), testPipelineID, validManualWindow(), func(string) error {
+		beforeRunCalled = true
+		return nil
+	})
+	if !errors.Is(err, ErrRunInProgress) {
+		t.Errorf("Start() error = %v, want ErrRunInProgress while another run holds the pipeline lock", err)
+	}
+	if beforeRunCalled {
+		t.Error("beforeRun was called for a rejected run")
+	}
+	if rowsAfter := countRunRows(t, database); rowsAfter != rowsBefore {
+		t.Errorf("run rows after the rejected Start = %d, want the unchanged %d", rowsAfter, rowsBefore)
+	}
+	if len(fake.entered) != 0 {
+		t.Error("a run reached the fetcher while another run held the pipeline lock")
+	}
+	if err := manualRuns.Shutdown(context.Background()); err != nil {
+		t.Errorf("Shutdown() error = %v", err)
+	}
+}
+
+func TestManualRunPinsOneConnection(t *testing.T) {
+	fake := newManualFetcher()
+	runner, database := newRunner(t, fake)
+	sqlDatabase, err := runner.Database.DB()
+	if err != nil {
+		t.Fatalf("connection pool: %v", err)
+	}
+	manualRuns := NewManualRuns(runner)
+	baseline := sqlDatabase.Stats().InUse
+
+	id, err := manualRuns.Start(context.Background(), testPipelineID, validManualWindow(), nil)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	<-fake.entered
+
+	if used := sqlDatabase.Stats().InUse; used != baseline+1 {
+		t.Errorf("connections in use during a manual run = %d, want %d (the run's lock only)", used, baseline+1)
+	}
+
+	close(fake.release)
+	waitForFinishedRun(t, database, id, StatusOK)
+	if err := manualRuns.Shutdown(context.Background()); err != nil {
+		t.Errorf("Shutdown() error = %v", err)
+	}
+}
+
+func TestManualRunsCapsConcurrentRuns(t *testing.T) {
+	fake := newManualFetcher()
+	runner, database := newRunner(t, fake, addExtraPipelines(maxManualRuns))
+	registerPipelineDatasets(t, runner)
+	manualRuns := NewManualRuns(runner)
+	window := validManualWindow()
+
+	pipelineIDs := []string{testPipelineID}
+	for index := 0; index < maxManualRuns; index++ {
+		pipelineIDs = append(pipelineIDs, fmt.Sprintf("extra-%d", index))
+	}
+	runIDs := make([]string, 0, maxManualRuns)
+	for _, pipelineID := range pipelineIDs[:maxManualRuns] {
+		runID, err := manualRuns.Start(context.Background(), pipelineID, window, nil)
+		if err != nil {
+			t.Fatalf("Start(%q) error = %v", pipelineID, err)
+		}
+		runIDs = append(runIDs, runID)
+	}
+	for index := 0; index < maxManualRuns; index++ {
+		select {
+		case <-fake.entered:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("only %d of %d manual runs reached the fetcher", index, maxManualRuns)
+		}
+	}
+	rowsBefore := countRunRows(t, database)
+
+	if _, err := manualRuns.Start(context.Background(), pipelineIDs[maxManualRuns], window, nil); !errors.Is(err, ErrRunInProgress) {
+		t.Errorf("Start() beyond the cap error = %v, want ErrRunInProgress", err)
+	}
+	if len(fake.entered) != 0 {
+		t.Error("a run beyond the cap reached the fetcher")
+	}
+	if rowsAfter := countRunRows(t, database); rowsAfter != rowsBefore {
+		t.Errorf("run rows after the rejected Start = %d, want the unchanged %d", rowsAfter, rowsBefore)
+	}
+
+	close(fake.release)
+	for _, runID := range runIDs {
+		waitForFinishedRun(t, database, runID, StatusOK)
+	}
+	if err := manualRuns.Shutdown(context.Background()); err != nil {
+		t.Errorf("Shutdown() error = %v", err)
+	}
+}
+
 func TestManualRunsWindowValidation(t *testing.T) {
 	fake := newManualFetcher()
 	manualRuns, database := newManualRunner(t, fake)
@@ -387,6 +551,43 @@ func TestManualRunsBeforeRunFailureLeavesNoRowOrLock(t *testing.T) {
 	<-fake.entered
 	close(fake.release)
 	waitForFinishedRun(t, database, id, StatusOK)
+	if err := manualRuns.Shutdown(context.Background()); err != nil {
+		t.Errorf("Shutdown() error = %v", err)
+	}
+}
+
+func TestManualRunMissingFetcherRecordsFailedRow(t *testing.T) {
+	fake := newManualFetcher()
+	runner, database := newRunner(t, fake, func(files *config.Files) {
+		delete(files.Fetchers, "elastic-dev")
+	})
+	manualRuns := NewManualRuns(runner)
+	window := validManualWindow()
+
+	id, err := manualRuns.Start(context.Background(), testPipelineID, window, nil)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	row := waitForFinishedRun(t, database, id, StatusFailed)
+	if row.Trigger != string(TriggerManual) {
+		t.Errorf("row trigger = %q, want MANUAL", row.Trigger)
+	}
+	if row.Error == nil || *row.Error == "" {
+		t.Fatalf("row error = %v, want the sanitized failure", row.Error)
+	}
+	if !strings.Contains(*row.Error, "unknown fetcher instance") {
+		t.Errorf("row error = %q, want it to name the unknown fetcher instance", *row.Error)
+	}
+	if row.WindowStart == nil || !row.WindowStart.Equal(window.Start) ||
+		row.WindowEnd == nil || !row.WindowEnd.Equal(window.End) {
+		t.Errorf("row window = [%v, %v), want [%s, %s)", row.WindowStart, row.WindowEnd, window.Start, window.End)
+	}
+	if row.FinishedAt == nil {
+		t.Error("row finished at = nil, want a finish time")
+	}
+	if len(fake.entered) != 0 {
+		t.Error("a run with an unknown fetcher instance reached the fetcher")
+	}
 	if err := manualRuns.Shutdown(context.Background()); err != nil {
 		t.Errorf("Shutdown() error = %v", err)
 	}

@@ -17,18 +17,30 @@ func NewManualRuns(runner *Runner) *ManualRuns {
 	return &ManualRuns{Runner: runner, runContext: runContext, cancel: cancel}
 }
 
-// Start validates the window, takes the manual-run lock, reserves a run id,
+// Start validates the window, takes the pipeline lock, reserves a run id,
 // starts the run in the background, and returns the id. beforeRun runs after
 // the lock and id are held, before the goroutine starts; an error releases
 // the lock and starts nothing.
 func (manualRuns *ManualRuns) Start(ctx context.Context, pipelineID string, window Window,
 	beforeRun func(runID string) error) (string, error) {
 	manualRuns.mutex.Lock()
-	shutdown := manualRuns.shutdown
-	manualRuns.mutex.Unlock()
-	if shutdown {
+	switch {
+	case manualRuns.shutdown:
+		manualRuns.mutex.Unlock()
 		return "", ErrServerShutdown
+	case manualRuns.running >= maxManualRuns:
+		manualRuns.mutex.Unlock()
+		return "", ErrRunInProgress
+	default:
+		manualRuns.running++
 	}
+	manualRuns.mutex.Unlock()
+	started := false
+	defer func() {
+		if !started {
+			manualRuns.releaseSlot()
+		}
+	}()
 
 	runner := manualRuns.Runner
 	pipeline, found := runner.pipeline(pipelineID)
@@ -47,7 +59,7 @@ func (manualRuns *ManualRuns) Start(ctx context.Context, pipelineID string, wind
 		return "", err
 	}
 
-	connection, acquired, err := runner.acquireLock(ctx, manualLockStatement, pipelineID)
+	connection, acquired, err := runner.acquireLock(ctx, advisoryLockStatement, pipelineID)
 	if err != nil {
 		return "", fmt.Errorf("pipeline %q: %w", pipelineID, err)
 	}
@@ -74,6 +86,7 @@ func (manualRuns *ManualRuns) Start(ctx context.Context, pipelineID string, wind
 		}
 	}
 
+	started = true
 	go manualRuns.run(connection, pipelineID, runID, window)
 	return runID, nil
 }
@@ -81,20 +94,28 @@ func (manualRuns *ManualRuns) Start(ctx context.Context, pipelineID string, wind
 // run executes one manual run and releases its lock and connection when the
 // run has recorded its row.
 func (manualRuns *ManualRuns) run(connection *sql.Conn, pipelineID, runID string, window Window) {
+	defer manualRuns.releaseSlot()
 	defer manualRuns.waiter.Done()
 	defer manualRuns.release(connection, pipelineID)
 
 	_, err := manualRuns.Runner.Run(manualRuns.runContext, pipelineID,
-		RunOptions{RunID: runID, Window: &window})
+		RunOptions{RunID: runID, Window: &window, Lock: connection})
 	if err != nil {
 		manualRuns.Runner.logger().Error("manual pipeline run",
 			"pipeline", pipelineID, "run", runID, "error", err)
 	}
 }
 
-// release unlocks the manual-run lock and closes its connection.
+// releaseSlot frees one concurrent-manual-run slot.
+func (manualRuns *ManualRuns) releaseSlot() {
+	manualRuns.mutex.Lock()
+	manualRuns.running--
+	manualRuns.mutex.Unlock()
+}
+
+// release unlocks the pipeline lock and closes its connection.
 func (manualRuns *ManualRuns) release(connection *sql.Conn, pipelineID string) {
-	manualRuns.Runner.releaseLock(connection, manualUnlockStatement, pipelineID)
+	manualRuns.Runner.releaseLock(connection, advisoryUnlockStatement, pipelineID)
 	_ = connection.Close()
 }
 

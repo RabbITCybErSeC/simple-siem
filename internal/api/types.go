@@ -308,3 +308,8 @@ type bulkCloseCaseRequest struct {
 type bulkCloseResponse struct {
 	Results []cases.BulkCloseResult `json:"results"`
 }
+
+type runWindowRequest struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}

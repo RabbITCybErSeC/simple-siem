@@ -5,6 +5,7 @@ package pipeline
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,6 +18,10 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher"
 	"gorm.io/gorm"
 )
+
+// shortcut: per-process cap on manual runs, so a burst cannot exhaust the
+// connection pool; Phase 3 leases and the fair pool replace it
+const maxManualRuns = 4
 
 // Runner executes one pipeline at a time against the configured fetchers and
 // the dataset store.
@@ -75,8 +80,9 @@ type Window struct {
 
 // RunOptions: the zero value is today's scheduled run.
 type RunOptions struct {
-	RunID  string  // optional preassigned run id (a uuidv7 from the database)
-	Window *Window // explicit window: a manual backfill run
+	RunID  string    // optional preassigned run id (a uuidv7 from the database)
+	Window *Window   // explicit window: a manual backfill run
+	Lock   *sql.Conn // connection already holding the pipeline lock; the caller releases it
 }
 
 var (
@@ -125,6 +131,7 @@ type ManualRuns struct {
 	cancel     context.CancelCauseFunc
 	waiter     sync.WaitGroup
 	mutex      sync.Mutex
+	running    int
 	shutdown   bool
 }
 

@@ -56,11 +56,6 @@ type pipelineRunRequest struct {
 	AdvanceWatermark *bool             `json:"advanceWatermark"`
 }
 
-type runWindowRequest struct {
-	Start string `json:"start"`
-	End   string `json:"end"`
-}
-
 type pipelineRunResponse struct {
 	RunID      string            `json:"runId"`
 	PipelineID string            `json:"pipelineId"`

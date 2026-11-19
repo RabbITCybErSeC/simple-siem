@@ -28,8 +28,6 @@ const (
 
 	advisoryLockStatement   = "SELECT pg_try_advisory_lock(hashtextextended('pipeline:' || $1, 0))"
 	advisoryUnlockStatement = "SELECT pg_advisory_unlock(hashtextextended('pipeline:' || $1, 0))"
-	manualLockStatement     = "SELECT pg_try_advisory_lock(hashtextextended('manual-pipeline-run:' || $1, 0))"
-	manualUnlockStatement   = "SELECT pg_advisory_unlock(hashtextextended('manual-pipeline-run:' || $1, 0))"
 )
 
 // ValidateFiles checks the Phase 1 pipeline shape and loads every mapping so
@@ -125,25 +123,46 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string, options RunOpt
 	}
 	scheduled := trigger == TriggerScheduled
 
-	connection, acquired, err := runner.acquireLock(ctx, advisoryLockStatement, pipeline.ID)
-	if err != nil {
-		return RunResult{}, fmt.Errorf("pipeline %q: %w", pipeline.ID, err)
+	// A reserved run id always gets a row, even when the run fails before its
+	// RUNNING row exists.
+	failBeforeStart := func(cause error) (RunResult, error) {
+		if options.RunID == "" {
+			return RunResult{}, cause
+		}
+		result, err := runner.recordFailedBeforeStart(ctx, pipeline, shape, trigger, options, cause)
+		if err != nil {
+			runner.logger().Error("pipeline run: record the failed run",
+				"pipeline", pipeline.ID, "run", options.RunID, "error", cause, "record_error", err)
+			return RunResult{}, err
+		}
+		return result, nil
 	}
-	defer func() {
-		_ = connection.Close()
-	}()
-	if !acquired {
-		return runner.recordSkipped(ctx, pipeline, shape, trigger, options.RunID)
+
+	connection := options.Lock
+	if connection == nil {
+		var acquired bool
+		var err error
+		connection, acquired, err = runner.acquireLock(ctx, advisoryLockStatement, pipeline.ID)
+		if err != nil {
+			return failBeforeStart(fmt.Errorf("pipeline %q: %w", pipeline.ID, err))
+		}
+		if !acquired {
+			_ = connection.Close()
+			return runner.recordSkipped(ctx, pipeline, shape, trigger, options.RunID)
+		}
+		defer func() {
+			_ = connection.Close()
+		}()
+		defer runner.releaseLock(connection, advisoryUnlockStatement, pipeline.ID)
 	}
-	defer runner.releaseLock(connection, advisoryUnlockStatement, pipeline.ID)
 
 	variables, err := pipeline.ResolveVariables(nil)
 	if err != nil {
-		return RunResult{}, fmt.Errorf("pipeline %q: %w", pipeline.ID, err)
+		return failBeforeStart(fmt.Errorf("pipeline %q: %w", pipeline.ID, err))
 	}
 	instance, known := runner.Files.Fetchers[shape.Step.Ref]
 	if !known {
-		return RunResult{}, fmt.Errorf("pipeline %q: unknown fetcher instance %q", pipeline.ID, shape.Step.Ref)
+		return failBeforeStart(fmt.Errorf("pipeline %q: unknown fetcher instance %q", pipeline.ID, shape.Step.Ref))
 	}
 	retention, lateness := outputDurations(runner.Files, shape.Output)
 	eventTimeSource := instance.Defaults.FetchTimeField == instance.Defaults.TimeField
@@ -151,7 +170,7 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string, options RunOpt
 	start, err := runner.startRun(ctx, pipeline, shape, retention, lateness, eventTimeSource,
 		trigger, options.RunID, options.Window)
 	if err != nil {
-		return RunResult{}, fmt.Errorf("pipeline %q: %w", pipeline.ID, err)
+		return failBeforeStart(fmt.Errorf("pipeline %q: %w", pipeline.ID, err))
 	}
 	result, window, now := start.result, start.window, start.now
 	timeout := time.Duration(pipeline.Schedule.Timeout)
@@ -431,13 +450,35 @@ func markAbandonedRuns(transaction *gorm.DB, pipelineID string) error {
 	return nil
 }
 
-// recordSkipped writes the run record of a pipeline whose lock is held. It
-// registers the dataset first so the record's foreign key always holds.
+// recordSkipped writes the run record of a pipeline whose lock is held.
 func (runner *Runner) recordSkipped(ctx context.Context, pipeline config.Pipeline, shape phaseOnePipeline,
 	trigger Trigger, runID string) (RunResult, error) {
 	const message = "another run of this pipeline is in progress"
+	return runner.recordEndedRun(ctx, pipeline, shape, StatusSkipped, trigger, runID, nil, message)
+}
+
+// recordFailedBeforeStart writes the FAILED row of a reserved run that ended
+// before its RUNNING row existed.
+func (runner *Runner) recordFailedBeforeStart(ctx context.Context, pipeline config.Pipeline,
+	shape phaseOnePipeline, trigger Trigger, options RunOptions, cause error) (RunResult, error) {
+	writeContext, cancel := detach(ctx)
+	defer cancel()
+	return runner.recordEndedRun(writeContext, pipeline, shape, StatusFailed, trigger,
+		options.RunID, options.Window, sanitizedError(cause))
+}
+
+// recordEndedRun writes a row for a run that never fetched: a SKIPPED row, or
+// the FAILED row of a reserved run that could not start. It registers the
+// dataset first so the record's foreign key always holds.
+func (runner *Runner) recordEndedRun(ctx context.Context, pipeline config.Pipeline,
+	shape phaseOnePipeline, status RunStatus, trigger Trigger, runID string, window *Window,
+	message string) (RunResult, error) {
 	retention, lateness := outputDurations(runner.Files, shape.Output)
-	result := RunResult{Status: StatusSkipped, Trigger: trigger, Error: message, Warnings: []string{}}
+	result := RunResult{Status: status, Trigger: trigger, Error: message, Warnings: []string{}}
+	if window != nil {
+		result.WindowStart = window.Start
+		result.WindowEnd = window.End
+	}
 	finishedAt := time.Now().UTC()
 
 	var row runRow
@@ -449,17 +490,22 @@ func (runner *Runner) recordSkipped(ctx context.Context, pipeline config.Pipelin
 			ID:          runID,
 			PipelineID:  pipeline.ID,
 			Dataset:     shape.Dataset,
-			Status:      string(StatusSkipped),
+			Status:      string(status),
 			Trigger:     string(trigger),
 			Error:       dataset.OptionalText(message),
 			FetchErrors: []fetchErrorRow{},
 			Warnings:    []string{},
 			FinishedAt:  &finishedAt,
 		}
+		if window != nil {
+			row.WindowStart = &window.Start
+			row.WindowEnd = &window.End
+		}
 		return transaction.Create(&row).Error
 	})
 	if err != nil {
-		return RunResult{}, fmt.Errorf("pipeline %q: record the skipped run: %w", pipeline.ID, err)
+		return RunResult{}, fmt.Errorf("pipeline %q: record the %s run: %w",
+			pipeline.ID, strings.ToLower(string(status)), err)
 	}
 	result.RunID = row.ID
 	return result, nil
