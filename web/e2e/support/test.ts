@@ -1,6 +1,17 @@
 import { expect, test as base } from "@playwright/test";
-import type { ConsoleMessage, Locator, Page } from "@playwright/test";
-import { FixtureApi } from "./api.ts";
+import type {
+  APIRequestContext,
+  ConsoleMessage,
+  Locator,
+  Page,
+  Route,
+} from "@playwright/test";
+import type { CaseDetail } from "../../src/features/cases/detail/types.ts";
+import type { CaseStatus } from "../../src/features/cases/types.ts";
+import { toSecondIso } from "../../src/features/cases/timeRange.ts";
+import { ContractGuard } from "./api.ts";
+import { API_PREFIX } from "./routes.ts";
+import type { SeededCase } from "./seed.ts";
 
 // Must match SIMPLE_SIEM_PUBLIC_URL=http://127.0.0.1:8090 in the Makefile
 // e2e target; make cannot import this file.
@@ -31,18 +42,25 @@ export const TEST_USERS = {
     displayName: "Alice Analyst",
     password: TEST_PASSWORD,
   },
+  responder: {
+    email: "responder@example.test",
+    displayName: "Bob Responder",
+    password: TEST_PASSWORD,
+  },
 } as const;
 
 export type TestRole = keyof typeof TEST_USERS;
 
-// Signs in through the real API. The request context shares the page's cookie
-// jar, so the browser keeps the HttpOnly session cookie.
+// Signs in through the real API. A page's request context shares its cookie
+// jar, so the browser keeps the HttpOnly session cookie; a setup context signs
+// in directly.
 export async function signIn(
-  page: Page,
+  target: Page | APIRequestContext,
   role: TestRole = "analyst",
 ): Promise<void> {
+  const request = "request" in target ? target.request : target;
   const user = TEST_USERS[role];
-  const response = await page.request.post("/api/v1/auth/login", {
+  const response = await request.post(`${API_PREFIX}/auth/login`, {
     headers: BROWSER_HEADERS,
     data: { email: user.email, password: user.password },
   });
@@ -50,13 +68,163 @@ export async function signIn(
 }
 
 // Signs in and settles the default queue, so the shell, the tabs, and the
-// table are rendered before a state is measured.
+// table's first page are rendered before a state is measured.
 export async function openCases(page: Page): Promise<Locator> {
   await signIn(page);
   await page.goto("/cases");
-  const table = page.getByRole("table", { name: "Cases: Open, Mine" });
-  await expect(table.locator("tbody tr")).toHaveCount(50);
+  const table = openCasesTable(page);
+  await expect(table.locator("tbody tr").first()).toBeVisible();
   return table;
+}
+
+export function openCasesTable(page: Page): Locator {
+  return page.getByRole("table", { name: "Cases: Open, Mine" });
+}
+
+export function numberFromCell(text: string | null): number {
+  const match = /^#(\d+)$/.exec((text ?? "").trim());
+  if (match === null) {
+    throw new Error(`not a case number cell: ${text ?? ""}`);
+  }
+  return Number(match[1]);
+}
+
+export async function firstRowNumber(table: Locator): Promise<number> {
+  return numberFromCell(
+    await table
+      .locator("tbody tr")
+      .first()
+      .locator("td:nth-child(2)")
+      .textContent(),
+  );
+}
+
+export function rowForNumber(page: Page, number: number): Locator {
+  return page
+    .getByRole("cell", { name: `#${number}`, exact: true })
+    .locator("..");
+}
+
+export interface CaseRowOptions {
+  tab?: string;
+  scope?: string;
+}
+
+const CASE_RANGE_PADDING_MILLISECONDS = 60 * 60 * 1000;
+
+// Opens the queue on a range built around the seeded case's own time, so the
+// row is on the first page instead of relying on a time of day.
+export async function openCaseRow(
+  page: Page,
+  seededCase: SeededCase,
+  options: CaseRowOptions = {},
+): Promise<Locator> {
+  const [row] = await openCaseRows(page, [seededCase], options);
+  if (row === undefined) {
+    throw new Error(`case #${seededCase.number} has no row`);
+  }
+  return row;
+}
+
+// Bulk actions need their rows in one view; the range spans every case's own
+// time.
+export async function openCaseRows(
+  page: Page,
+  seededCases: SeededCase[],
+  { tab = "all", scope = "mine" }: CaseRowOptions = {},
+): Promise<Locator[]> {
+  if (seededCases.length === 0) {
+    throw new Error("openCaseRows needs at least one case");
+  }
+  const times = seededCases.map((seededCase) => {
+    const time = new Date(seededCase.lastEventAt).getTime();
+    if (Number.isNaN(time)) {
+      throw new Error(
+        `case #${seededCase.number} has an invalid lastEventAt: ${seededCase.lastEventAt}`,
+      );
+    }
+    return time;
+  });
+  const from = toSecondIso(
+    new Date(Math.min(...times) - CASE_RANGE_PADDING_MILLISECONDS),
+  );
+  const to = toSecondIso(
+    new Date(Math.max(...times) + CASE_RANGE_PADDING_MILLISECONDS),
+  );
+  const parameters = new URLSearchParams({ tab, scope, from, to });
+  await page.goto(`/cases?${parameters.toString()}`);
+
+  const rows = seededCases.map((seededCase) =>
+    rowForNumber(page, seededCase.number),
+  );
+  for (const row of rows) {
+    await expect(row).toBeVisible();
+  }
+  return rows;
+}
+
+export interface CaseState {
+  version: number;
+  status: CaseStatus;
+}
+
+export async function readCase(
+  request: APIRequestContext,
+  caseId: string,
+): Promise<CaseState> {
+  const response = await request.get(`${API_PREFIX}/cases/${caseId}`, {
+    headers: BROWSER_HEADERS,
+  });
+  expect(response.status(), `read case ${caseId}`).toBe(200);
+  const detail = (await response.json()) as CaseDetail;
+  return { version: detail.version, status: detail.status };
+}
+
+export async function assignCase(
+  request: APIRequestContext,
+  caseId: string,
+  assigneeId: string | null,
+  version: number,
+): Promise<CaseDetail> {
+  const response = await request.patch(`${API_PREFIX}/cases/${caseId}`, {
+    headers: BROWSER_HEADERS,
+    data: { assigneeId, version },
+  });
+  expect(response.status(), `assign case ${caseId}`).toBe(200);
+  return (await response.json()) as CaseDetail;
+}
+
+export async function closeCaseByApi(
+  request: APIRequestContext,
+  caseId: string,
+  version: number,
+  conclusion: string,
+): Promise<CaseDetail> {
+  const response = await request.post(`${API_PREFIX}/cases/${caseId}/close`, {
+    headers: BROWSER_HEADERS,
+    data: {
+      outcome: "ACCEPTED",
+      closureReason: "AUTHORIZED_ACTIVITY",
+      conclusion,
+      version,
+    },
+  });
+  expect(response.status(), `close case ${caseId}`).toBe(200);
+  return (await response.json()) as CaseDetail;
+}
+
+export async function settleTheme(
+  page: Page,
+  scheme: "light" | "dark",
+): Promise<void> {
+  const html = page.locator("html");
+  if (scheme === "dark") {
+    await expect(html).toHaveClass(/dark/);
+  } else {
+    await expect(html).not.toHaveClass(/dark/);
+  }
+  // Let the colour transition finish before measuring contrast.
+  await page.waitForTimeout(250);
 }
 
 /** Picks an option of a Radix Select; its listbox renders in a portal on the page. */
@@ -79,6 +247,50 @@ export async function storeSidebar(
       isCollapsed ? "collapsed" : "expanded",
     );
   }, collapsed);
+}
+
+export type FaultResponse = { status: number; body: object } | "abort";
+
+export interface FaultOptions {
+  /** Requests to answer before the route is removed; the queue retries one 5xx. */
+  times?: number;
+}
+
+// The only stub allowed in e2e: a server failure the real backend cannot be
+// made to produce. It answers `times` requests with that method, then unroutes.
+export async function injectFault(
+  page: Page,
+  method: string,
+  path: string,
+  response: FaultResponse,
+  { times = 1 }: FaultOptions = {},
+): Promise<void> {
+  const url = new RegExp(`${escapeRegExp(path)}(?:\\?.*)?$`);
+  let remaining = times;
+  const handler = async (route: Route): Promise<void> => {
+    if (remaining === 0 || route.request().method() !== method) {
+      await route.fallback();
+      return;
+    }
+    remaining -= 1;
+    if (response === "abort") {
+      await route.abort();
+    } else {
+      await route.fulfill({
+        status: response.status,
+        contentType: "application/json",
+        body: JSON.stringify(response.body),
+      });
+    }
+    if (remaining === 0) {
+      await page.unroute(url, handler);
+    }
+  };
+  await page.route(url, handler);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export async function expectNoSideScroll(
@@ -107,27 +319,28 @@ function isExpectedApiResourceFailure(message: ConsoleMessage): boolean {
     return false;
   }
   try {
-    return new URL(url, "http://127.0.0.1").pathname.startsWith("/api/v1/");
+    return new URL(url, "http://127.0.0.1").pathname.startsWith(
+      `${API_PREFIX}/`,
+    );
   } catch {
     return false;
   }
 }
 
 type Fixtures = {
-  api: FixtureApi;
+  api: ContractGuard;
   browserGuard: void;
 };
 
 export const test = base.extend<Fixtures>({
   api: [
     async ({ page }, use) => {
-      const api = new FixtureApi(page);
-      await api.install();
+      const api = new ContractGuard(page);
       await use(api);
-      // A route handler can still be fetching /me when the test ends; let it
-      // finish while the context is open, then check what it recorded.
+      // unrouteAll waits for in-flight injectFault handlers; afterwards the
+      // guard's violations and the browser messages are complete.
       await page.unrouteAll({ behavior: "wait" });
-      expect(api.violations, "API fixture contract").toEqual([]);
+      expect(api.violations, "API contract").toEqual([]);
     },
     { auto: true },
   ],

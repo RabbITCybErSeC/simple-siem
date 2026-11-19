@@ -69,6 +69,7 @@ const SUMMARY: CaseSummary = {
   firstEventAt: "2026-11-09T08:00:00Z",
   lastEventAt: "2026-11-09T11:00:00Z",
   createdAt: "2026-11-09T07:30:00Z",
+  lastActivityAt: "2026-11-09T11:30:00Z",
   closedAt: null,
   version: 3,
 };
@@ -82,7 +83,6 @@ const BOB = { id: "user_2", displayName: "Bob Responder" };
 function makeDetail(partial: Partial<CaseDetail> = {}): CaseDetail {
   return {
     ...SUMMARY,
-    lastActivityAt: "2026-11-09T11:30:00Z",
     closedBy: null,
     conclusion: null,
     alertCount: 3,

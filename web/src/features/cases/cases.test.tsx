@@ -15,6 +15,7 @@ import { routes } from "../../App";
 import { createQueryClient } from "../auth/session";
 import { writeTimeZone } from "../shell/timeZone";
 import type { CaseDetail } from "./detail/types";
+import { countNewOrUpdated } from "./queries";
 import type {
   CaseCounts,
   CaseHistogram,
@@ -75,6 +76,7 @@ function caseSummary(partial: Partial<CaseSummary>): CaseSummary {
     firstEventAt: "2026-11-09T08:00:00Z",
     lastEventAt: "2026-11-09T11:00:00Z",
     createdAt: "2026-11-09T08:00:00Z",
+    lastActivityAt: "2026-11-09T11:00:00Z",
     closedAt: null,
     version: 1,
     ...partial,
@@ -116,7 +118,6 @@ const CLOSED_CASE = caseSummary({
 function caseDetail(summary: CaseSummary): CaseDetail {
   return {
     ...summary,
-    lastActivityAt: summary.lastEventAt,
     closedBy: null,
     conclusion: null,
     alertCount: 2,
@@ -126,6 +127,51 @@ function caseDetail(summary: CaseSummary): CaseDetail {
 }
 
 const ALL_CASES = [...OPEN_CASES, CLOSED_CASE];
+
+const COUNT_CASES = [
+  {
+    name: "counts a row whose activity moved without its version",
+    snapshot: [
+      caseSummary({
+        id: "case_1",
+        version: 2,
+        lastActivityAt: "2026-11-09T11:00:00Z",
+      }),
+    ],
+    latest: [
+      caseSummary({
+        id: "case_1",
+        version: 2,
+        lastActivityAt: "2026-11-09T11:05:00Z",
+      }),
+    ],
+    expected: 1,
+  },
+  {
+    name: "counts a row whose version is lower than the loaded one",
+    snapshot: [caseSummary({ id: "case_1", version: 2 })],
+    latest: [caseSummary({ id: "case_1", version: 1 })],
+    expected: 1,
+  },
+  {
+    name: "does not count a row with the same version and activity",
+    snapshot: [caseSummary({ id: "case_1", version: 2 })],
+    latest: [caseSummary({ id: "case_1", version: 2 })],
+    expected: 0,
+  },
+  {
+    name: "counts a row whose id is new",
+    snapshot: [],
+    latest: [caseSummary({ id: "case_2", version: 1 })],
+    expected: 1,
+  },
+];
+
+describe("countNewOrUpdated", () => {
+  it.each(COUNT_CASES)("$name", ({ snapshot, latest, expected }) => {
+    expect(countNewOrUpdated(snapshot, latest)).toBe(expected);
+  });
+});
 
 class ResizeObserverStub {
   static instances: ResizeObserverStub[] = [];
@@ -151,6 +197,14 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+function errorResponse(
+  status: number,
+  code: string,
+  message: string,
+): Response {
+  return jsonResponse({ error: { code, message, details: {} } }, status);
 }
 
 function listResponse(
@@ -2034,38 +2088,51 @@ function bulkCloseRequests(recorded: RecordedRequest[]): RecordedRequest[] {
   );
 }
 
+const BULK_CLOSED_AT = "2026-11-09T12:00:00Z";
+
+function closedFrom(item: CaseSummary, version: number): CaseSummary {
+  return {
+    ...item,
+    status: "CLOSED",
+    outcome: "ACCEPTED",
+    closureReason: "AUTHORIZED_ACTIVITY",
+    closedAt: BULK_CLOSED_AT,
+    lastActivityAt: BULK_CLOSED_AT,
+    version,
+  };
+}
+
+function caseDetailGets(recorded: RecordedRequest[]): RecordedRequest[] {
+  return recorded.filter(
+    (request) =>
+      request.method === "GET" && /^\/api\/v1\/cases\/case_/.test(request.path),
+  );
+}
+
 describe("bulk close", () => {
   it("sends each loaded version and reports the summary", async () => {
-    const { recorded } = renderCases("/cases", {
+    const { recorded, queryClient } = renderCases("/cases", {
       bulkClose: () =>
         jsonResponse({
           results: [
-            { caseId: "case_312", status: "CLOSED" },
-            { caseId: "case_311", status: "CLOSED" },
+            {
+              caseId: "case_312",
+              status: "CLOSED",
+              case: closedFrom(OPEN_CASES[0], 2),
+            },
+            {
+              caseId: "case_311",
+              status: "CLOSED",
+              case: closedFrom(OPEN_CASES[1], 2),
+            },
           ],
         }),
-      detail: (url) => {
-        const caseId = url.pathname.split("/").pop();
-        const found = OPEN_CASES.find((item) => item.id === caseId);
-        return found === undefined
-          ? jsonResponse(
-              { error: { code: "NOT_FOUND", message: "Not found", details: {} } },
-              404,
-            )
-          : jsonResponse({
-              ...caseDetail(found),
-              status: "CLOSED",
-              outcome: "ACCEPTED",
-              closureReason: "AUTHORIZED_ACTIVITY",
-              closedAt: "2026-11-09T12:00:00Z",
-              version: 2,
-            });
-      },
     });
     const table = await screen.findByRole("table", {
       name: "Cases: Open, Mine",
     });
     await within(table).findByText("Brute force → success");
+    const setQueriesData = vi.spyOn(queryClient, "setQueriesData");
     fireEvent.click(rowCheckbox(table, 312));
     fireEvent.click(rowCheckbox(table, 311));
 
@@ -2095,6 +2162,14 @@ describe("bulk close", () => {
       closureReason: "AUTHORIZED_ACTIVITY",
       conclusion: "Pentest, SEC-41.",
     });
+    expect(caseDetailGets(recorded)).toHaveLength(0);
+    expect(
+      setQueriesData.mock.calls.filter(
+        ([filters]) =>
+          filters?.queryKey?.[0] === "cases" &&
+          filters.queryKey[1] === "list",
+      ),
+    ).toHaveLength(1);
 
     await waitFor(() => {
       expect(
@@ -2127,7 +2202,13 @@ describe("bulk close", () => {
       list: () => jsonResponse(listResponse([newest])),
       bulkClose: () =>
         jsonResponse({
-          results: [{ caseId: "case_312", status: "CLOSED" }],
+          results: [
+            {
+              caseId: "case_312",
+              status: "CLOSED",
+              case: closedFrom(newest, 6),
+            },
+          ],
         }),
     });
     const table = await screen.findByRole("table", {
@@ -2175,14 +2256,7 @@ describe("bulk close", () => {
         version: 2,
       }),
     ];
-    const closed = open.map((item) => ({
-      ...item,
-      status: "CLOSED" as const,
-      outcome: "ACCEPTED" as const,
-      closureReason: "AUTHORIZED_ACTIVITY",
-      closedAt: "2026-11-09T12:00:00Z",
-      version: 3,
-    }));
+    const closed = open.map((item) => closedFrom(item, 3));
     let isClosed = false;
     const { recorded } = renderCases("/cases", {
       list: () => jsonResponse(listResponse(isClosed ? closed : open)),
@@ -2190,20 +2264,10 @@ describe("bulk close", () => {
         isClosed = true;
         return jsonResponse({
           results: [
-            { caseId: "case_312", status: "CLOSED" },
-            { caseId: "case_311", status: "CLOSED" },
+            { caseId: "case_312", status: "CLOSED", case: closed[0] },
+            { caseId: "case_311", status: "CLOSED", case: closed[1] },
           ],
         });
-      },
-      detail: (url) => {
-        const caseId = url.pathname.split("/").pop();
-        const found = closed.find((item) => item.id === caseId);
-        return found === undefined
-          ? jsonResponse(
-              { error: { code: "NOT_FOUND", message: "Not found", details: {} } },
-              404,
-            )
-          : jsonResponse(caseDetail(found));
       },
     });
     const table = await screen.findByRole("table", {
@@ -2243,38 +2307,27 @@ describe("bulk close", () => {
     expect(screen.queryByText(/new or updated case/)).not.toBeInTheDocument();
   });
 
-  it("shows the results without waiting for the version refreshes", async () => {
-    renderCases("/cases", {
-      bulkClose: () =>
-        jsonResponse({
-          results: [{ caseId: "case_312", status: "CLOSED" }],
-        }),
-      detail: () => new Promise<Response>(() => {}),
-    });
-    const table = await screen.findByRole("table", {
-      name: "Cases: Open, Mine",
-    });
-    await within(table).findByText("Brute force → success");
-    fireEvent.click(rowCheckbox(table, 312));
-
-    const dialog = await openBulkCloseDialog();
-    await fillBulkClosureFields(dialog);
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "Close selected cases" }),
-    );
-
-    expect(await within(dialog).findByRole("status")).toHaveTextContent(
-      "1 closed, 0 not closed",
-    );
-  });
-
   it("keeps the cases that did not close selected for a retry", async () => {
-    renderCases("/cases", {
+    const conflict = {
+      ...OPEN_CASES[1],
+      assignee: { id: "user_1", displayName: "Alice Analyst" },
+      lastActivityAt: "2026-11-09T12:05:00Z",
+      version: 4,
+    };
+    const { recorded } = renderCases("/cases", {
       bulkClose: () =>
         jsonResponse({
           results: [
-            { caseId: "case_312", status: "CLOSED" },
-            { caseId: "case_311", status: "VERSION_CONFLICT" },
+            {
+              caseId: "case_312",
+              status: "CLOSED",
+              case: closedFrom(OPEN_CASES[0], 2),
+            },
+            {
+              caseId: "case_311",
+              status: "VERSION_CONFLICT",
+              case: conflict,
+            },
           ],
         }),
     });
@@ -2309,6 +2362,13 @@ describe("bulk close", () => {
     });
     expect(rowCheckbox(table, 312)).toHaveAttribute("aria-checked", "false");
     expect(rowCheckbox(table, 311)).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(caseRow(table, 312)).getByText("Accepted"),
+    ).toBeInTheDocument();
+    expect(
+      within(caseRow(table, 311)).getByText("Alice Analyst"),
+    ).toBeInTheDocument();
+    expect(caseDetailGets(recorded)).toHaveLength(0);
   });
 
   it("bulk closes with the version the assign returned", async () => {
@@ -2322,7 +2382,13 @@ describe("bulk close", () => {
         }),
       bulkClose: () =>
         jsonResponse({
-          results: [{ caseId: "case_311", status: "CLOSED" }],
+          results: [
+            {
+              caseId: "case_311",
+              status: "CLOSED",
+              case: closedFrom(OPEN_CASES[1], 3),
+            },
+          ],
         }),
     });
     const table = await screen.findByRole("table", {
@@ -2360,23 +2426,29 @@ describe("bulk close", () => {
 
   it("retries a conflicted case with its fresh version", async () => {
     let attempts = 0;
+    const current = { ...OPEN_CASES[1], version: 5 };
     const { recorded } = renderCases("/cases", {
       bulkClose: () => {
         attempts += 1;
         return jsonResponse({
           results: [
-            {
-              caseId: "case_311",
-              status: attempts === 1 ? "VERSION_CONFLICT" : "CLOSED",
-            },
+            attempts === 1
+              ? {
+                  caseId: "case_311",
+                  status: "VERSION_CONFLICT",
+                  case: {
+                    ...current,
+                    lastActivityAt: "2026-11-09T12:05:00Z",
+                  },
+                }
+              : {
+                  caseId: "case_311",
+                  status: "CLOSED",
+                  case: closedFrom(current, 6),
+                },
           ],
         });
       },
-      detail: () =>
-        jsonResponse({
-          ...caseDetail(OPEN_CASES[1]),
-          version: 5,
-        }),
     });
     const table = await screen.findByRole("table", {
       name: "Cases: Open, Mine",
@@ -2409,6 +2481,51 @@ describe("bulk close", () => {
     expect(
       await within(retryDialog).findByRole("status"),
     ).toHaveTextContent("1 closed, 0 not closed");
+    expect(caseDetailGets(recorded)).toHaveLength(0);
+  });
+
+  it("keeps a case without a returned summary selected and unchanged", async () => {
+    const { recorded, queryClient } = renderCases("/cases", {
+      bulkClose: () =>
+        jsonResponse({
+          results: [
+            { caseId: "case_311", status: "NOT_FOUND", case: null },
+          ],
+        }),
+    });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Impossible travel");
+    fireEvent.click(rowCheckbox(table, 311));
+
+    const dialog = await openBulkCloseDialog();
+    await fillBulkClosureFields(dialog);
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Close selected cases" }),
+    );
+
+    expect(
+      await within(dialog).findByRole("status"),
+    ).toHaveTextContent("0 closed, 1 not closed");
+    expect(
+      within(dialog).getByRole("list", { name: "Bulk close results" }),
+    ).toHaveTextContent("Not found");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+
+    await waitFor(() => {
+      expect(selectionToolbar()).toHaveTextContent("1 selected");
+    });
+    expect(rowCheckbox(table, 311)).toHaveAttribute("aria-checked", "true");
+    const row = caseRow(table, 311);
+    expect(within(row).getByText("Impossible travel")).toBeInTheDocument();
+    expect(within(row).queryByText("Accepted")).not.toBeInTheDocument();
+    expect(caseDetailGets(recorded)).toHaveLength(0);
+    const keys = invalidate.mock.calls.map(([filters]) => filters?.queryKey);
+    expect(keys).not.toContainEqual(["case", "case_311", "alerts"]);
+    expect(keys).not.toContainEqual(["case", "case_311", "timeline"]);
+    expect(keys).not.toContainEqual(["case", 311]);
   });
 
   it("keeps the form open with a message when the request fails", async () => {
@@ -2442,6 +2559,59 @@ describe("bulk close", () => {
     );
     expect(within(dialog).getByLabelText("Conclusion")).toHaveValue(
       "Pentest, SEC-41.",
+    );
+  });
+
+  it("keeps the inputs and shows the server's reason on a 400", async () => {
+    const { recorded } = renderCases("/cases", {
+      bulkClose: () =>
+        errorResponse(400, "VALIDATION_ERROR", "conclusion: too long"),
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+    fireEvent.click(rowCheckbox(table, 312));
+
+    const dialog = await openBulkCloseDialog();
+    await fillBulkClosureFields(dialog);
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Close selected cases" }),
+    );
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "The server refused this close: conclusion: too long",
+    );
+    expect(within(dialog).getByLabelText("Conclusion")).toHaveValue(
+      "Pentest, SEC-41.",
+    );
+    expect(
+      within(dialog).getByRole("radio", { name: "Accepted" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(dialog).getByRole("combobox", { name: "Closure reason" }),
+    ).toHaveTextContent("Authorized activity");
+    expect(bulkCloseRequests(recorded)).toHaveLength(1);
+  });
+
+  it("falls back to the generic 400 text when the message is empty", async () => {
+    renderCases("/cases", {
+      bulkClose: () => errorResponse(400, "VALIDATION_ERROR", ""),
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+    fireEvent.click(rowCheckbox(table, 312));
+
+    const dialog = await openBulkCloseDialog();
+    await fillBulkClosureFields(dialog);
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Close selected cases" }),
+    );
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "The server refused this close. Check the fields and try again.",
     );
   });
 });
@@ -2564,7 +2734,7 @@ describe("review fixes: row shortcuts and detail state", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("invalidates the alerts and timeline after a bulk close and refreshes the details", async () => {
+  it("invalidates alerts, timeline, and the detail after a bulk close", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -2575,29 +2745,18 @@ describe("review fixes: row shortcuts and detail state", () => {
         bulkClose: () =>
           jsonResponse({
             results: [
-              { caseId: "case_312", status: "CLOSED" },
-              { caseId: "case_311", status: "CLOSED" },
+              {
+                caseId: "case_312",
+                status: "CLOSED",
+                case: closedFrom(OPEN_CASES[0], 2),
+              },
+              {
+                caseId: "case_311",
+                status: "CLOSED",
+                case: closedFrom(OPEN_CASES[1], 2),
+              },
             ],
           }),
-        detail: (url) => {
-          const caseId = url.pathname.split("/").pop();
-          const found = OPEN_CASES.find((item) => item.id === caseId);
-          return found === undefined
-            ? jsonResponse(
-                {
-                  error: { code: "NOT_FOUND", message: "Not found", details: {} },
-                },
-                404,
-              )
-            : jsonResponse({
-                ...caseDetail(found),
-                status: "CLOSED",
-                outcome: "ACCEPTED",
-                closureReason: "AUTHORIZED_ACTIVITY",
-                closedAt: "2026-11-09T12:00:00Z",
-                version: 2,
-              });
-        },
       },
       queryClient,
     );
@@ -2615,8 +2774,8 @@ describe("review fixes: row shortcuts and detail state", () => {
     );
 
     expect(
-      await within(dialog).findByText("2 closed, 0 not closed"),
-    ).toBeInTheDocument();
+      await within(dialog).findByRole("status"),
+    ).toHaveTextContent("2 closed, 0 not closed");
     const keys = invalidate.mock.calls.map(
       ([filters]) => filters?.queryKey,
     );
@@ -2626,12 +2785,16 @@ describe("review fixes: row shortcuts and detail state", () => {
         ["case", "case_312", "timeline"],
         ["case", "case_311", "alerts"],
         ["case", "case_311", "timeline"],
+        ["case", 312],
+        ["case", 311],
       ]),
     );
-    expect(keys).not.toContainEqual(["case", 312]);
-    expect(keys).not.toContainEqual(["case", 311]);
-    expect(
-      queryClient.getQueryData<CaseDetail>(["case", 312])?.status,
-    ).toBe("CLOSED");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+    await waitFor(() => {
+      expect(
+        within(caseRow(table, 312)).getByText("Accepted"),
+      ).toBeInTheDocument();
+    });
   });
 });

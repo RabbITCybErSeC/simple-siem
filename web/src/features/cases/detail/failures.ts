@@ -9,6 +9,35 @@ export interface CaseFailureMessages {
   generic?: string;
 }
 
+const CLOSE_VALIDATION_PREFIX = "The server refused this close:";
+const CLOSE_VALIDATION_FALLBACK =
+  "The server refused this close. Check the fields and try again.";
+
+/**
+ * A close or bulk close the server refused with 400 VALIDATION_ERROR; the
+ * envelope's message names the field, so show it instead of the generic text.
+ * An empty message falls back to the wording the dialogs used before.
+ */
+export function closeValidationFailure(
+  error: unknown,
+): CaseActionFailure | null {
+  if (
+    !(error instanceof ApiError) ||
+    error.status !== 400 ||
+    error.code !== "VALIDATION_ERROR"
+  ) {
+    return null;
+  }
+  const reason = error.message.trim();
+  return {
+    message:
+      reason === ""
+        ? CLOSE_VALIDATION_FALLBACK
+        : `${CLOSE_VALIDATION_PREFIX} ${reason}`,
+    reload: false,
+  };
+}
+
 /** Shared API error mapping; each action supplies its own wording. */
 export function describeCaseFailure(
   error: unknown,

@@ -101,16 +101,25 @@ export function fetchLatestFirstPage(
   });
 }
 
-/** Counts rows whose case id is new or whose version moved forward. */
+/**
+ * Counts rows whose case id is new, or whose version or activity differs from
+ * the loaded row. System writes (new evidence, recurrence linking) move only
+ * `lastActivityAt`; analysts' writes move `version` too (contract D1). Both are
+ * compared for inequality, because a lower version is still a change.
+ */
 export function countNewOrUpdated(
   snapshot: CaseSummary[],
   latest: CaseSummary[],
 ): number {
-  const versions = new Map(snapshot.map((item) => [item.id, item.version]));
+  const loaded = new Map(snapshot.map((item) => [item.id, item]));
 
   return latest.filter((item) => {
-    const version = versions.get(item.id);
-    return version === undefined || item.version > version;
+    const previous = loaded.get(item.id);
+    return (
+      previous === undefined ||
+      item.version !== previous.version ||
+      item.lastActivityAt !== previous.lastActivityAt
+    );
   }).length;
 }
 

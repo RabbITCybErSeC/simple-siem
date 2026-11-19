@@ -10,9 +10,7 @@ import {
 test("palette opens without a CSP violation and locks scroll", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("Control+k");
 
@@ -23,9 +21,7 @@ test("palette opens without a CSP violation and locks scroll", async ({
 test("the skip link is the first tab stop and moves focus into main", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("Tab");
   const skipLink = page.getByRole("link", { name: "Skip to content" });
@@ -39,9 +35,7 @@ test("the skip link is the first tab stop and moves focus into main", async ({
 test("runs a theme command and returns focus to the skip link", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("Tab");
   const skipLink = page.getByRole("link", { name: "Skip to content" });
@@ -96,9 +90,7 @@ test("reopening the palette right after Go to Cases still navigates", async ({
 test("Keyboard shortcuts leaves focus inside the shortcuts dialog", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("Control+k");
   await page.keyboard.type("keyboard");
@@ -112,9 +104,7 @@ test("Keyboard shortcuts leaves focus inside the shortcuts dialog", async ({
 test("Escape closes the palette opened from the header and returns focus", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   const paletteButton = page.getByRole("button", {
     name: /Search or run a command/,
@@ -132,9 +122,7 @@ test("Escape closes the palette opened from the header and returns focus", async
 test("the shortcuts dialog traps Tab and closes with Escape", async ({
   page,
 }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.keyboard.press("?");
   const dialog = page.getByRole("dialog", { name: "Keyboard shortcuts" });
@@ -163,9 +151,7 @@ test("an unknown path shows the not-found page inside the shell", async ({
 });
 
 test("keeps the sidebar collapsed after a reload", async ({ page }) => {
-  await signIn(page);
-  await page.goto("/cases");
-  await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
+  await openCases(page);
 
   await page.getByRole("button", { name: "Collapse sidebar" }).click();
 

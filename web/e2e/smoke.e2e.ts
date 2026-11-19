@@ -1,7 +1,9 @@
+import type { Page } from "@playwright/test";
 import {
   APP_ORIGIN,
   BROWSER_HEADERS,
   expect,
+  injectFault,
   signIn,
   test,
 } from "./support/test.ts";
@@ -47,19 +49,85 @@ test("a case request without the session cookie is refused", async ({
   expect(status, "case response without a session").toBe(401);
 });
 
-// These two tests prove the fixture guard fails a test; the failure is the point.
-test.fail("an unknown API route fails the test", async ({ page }) => {
-  await page.goto("/");
-  await page.evaluate(async (headers) => {
-    await fetch("/api/v1/unknown", { headers });
-  }, BROWSER_HEADERS);
-});
+test.describe("the contract guard", () => {
+  const violations: {
+    name: string;
+    expected: string;
+    send: (page: Page) => Promise<void>;
+  }[] = [
+    {
+      name: "an undocumented route the server answers with 404",
+      expected: "GET /api/v1/unknown: undocumented route",
+      send: async (page) => {
+        const status = await page.evaluate(async (headers) => {
+          const response = await fetch("/api/v1/unknown", { headers });
+          return response.status;
+        }, BROWSER_HEADERS);
+        expect(status, "server status").toBe(404);
+      },
+    },
+    {
+      name: "a POST without the required header",
+      expected: "POST /api/v1/auth/logout: missing x-requested-with header",
+      send: async (page) => {
+        await signIn(page);
+        const status = await page.evaluate(async () => {
+          const response = await fetch("/api/v1/auth/logout", {
+            method: "POST",
+          });
+          return response.status;
+        });
+        expect(status, "server status").toBe(403);
+      },
+    },
+    {
+      name: "an unknown case query parameter",
+      expected: "GET /api/v1/cases: unknown query parameter bogus",
+      send: async (page) => {
+        await page.evaluate(async (headers) => {
+          await fetch("/api/v1/cases?bogus=1", { headers });
+        }, BROWSER_HEADERS);
+      },
+    },
+    {
+      name: "an unknown case detail query parameter",
+      expected: "GET /api/v1/cases/312: unknown query parameter bogus",
+      send: async (page) => {
+        await page.evaluate(async (headers) => {
+          await fetch("/api/v1/cases/312?bogus=1", { headers });
+        }, BROWSER_HEADERS);
+      },
+    },
+  ];
 
-test.fail("an API request without the required header fails the test", async ({
-  page,
-}) => {
-  await page.goto("/");
-  await page.evaluate(async () => {
-    await fetch("/api/v1/auth/logout", { method: "POST" });
+  test("records each documented violation", async ({ page, api }) => {
+    for (const { name, expected, send } of violations) {
+      await page.goto("/");
+      await send(page);
+      expect(api.violations, name).toContain(expected);
+      api.violations.splice(0);
+    }
+  });
+
+  test("injects one 500 and lets a concurrent request reach the server", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await signIn(page);
+    await injectFault(page, "GET", "/api/v1/cases/counts", {
+      status: 500,
+      body: { error: { code: "INTERNAL_ERROR", message: "Injected fault" } },
+    });
+
+    const statuses = await page.evaluate(async (headers) => {
+      const responses = await Promise.all([
+        fetch("/api/v1/cases/counts", { headers }),
+        fetch("/api/v1/cases/counts", { headers }),
+      ]);
+      return responses
+        .map((response) => response.status)
+        .sort((left, right) => left - right);
+    }, BROWSER_HEADERS);
+    expect(statuses, "injected and real status").toEqual([200, 500]);
   });
 });

@@ -4,6 +4,7 @@ import {
   BROWSER_HEADERS,
   expect,
   expectNoSideScroll,
+  injectFault,
   signIn,
   TEST_USERS,
   test,
@@ -197,16 +198,11 @@ test("signs out from the command palette", async ({ page }) => {
 
 test("keeps the shell and alerts when sign out fails", async ({ page }) => {
   await signIn(page);
-  // The real server cannot be made to fail logout, so this test stubs it.
-  await page.route("**/api/v1/auth/logout", (route) =>
-    route.fulfill({
-      status: 500,
-      contentType: "application/json",
-      body: JSON.stringify({
-        error: { code: "INTERNAL_ERROR", message: "Internal server error" },
-      }),
-    }),
-  );
+  // The real server cannot be made to fail logout, so this test injects a fault.
+  await injectFault(page, "POST", "/api/v1/auth/logout", {
+    status: 500,
+    body: { error: { code: "INTERNAL_ERROR", message: "Internal server error" } },
+  });
   await page.goto("/cases");
   const heading = page.getByRole("heading", { name: "Cases" });
   await expect(heading).toBeVisible();

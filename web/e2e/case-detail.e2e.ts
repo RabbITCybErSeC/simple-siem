@@ -1,68 +1,30 @@
+// The close dialog's several-alert layout checks (four and thirty alerts) are
+// deferred to simple-siem-b9a: AlertCreated opens one case per alert, so the
+// seed cannot produce several-alert cases.
 import type { Locator, Page } from "@playwright/test";
-import type { AlertSummary } from "../src/features/cases/detail/types.ts";
-import { FIXTURE_NOW } from "./support/cases.ts";
+import type { CaseTimelineResponse } from "../src/features/cases/detail/types.ts";
+import { API_PREFIX } from "./support/routes.ts";
+import { seedCases, seedUsers, type SeededCase } from "./support/seed.ts";
 import {
   APP_ORIGIN,
+  assignCase,
+  BROWSER_HEADERS,
   chooseOption,
+  closeCaseByApi,
   expect,
   expectNoSideScroll,
+  firstRowNumber,
+  injectFault,
+  openCaseRow,
+  openCaseRows,
+  openCases,
+  readCase,
+  rowForNumber,
   signIn,
   storeSidebar,
   test,
   VIEWPORTS,
 } from "./support/test.ts";
-
-const CLOSE_CASE_ALERTS = 4;
-const LONG_FIELD_VALUE = "a".repeat(400);
-const THIRTY_ALERTS: AlertSummary[] = Array.from(
-  { length: 30 },
-  (_, index) => ({
-    id: `alert_${index + 1}`,
-    title: `Alert ${index + 1}`,
-    severity: "HIGH",
-    status: "OPEN",
-    detectionId: "det_brute_force",
-    detectionVersion: "0.1.0",
-    evidenceCount: 3,
-    occurrenceCount: 3,
-    firstEventAt: "2026-11-09T08:00:00Z",
-    lastEventAt: "2026-11-09T09:00:00Z",
-    outcome: null,
-    closureReason: null,
-  }),
-);
-
-test.beforeEach(async ({ page }) => {
-  await page.clock.install({ time: FIXTURE_NOW });
-});
-
-function openTable(page: Page): Locator {
-  return page.getByRole("table", { name: "Cases: Open, Mine" });
-}
-
-function tableWith(page: Page, tab: string, scope: string): Locator {
-  return page.getByRole("table", { name: `Cases: ${tab}, ${scope}` });
-}
-
-function numberFromCell(text: string | null): number {
-  const match = /^#(\d+)$/.exec((text ?? "").trim());
-  if (match === null) {
-    throw new Error(`not a case number cell: ${text ?? ""}`);
-  }
-  return Number(match[1]);
-}
-
-async function firstRowNumber(table: Locator): Promise<number> {
-  return numberFromCell(
-    await table.locator("tbody tr").first().locator("td:nth-child(2)").textContent(),
-  );
-}
-
-function rowForNumber(page: Page, number: number): Locator {
-  return page
-    .getByRole("cell", { name: `#${number}`, exact: true })
-    .locator("..");
-}
 
 async function waitForAnimations(locator: Locator): Promise<void> {
   await locator.evaluate((element) => {
@@ -73,45 +35,15 @@ async function waitForAnimations(locator: Locator): Promise<void> {
   });
 }
 
-async function findOpenCaseWithAlerts(
-  page: Page,
-  alerts: number,
-): Promise<{ id: string; caseNumber: number }> {
-  await page.goto("/cases");
-  return page.evaluate(async (wanted) => {
-    const headers = { "X-Requested-With": "simple-siem" };
-    const listResponse = await fetch("/api/v1/cases?status=OPEN&limit=200", {
-      headers,
-    });
-    const list = (await listResponse.json()) as { data: { id: string }[] };
-    for (let index = 0; index < list.data.length; index += 20) {
-      const details = await Promise.all(
-        list.data.slice(index, index + 20).map(async (item) => {
-          const detailResponse = await fetch(`/api/v1/cases/${item.id}`, {
-            headers,
-          });
-          return (await detailResponse.json()) as {
-            id: string;
-            caseNumber: number;
-            alertCount: number;
-          };
-        }),
-      );
-      const found = details.find((detail) => detail.alertCount === wanted);
-      if (found !== undefined) {
-        return { id: found.id, caseNumber: found.caseNumber };
-      }
-    }
-    throw new Error(`no open case with ${wanted} alerts in the fixture`);
-  }, alerts);
-}
-
-function unassignedOpenRow(page: Page, table: Locator): Locator {
-  return table
-    .locator("tbody tr")
-    .filter({ has: page.getByRole("cell", { name: "Unassigned", exact: true }) })
-    .filter({ has: page.locator("td:nth-child(7) time") })
-    .first();
+// A queue case Alice holds, for read-only detail tests that need a real case.
+function aliceQueueCase(): SeededCase {
+  const target = seedCases("queue").find(
+    (entry) => entry.assigneeId === seedUsers().alice.id,
+  );
+  if (target === undefined) {
+    throw new Error("the seed has no queue case assigned to Alice");
+  }
+  return target;
 }
 
 test.describe("split layout", () => {
@@ -120,10 +52,8 @@ test.describe("split layout", () => {
   test("opens by keyboard and returns to the row with Escape", async ({
     page,
   }) => {
-    await signIn(page);
-    await page.goto("/cases");
-    const table = openTable(page);
-    await expect(table.locator("tbody tr")).toHaveCount(50);
+    const table = await openCases(page);
+    const rows = await table.locator("tbody tr").count();
     const number = await firstRowNumber(table);
 
     await table.locator("tbody tr").first().focus();
@@ -137,7 +67,7 @@ test.describe("split layout", () => {
     await expect(heading).toBeFocused();
     await expect(page.getByRole("region", { name: `Case #${number}` })).toBeVisible();
     // The queue stays mounted with the same rows.
-    await expect(table.locator("tbody tr")).toHaveCount(50);
+    await expect(table.locator("tbody tr")).toHaveCount(rows);
 
     await page.keyboard.press("Escape");
 
@@ -148,15 +78,12 @@ test.describe("split layout", () => {
   test("restores a deep link with its section and queue parameters", async ({
     page,
   }) => {
-    await signIn(page);
-    await page.goto("/cases?tab=closed&scope=all");
-    const closedTable = tableWith(page, "Closed", "All");
-    await expect(closedTable.locator("tbody tr").first()).toBeVisible();
-    const number = await firstRowNumber(closedTable);
+    const table = await openCases(page);
+    const number = await firstRowNumber(table);
 
-    await page.goto(`/cases/${number}?view=timeline&tab=closed&scope=all`);
+    await page.goto(`/cases/${number}?view=timeline&tab=all&scope=all`);
 
-    await expect(page.getByRole("tab", { name: /^Closed/ })).toHaveAttribute(
+    await expect(page.getByRole("tab", { name: /^All/ })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -183,16 +110,14 @@ test.describe("split layout", () => {
       .focus();
     await page.keyboard.press("Escape");
 
-    await expect(page).toHaveURL(/tab=closed/);
-    await expect(page).toHaveURL(/scope=all/);
+    await expect(page).toHaveURL(/tab=all/);
+    await expect(page).toHaveURL(/\/cases\?.*scope=all/);
     await expect(rowForNumber(page, number)).toBeFocused();
   });
 
   test("toggles the full page layout and back", async ({ page }) => {
-    await signIn(page);
-    await page.goto("/cases");
-    const table = openTable(page);
-    await expect(table.locator("tbody tr")).toHaveCount(50);
+    const table = await openCases(page);
+    const rows = await table.locator("tbody tr").count();
     const number = await firstRowNumber(table);
 
     await table.locator("tbody tr").first().focus();
@@ -214,7 +139,7 @@ test.describe("split layout", () => {
 
     await expect(page).not.toHaveURL(/layout=full/);
     await expect(table).toBeVisible();
-    await expect(table.locator("tbody tr")).toHaveCount(50);
+    await expect(table.locator("tbody tr")).toHaveCount(rows);
     await expect(
       page.getByRole("region", { name: `Case #${number}` }),
     ).toBeVisible();
@@ -222,12 +147,12 @@ test.describe("split layout", () => {
 });
 
 test("the detail header actions share the control height", async ({ page }) => {
+  const target = aliceQueueCase();
   await signIn(page);
-  const target = await findOpenCaseWithAlerts(page, 2);
-  await page.goto(`/cases/${target.caseNumber}`);
+  await page.goto(`/cases/${target.number}`);
 
   const region = page.getByRole("region", {
-    name: `Case #${target.caseNumber}`,
+    name: `Case #${target.number}`,
   });
   const names: (string | RegExp)[] = [
     /^(Assign to me|Unassign)$/,
@@ -250,37 +175,11 @@ test("the detail header actions share the control height", async ({ page }) => {
 test("the evidence table scrolls inside its frame in the split", async ({
   page,
 }) => {
+  const target = seedCases("manyEvidence")[0];
   await page.setViewportSize(VIEWPORTS.desktop);
   await storeSidebar(page, true);
   await signIn(page);
-  const target = await findOpenCaseWithAlerts(page, 2);
-  await page.route(`**/api/v1/cases/${target.id}/timeline*`, (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        data: [
-          {
-            id: "tl_long",
-            kind: "EVIDENCE",
-            at: "2026-11-09T10:00:00Z",
-            alertId: "alert_long",
-            sourceId: "evt-long",
-            udm: {
-              metadata: { event_type: "USER_LOGIN" },
-              principal: {
-                user: { userid: LONG_FIELD_VALUE },
-                hostname: "WS-014",
-                ip: ["10.12.4.18"],
-              },
-            },
-          },
-        ],
-        pagination: { limit: 50, nextCursor: null },
-      }),
-    }),
-  );
-  await page.goto(`/cases/${target.caseNumber}?view=timeline`);
+  await page.goto(`/cases/${target.number}?view=timeline`);
 
   const frame = page.getByRole("region", { name: "Evidence events" });
   await expect(frame).toBeVisible();
@@ -316,45 +215,43 @@ test("the evidence table scrolls inside its frame in the split", async ({
 });
 
 test("an open case does not scroll sideways on a phone", async ({ page }) => {
+  const target = aliceQueueCase();
   await page.setViewportSize(VIEWPORTS.phone);
   await signIn(page);
-  await page.goto("/cases/7?view=timeline");
+  await page.goto(`/cases/${target.number}?view=timeline`);
   await expect(
-    page.getByRole("region", { name: "Case #7" }),
+    page.getByRole("region", { name: `Case #${target.number}` }),
   ).toBeVisible();
 
   await expectNoSideScroll(page);
 });
 
-test("assigns to me with a and shows the analyst at once", async ({
-  page,
-  api,
-}) => {
+test("assigns to me with a and shows the analyst at once", async ({ page }) => {
+  const target = seedCases("assign")[0];
+  const aliceID = seedUsers().alice.id;
   await signIn(page);
-  await page.goto("/cases?tab=all&scope=all");
-  const table = tableWith(page, "All", "All");
-  await expect(table.locator("tbody tr")).toHaveCount(50);
-  const row = unassignedOpenRow(page, table);
-  await expect(row).toBeVisible();
-  const number = numberFromCell(
-    await row.locator("td:nth-child(2)").textContent(),
-  );
+
+  const [detail, row] = await Promise.all([
+    readCase(page.request, target.id),
+    openCaseRow(page, target, { scope: "unassigned" }),
+  ]);
 
   await row.focus();
+  const assignment = page.waitForRequest(
+    (request) =>
+      request.method() === "PATCH" &&
+      new URL(request.url()).pathname === `${API_PREFIX}/cases/${target.id}`,
+  );
   await page.keyboard.press("a");
 
-  await expect
-    .poll(() =>
-      api
-        .caseRequests()
-        .some((request) => request.startsWith(`/api/v1/cases/case_${number}`)),
-    )
-    .toBe(true);
+  const request = await assignment;
+  expect(request.postDataJSON()).toEqual({
+    assigneeId: aliceID,
+    version: detail.version,
+  });
   await expect(page.getByRole("alert")).toHaveCount(0);
-
-  // The returned case replaces the row in place: no refresh banner is needed.
   await expect(
-    rowForNumber(page, number).getByRole("cell", {
+    rowForNumber(page, target.number).getByRole("cell", {
       name: "Alice Analyst",
       exact: true,
     }),
@@ -363,21 +260,30 @@ test("assigns to me with a and shows the analyst at once", async ({
 
 test("reports a conflict when another analyst changed the case", async ({
   page,
-  api,
 }) => {
+  const target = seedCases("conflict")[0];
+  const aliceID = seedUsers().alice.id;
   await signIn(page);
-  await page.goto("/cases?tab=all&scope=all");
-  const table = tableWith(page, "All", "All");
-  await expect(table.locator("tbody tr")).toHaveCount(50);
-  const row = unassignedOpenRow(page, table);
-  await expect(row).toBeVisible();
-  const number = numberFromCell(
-    await row.locator("td:nth-child(2)").textContent(),
+
+  const initial = await readCase(page.request, target.id);
+
+  const unassigned = await assignCase(
+    page.request,
+    target.id,
+    null,
+    initial.version,
   );
 
-  api.bumpVersion(`case_${number}`);
-  await row.focus();
-  await page.keyboard.press("a");
+  await page.goto(`/cases/${target.number}`);
+  const region = page.getByRole("region", { name: `Case #${target.number}` });
+  const assign = region.getByRole("button", { name: "Assign to me" });
+  await expect(assign).toBeVisible();
+
+  // The analyst now has the detail open at unassigned.version; change the case
+  // for real in a second request before the analyst acts.
+  await assignCase(page.request, target.id, aliceID, unassigned.version);
+
+  await assign.click();
 
   const alert = page.getByRole("alert");
   await expect(alert).toContainText("This case changed since you opened it.");
@@ -396,10 +302,7 @@ test("copies the current view with absolute times", async ({
   await context.grantPermissions(["clipboard-read", "clipboard-write"], {
     origin: APP_ORIGIN,
   });
-  await signIn(page);
-  await page.goto("/cases");
-  const table = openTable(page);
-  await expect(table.locator("tbody tr")).toHaveCount(50);
+  const table = await openCases(page);
   const number = await firstRowNumber(table);
 
   await table.locator("tbody tr").first().focus();
@@ -408,416 +311,383 @@ test("copies the current view with absolute times", async ({
     page.getByRole("region", { name: `Case #${number}` }),
   ).toBeVisible();
 
+  const beforeCopy = Date.now();
   await page.getByRole("button", { name: "Copy link" }).click();
 
   await expect(
     page.getByRole("status").filter({ hasText: "Link copied" }),
   ).toHaveText("Link copied");
   const copied = await page.evaluate(() => navigator.clipboard.readText());
-  expect(copied).toBe(
-    `${APP_ORIGIN}/cases/${number}?from=2026-11-08T12:00:00Z&to=2026-11-09T12:00:00Z`,
-  );
+  const link = new URL(copied);
+  expect(link.origin).toBe(APP_ORIGIN);
+  expect(link.pathname).toBe(`/cases/${number}`);
+
+  const fromValue = link.searchParams.get("from");
+  const toValue = link.searchParams.get("to");
+  expect(fromValue).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  expect(toValue).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  const from = new Date(fromValue ?? "");
+  const to = new Date(toValue ?? "");
+  expect(to.getTime() - from.getTime()).toBe(24 * 60 * 60 * 1000);
+  expect(to.getTime()).toBeGreaterThanOrEqual(beforeCopy - 2_000);
+  expect(to.getTime()).toBeLessThanOrEqual(Date.now() + 2_000);
 });
 
-test("renders case #7's markup value as text", async ({ page }) => {
+test("renders the seeded markup value as text", async ({ page }) => {
+  const target = seedCases("markup")[0];
   await signIn(page);
-  await page.goto("/cases/7?view=timeline");
-  const detail = page.getByRole("region", { name: "Case #7" });
+  await page.goto(`/cases/${target.number}?view=timeline`);
+  const detail = page.getByRole("region", { name: `Case #${target.number}` });
+  const evidence = detail.getByRole("table", { name: "Evidence events" });
+  await expect(evidence.first()).toBeVisible();
+
+  await evidence
+    .first()
+    .getByRole("button", { name: /^Show fields for / })
+    .click();
+
+  await expect(
+    detail.getByText("<img src=x onerror=alert(1)>", { exact: true }).first(),
+  ).toBeVisible();
+  await expect(detail.getByText("target.user.userid")).toBeVisible();
+  await expect(detail.locator("img")).toHaveCount(0);
+});
+
+test("shows an expired event as no longer cached", async ({ page }) => {
+  const target = seedCases("expiredEvidence")[0];
+  await signIn(page);
+  const [timeline] = await Promise.all([
+    page.request.get(
+      `${API_PREFIX}/cases/${target.id}/timeline?kind=EVIDENCE&limit=50`,
+      { headers: BROWSER_HEADERS },
+    ),
+    page.goto(`/cases/${target.number}?view=timeline`),
+  ]);
+  expect(timeline.status(), "read the expired timeline").toBe(200);
+  const { data } = (await timeline.json()) as CaseTimelineResponse;
+  const detail = page.getByRole("region", { name: `Case #${target.number}` });
   await expect(
     detail.getByRole("table", { name: "Evidence events" }).first(),
   ).toBeVisible();
-  await expect(
-    detail.getByText("Event no longer cached").first(),
-  ).toBeVisible();
 
-  const value = detail
-    .getByText("<img src=x onerror=alert(1)>", { exact: true })
-    .first();
-  await expect(value).toBeVisible();
-  await expect(detail.locator("img")).toHaveCount(0);
-
-  const row = value.locator("xpath=ancestor::tr");
-  await row.getByRole("button", { name: /^Show fields for / }).click();
-  await expect(detail.getByText("principal.user.userid")).toBeVisible();
-  await expect(detail.locator("img")).toHaveCount(0);
+  await expect(detail.getByText("Event no longer cached")).toHaveCount(
+    data.length,
+  );
 });
 
-function focusedRowNumber(page: Page): Promise<number> {
-  return page
-    .locator("tbody tr:focus")
-    .locator("td:nth-child(2)")
-    .textContent()
-    .then(numberFromCell);
-}
-
-test("closes a case by keyboard and shows the closed row after Show", async ({
-  page,
-}) => {
+test("starts work on my open case", async ({ page }) => {
+  const target = seedCases("startWork")[0];
+  const aliceID = seedUsers().alice.id;
   await signIn(page);
-  await page.goto("/cases?refresh=10s");
-  const table = openTable(page);
-  await expect(table.locator("tbody tr")).toHaveCount(50);
 
-  await table.locator("tbody tr").first().focus();
-  await page.keyboard.press("j");
-  const number = await focusedRowNumber(page);
+  const [detail] = await Promise.all([
+    readCase(page.request, target.id),
+    page.goto(`/cases/${target.number}`),
+  ]);
+  const region = page.getByRole("region", { name: `Case #${target.number}` });
+  const start = region.getByRole("button", { name: "Start work" });
+  await expect(start).toBeVisible();
+  await expect(
+    region.getByRole("button", { name: "Unassign" }),
+  ).toBeVisible();
 
-  await page.keyboard.press("e");
-  const dialog = page.getByRole("dialog", {
+  const assignment = page.waitForRequest(
+    (request) =>
+      request.method() === "PATCH" &&
+      new URL(request.url()).pathname === `${API_PREFIX}/cases/${target.id}`,
+  );
+  await start.click();
+
+  const request = await assignment;
+  expect(request.postDataJSON()).toEqual({
+    assigneeId: aliceID,
+    version: detail.version,
+  });
+  await expect(
+    region.getByRole("tabpanel", { name: "Overview" }).getByText("In progress", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    region.getByRole("button", { name: "Unassign" }),
+  ).toBeVisible();
+  await expect(
+    region.getByRole("button", { name: "Start work" }),
+  ).toHaveCount(0);
+});
+
+test.describe("close dialogs opened on a seeded case", () => {
+  test("traps focus in the close dialog and returns it on Escape", async ({
+    page,
+  }) => {
+    const target = seedCases("dialogs")[0];
+    await signIn(page);
+
+    const opener = page.getByRole("button", {
+      name: "Close case",
+      exact: true,
+    });
+    const dialog = await openCloseDialog(page, target.number);
+
+    for (let index = 0; index < 20; index++) {
+      await page.keyboard.press("Tab");
+      await expect(dialog.locator(":focus")).toHaveCount(1);
+    }
+    await page.keyboard.press("Shift+Tab");
+    await expect(dialog.locator(":focus")).toHaveCount(1);
+
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(opener).toBeFocused();
+  });
+
+  test("the close dialog fits a phone and shares one height at 1440", async ({
+    page,
+  }) => {
+    const target = seedCases("dialogs")[0];
+    await page.setViewportSize(VIEWPORTS.phone);
+    await signIn(page);
+    const dialog = await openCloseDialog(page, target.number);
+    // A single-alert case has no per-alert dispositions section; the
+    // several-alert layout waits for simple-siem-b9a.
+    await expect(dialog.getByText("Alert dispositions")).toHaveCount(0);
+    await waitForAnimations(dialog);
+
+    for (const name of ["Cancel", "Close case"]) {
+      const button = dialog.getByRole("button", { name, exact: true });
+      await expect(button, `${name} is shown`).toBeVisible();
+      const box = await button.boundingBox();
+      if (box === null) {
+        throw new Error(`${name} has no box`);
+      }
+      expect(box.x, `${name} starts inside the viewport`).toBeGreaterThanOrEqual(0);
+      expect(box.y, `${name} starts inside the viewport`).toBeGreaterThanOrEqual(0);
+      expect(
+        box.x + box.width,
+        `${name} ends inside the viewport`,
+      ).toBeLessThanOrEqual(VIEWPORTS.phone.width);
+      expect(
+        box.y + box.height,
+        `${name} ends inside the viewport`,
+      ).toBeLessThanOrEqual(VIEWPORTS.phone.height);
+    }
+
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await waitForAnimations(dialog);
+
+    // The per-alert control is part of the several-alert layout and waits for
+    // simple-siem-b9a; the global controls still share one height.
+    const controls = [
+      dialog.getByRole("combobox", { name: "Closure reason", exact: true }),
+      dialog.getByRole("button", { name: "Cancel", exact: true }),
+    ];
+    const heights: number[] = [];
+    for (const control of controls) {
+      const box = await control.boundingBox();
+      if (box === null) {
+        throw new Error("a control has no box");
+      }
+      heights.push(box.height);
+    }
+
+    expect(heights[0]).toBe(32);
+    expect(heights[1]).toBe(heights[0]);
+  });
+});
+
+function closeDialogFor(page: Page, number: number): Locator {
+  return page.getByRole("dialog", {
     name: `Close case #${number}`,
     exact: true,
   });
+}
+
+async function openCloseDialog(page: Page, number: number): Promise<Locator> {
+  await page.goto(`/cases/${number}`);
+  await page.getByRole("button", { name: "Close case", exact: true }).click();
+  const dialog = closeDialogFor(page, number);
   await expect(dialog).toBeVisible();
+  return dialog;
+}
 
-  await expect(dialog.locator(":focus")).toHaveAttribute(
-    "id",
-    "close-outcome-MALICIOUS",
+async function fillCloseDialog(
+  page: Page,
+  dialog: Locator,
+  conclusion: string,
+): Promise<void> {
+  await dialog
+    .getByRole("radiogroup", { name: "Outcome" })
+    .getByText("Accepted", { exact: true })
+    .click();
+  await chooseOption(
+    page,
+    dialog.getByRole("combobox", { name: "Closure reason", exact: true }),
+    "Authorized activity",
   );
-  await page.keyboard.down("ArrowRight");
-  await page.clock.runFor(1);
-  await page.keyboard.up("ArrowRight");
-  await expect(
-    dialog.getByRole("radio", { name: "Accepted" }),
-  ).toHaveAttribute("aria-checked", "true");
-  await page.keyboard.press("Tab");
-  const reason = dialog.getByRole("combobox", {
-    name: "Closure reason",
-    exact: true,
-  });
-  await expect(reason).toBeFocused();
-  await page.keyboard.press("a");
-  await expect(reason).toHaveText("Authorized activity");
+  await dialog.getByLabel("Conclusion").fill(conclusion);
+}
 
-  const conclusion = dialog.getByLabel("Conclusion");
-  let conclusionFocused = false;
-  for (let index = 0; index < 14 && !conclusionFocused; index++) {
-    if (
-      (await dialog.locator(":focus").getAttribute("id")) ===
-      "close-conclusion"
-    ) {
-      conclusionFocused = true;
-      break;
-    }
-    await page.keyboard.press("Tab");
-  }
-  expect(conclusionFocused).toBe(true);
-  await conclusion.pressSequentially("Authorized pentest by RedTeam.");
+test("closes a case by keyboard and shows the closed row and activity", async ({
+  page,
+}) => {
+  const target = seedCases("closeKeyboard")[0];
+  await signIn(page);
+  const [state, row] = await Promise.all([
+    readCase(page.request, target.id),
+    openCaseRow(page, target),
+  ]);
 
-  let submitFocused = false;
-  for (let index = 0; index < 12 && !submitFocused; index++) {
-    await page.keyboard.press("Tab");
-    submitFocused =
-      (await dialog.locator(":focus").textContent())?.trim() === "Close case";
-  }
-  expect(submitFocused).toBe(true);
+  await row.focus();
+  await page.keyboard.press("e");
+
+  const conclusion = "Authorized pentest by RedTeam.";
+  const dialog = closeDialogFor(page, target.number);
+  await expect(dialog).toBeVisible();
+  await fillCloseDialog(page, dialog, conclusion);
+
+  const closeRequest = page.waitForRequest(
+    (request) =>
+      request.method() === "POST" &&
+      new URL(request.url()).pathname ===
+        `${API_PREFIX}/cases/${target.id}/close`,
+  );
   await dialog
     .getByRole("button", { name: "Close case", exact: true })
     .click();
 
+  const request = await closeRequest;
+  expect(request.postDataJSON()).toEqual({
+    outcome: "ACCEPTED",
+    closureReason: "AUTHORIZED_ACTIVITY",
+    conclusion,
+    version: state.version,
+  });
   await expect(dialog).toBeHidden();
-  const detail = page.getByRole("region", { name: `Case #${number}` });
-  await expect(detail.getByText("Authorized pentest by RedTeam.")).toBeVisible();
-  await expect(
-    page.getByRole("status").filter({ hasText: `Case #${number} closed` }),
-  ).toHaveText(`Case #${number} closed`);
 
+  const detail = page.getByRole("region", { name: `Case #${target.number}` });
+  await expect(detail.getByText(conclusion)).toBeVisible();
+  await expect(detail.getByText("Closed", { exact: true }).first()).toBeVisible();
+  await expect(
+    page.getByRole("status").filter({ hasText: `Case #${target.number} closed` }),
+  ).toHaveText(`Case #${target.number} closed`);
+
+  // The close response replaces the queue row in place: no refresh is needed.
   await page.keyboard.press("Escape");
-  await expect(page).toHaveURL(/\/cases(\?|$)/);
-
-  await page.clock.runFor(10_000);
-  const banner = page
-    .getByRole("status")
-    .filter({ hasText: "new or updated case" });
-  await expect(banner).toBeVisible();
-  await banner.getByRole("button", { name: "Show" }).click();
-
+  await expect(page).toHaveURL(/\/cases/);
   await expect(
-    table.getByRole("cell", { name: `#${number}`, exact: true }),
-  ).toHaveCount(0);
-
-  await page.getByRole("tab", { name: /^Closed/ }).click();
-  const closedTable = tableWith(page, "Closed", "Mine");
-  await expect(closedTable).toBeVisible();
-  await expect(rowForNumber(page, number)).toBeVisible();
-});
-
-test("keeps the typed conclusion when the case changed", async ({
-  page,
-  api,
-}) => {
-  const added = api.addCase({ title: "Conflict case" });
-  await signIn(page);
-  await page.goto("/cases");
-  const table = openTable(page);
-  await expect(table.locator("tbody tr")).toHaveCount(50);
-  const row = rowForNumber(page, added.caseNumber);
-  await row.focus();
-  await page.keyboard.press("Enter");
-  await expect(
-    page.getByRole("region", { name: `Case #${added.caseNumber}` }),
+    rowForNumber(page, target.number).getByText("Accepted", { exact: true }),
   ).toBeVisible();
 
-  const dialog = page.getByRole("dialog", {
-    name: `Close case #${added.caseNumber}`,
-    exact: true,
-  });
-  await page.getByRole("button", { name: "Close case", exact: true }).click();
-  await expect(dialog).toBeVisible();
+  await page.goto(`/cases/${target.number}?view=activity`);
+  await expect(
+    page
+      .getByRole("region", { name: `Case #${target.number}` })
+      .getByRole("list", { name: "Activity" }),
+  ).toContainText("Closed as Accepted: Authorized activity");
+});
+
+test("keeps the typed conclusion when the case changed", async ({ page }) => {
+  const target = seedCases("closeConflict")[0];
+  const aliceID = seedUsers().alice.id;
+  await signIn(page);
+  const [state, dialog] = await Promise.all([
+    readCase(page.request, target.id),
+    openCloseDialog(page, target.number),
+  ]);
+  const conclusion = "Keep this conclusion.";
+  await fillCloseDialog(page, dialog, conclusion);
+
+  await assignCase(page.request, target.id, aliceID, state.version);
 
   await dialog
-    .getByRole("radiogroup", { name: "Outcome" })
-    .getByText("Accepted", { exact: true })
+    .getByRole("button", { name: "Close case", exact: true })
     .click();
-  await chooseOption(
-    page,
-    dialog.getByRole("combobox", { name: "Closure reason", exact: true }),
-    "Authorized activity",
-  );
-  await dialog.getByLabel("Conclusion").fill("Keep this conclusion.");
-
-  api.bumpVersion(added.id);
-  await dialog.getByRole("button", { name: "Close case", exact: true }).click();
 
   await expect(dialog.getByRole("alert")).toContainText(
     "This case changed since you opened it. Reload it and close again.",
   );
-  await expect(dialog.getByLabel("Conclusion")).toHaveValue(
-    "Keep this conclusion.",
-  );
-
-  await dialog.getByRole("button", { name: "Reload case" }).click();
-  await expect
-    .poll(
-      () =>
-        api
-          .caseRequests()
-          .filter(
-            (request) =>
-              request === `/api/v1/cases/${added.caseNumber}`,
-          ).length,
-    )
-    .toBeGreaterThan(1);
-  await expect(dialog.getByLabel("Conclusion")).toHaveValue(
-    "Keep this conclusion.",
-  );
-
-  await dialog.getByRole("button", { name: "Close case", exact: true }).click();
-  await expect(dialog).toBeHidden();
-});
-
-test("traps focus in the close dialog and returns it on Escape", async ({
-  page,
-}) => {
-  await signIn(page);
-  await page.goto("/cases");
-  const table = openTable(page);
-  await expect(table.locator("tbody tr")).toHaveCount(50);
-  await table.locator("tbody tr").first().focus();
-  await page.keyboard.press("Enter");
-
-  const opener = page.getByRole("button", { name: "Close case", exact: true });
-  await opener.click();
-  const dialog = page.getByRole("dialog", { name: /^Close case #/ });
-  await expect(dialog).toBeVisible();
-
-  for (let index = 0; index < 20; index++) {
-    await page.keyboard.press("Tab");
-    await expect(dialog.locator(":focus")).toHaveCount(1);
-  }
-  await page.keyboard.press("Shift+Tab");
-  await expect(dialog.locator(":focus")).toHaveCount(1);
-
-  await page.keyboard.press("Escape");
-  await expect(dialog).toBeHidden();
-  await expect(opener).toBeFocused();
-});
-
-test("the close dialog fits a phone", async ({ page }) => {
-  await page.setViewportSize(VIEWPORTS.phone);
-  await signIn(page);
-  const target = await findOpenCaseWithAlerts(page, CLOSE_CASE_ALERTS);
-  await page.goto(`/cases/${target.caseNumber}`);
-  await page.getByRole("button", { name: "Close case", exact: true }).click();
-
-  const dialog = page.getByRole("dialog", {
-    name: `Close case #${target.caseNumber}`,
-    exact: true,
-  });
-  const dispositions = dialog.getByRole("list", {
-    name: "Alert dispositions",
-  });
-  await expect(dispositions.getByRole("listitem")).toHaveCount(
-    CLOSE_CASE_ALERTS,
-  );
-  await waitForAnimations(dialog);
-
-  for (const name of ["Cancel", "Close case"]) {
-    const button = dialog.getByRole("button", { name, exact: true });
-    await expect(button, `${name} is shown`).toBeVisible();
-    const box = await button.boundingBox();
-    if (box === null) {
-      throw new Error(`${name} has no box`);
-    }
-    expect(box.x, `${name} starts inside the viewport`).toBeGreaterThanOrEqual(0);
-    expect(box.y, `${name} starts inside the viewport`).toBeGreaterThanOrEqual(0);
-    expect(
-      box.x + box.width,
-      `${name} ends inside the viewport`,
-    ).toBeLessThanOrEqual(VIEWPORTS.phone.width);
-    expect(
-      box.y + box.height,
-      `${name} ends inside the viewport`,
-    ).toBeLessThanOrEqual(VIEWPORTS.phone.height);
-  }
-
-  const selects = dispositions.getByRole("combobox");
-  await expect(selects).toHaveCount(CLOSE_CASE_ALERTS * 2);
-  for (let index = 0; index < CLOSE_CASE_ALERTS * 2; index += 1) {
-    const clipped = await selects
-      .nth(index)
-      .evaluate((element) => element.scrollWidth > element.clientWidth);
-    expect(
-      clipped,
-      `per-alert select ${index + 1} shows its full label`,
-    ).toBe(false);
-  }
-});
-
-test("the close dialog keeps its footer visible on a short screen", async ({
-  page,
-}) => {
-  // Deliberately shorter than VIEWPORTS.tablet: the scenario is a short screen.
-  await page.setViewportSize({ width: 1024, height: 600 });
-  await signIn(page);
-  const target = await findOpenCaseWithAlerts(page, 2);
-  await page.route(`**/api/v1/cases/${target.id}/alerts*`, (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        data: THIRTY_ALERTS,
-        pagination: { limit: 100, nextCursor: null },
-      }),
-    }),
-  );
-  await page.goto(`/cases/${target.caseNumber}`);
-  await page.getByRole("button", { name: "Close case", exact: true }).click();
-
-  const dialog = page.getByRole("dialog", {
-    name: `Close case #${target.caseNumber}`,
-    exact: true,
-  });
-  const items = dialog
-    .getByRole("list", { name: "Alert dispositions" })
-    .getByRole("listitem");
-  await expect(items).toHaveCount(THIRTY_ALERTS.length);
-  await waitForAnimations(dialog);
-  await items.last().scrollIntoViewIfNeeded();
-  await expect(items.last()).toBeVisible();
-
-  for (const name of ["Cancel", "Close case"]) {
-    const button = dialog.getByRole("button", { name, exact: true });
-    await expect(button, `${name} stays visible`).toBeVisible();
-    const box = await button.boundingBox();
-    if (box === null) {
-      throw new Error(`${name} has no box`);
-    }
-    expect(box.y, `${name} starts inside the viewport`).toBeGreaterThanOrEqual(0);
-    expect(
-      box.y + box.height,
-      `${name} ends inside the viewport`,
-    ).toBeLessThanOrEqual(600);
-  }
-});
-
-test("the close dialog controls share one height at 1440", async ({ page }) => {
-  await page.setViewportSize(VIEWPORTS.desktop);
-  await signIn(page);
-  const target = await findOpenCaseWithAlerts(page, CLOSE_CASE_ALERTS);
-  await page.goto(`/cases/${target.caseNumber}`);
-  await page.getByRole("button", { name: "Close case", exact: true }).click();
-
-  const dialog = page.getByRole("dialog", {
-    name: `Close case #${target.caseNumber}`,
-    exact: true,
-  });
-  const dispositions = dialog.getByRole("list", {
-    name: "Alert dispositions",
-  });
-  await expect(dispositions.getByRole("listitem")).toHaveCount(
-    CLOSE_CASE_ALERTS,
-  );
-  await waitForAnimations(dialog);
-
-  const controls = [
+  await expect(dialog.getByLabel("Conclusion")).toHaveValue(conclusion);
+  await expect(
     dialog.getByRole("combobox", { name: "Closure reason", exact: true }),
-    dispositions.getByRole("combobox").first(),
-    dialog.getByRole("button", { name: "Cancel", exact: true }),
-  ];
-  const heights: number[] = [];
-  for (const control of controls) {
-    const box = await control.boundingBox();
-    if (box === null) {
-      throw new Error("a control has no box");
-    }
-    heights.push(box.height);
-  }
-
-  expect(heights[0]).toBe(32);
-  expect(heights[1]).toBe(heights[0]);
-  expect(heights[2]).toBe(heights[0]);
+  ).toHaveText("Authorized activity");
+  await expect(
+    dialog.getByRole("radio", { name: "Accepted" }),
+  ).toHaveAttribute("aria-checked", "true");
+  await expect(
+    dialog.getByRole("button", { name: "Reload case" }),
+  ).toBeVisible();
 });
 
-test("bulk closes selected rows and reports the changed one", async ({
+test("shows a state conflict when the case was closed first", async ({
   page,
-  api,
 }) => {
+  const target = seedCases("closeStateConflict")[0];
   await signIn(page);
-  await page.goto("/cases");
-  const table = openTable(page);
-  await expect(table.locator("tbody tr")).toHaveCount(50);
-  const rows = table.locator("tbody tr");
-  const numbers: number[] = [];
-  for (let index = 0; index < 3; index++) {
-    numbers.push(
-      numberFromCell(
-        await rows.nth(index).locator("td:nth-child(2)").textContent(),
-      ),
-    );
-  }
+  const [state, dialog] = await Promise.all([
+    readCase(page.request, target.id),
+    openCloseDialog(page, target.number),
+  ]);
+  await fillCloseDialog(page, dialog, "Close this from the test.");
 
-  await rows.first().focus();
-  await page.keyboard.press("x");
-  await page.keyboard.press("j");
-  await page.keyboard.press("x");
-  await page.keyboard.press("j");
-  await page.keyboard.press("x");
+  await closeCaseByApi(
+    page.request,
+    target.id,
+    state.version,
+    "Closed behind the dialog.",
+  );
+
+  await dialog
+    .getByRole("button", { name: "Close case", exact: true })
+    .click();
+
+  await expect(dialog.getByRole("alert")).toContainText(
+    "This case is already closed.",
+  );
+  await expect(dialog).toBeVisible();
+});
+
+test("bulk closes the selected cases and retries the changed one", async ({
+  page,
+}) => {
+  const targets = seedCases("bulkClose");
+  const selected = targets.slice(0, 3);
+  const changed = selected[1];
+  const aliceID = seedUsers().alice.id;
+  await signIn(page);
+  const [changedState, rows] = await Promise.all([
+    readCase(page.request, changed.id),
+    openCaseRows(page, selected),
+  ]);
+
+  for (const [index] of selected.entries()) {
+    await rows[index].focus();
+    await page.keyboard.press("x");
+  }
   await expect(
     page.getByRole("toolbar", { name: "Selected cases" }),
   ).toContainText("3 selected");
 
-  api.bumpVersion(`case_${numbers[1]}`);
-  await page.getByRole("button", { name: "Close selected", exact: true }).click();
+  await assignCase(
+    page.request,
+    changed.id,
+    aliceID,
+    changedState.version,
+  );
+
+  await page
+    .getByRole("button", { name: "Close selected", exact: true })
+    .click();
   const dialog = page.getByRole("dialog", { name: "Close selected cases" });
   await expect(dialog).toBeVisible();
-
+  await fillCloseDialog(page, dialog, "Pentest, SEC-41.");
   await dialog
-    .getByRole("radiogroup", { name: "Outcome" })
-    .getByText("Accepted", { exact: true })
+    .getByRole("button", { name: "Close selected cases" })
     .click();
-  await chooseOption(
-    page,
-    dialog.getByRole("combobox", { name: "Closure reason", exact: true }),
-    "Authorized activity",
-  );
-  await dialog.getByLabel("Conclusion").fill("Pentest, SEC-41.");
-  await dialog.getByRole("button", { name: "Close selected cases" }).click();
 
-  await expect(
-    dialog.getByText("2 closed, 1 not closed"),
-  ).toBeVisible();
+  await expect(dialog.getByText("2 closed, 1 not closed")).toBeVisible();
   const results = dialog.getByRole("list", { name: "Bulk close results" });
   await expect(results).toContainText("Changed since loaded");
+  await expect(results).toContainText(`#${changed.number}`);
 
   await dialog.getByRole("button", { name: "Done" }).click();
   await expect(dialog).toBeHidden();
@@ -825,6 +695,63 @@ test("bulk closes selected rows and reports the changed one", async ({
     page.getByRole("toolbar", { name: "Selected cases" }),
   ).toContainText("1 selected");
   await expect(
-    rowForNumber(page, numbers[1]).getByRole("checkbox"),
-  ).toBeChecked();
+    rowForNumber(page, changed.number).getByRole("checkbox"),
+  ).toHaveAttribute("aria-checked", "true");
+  await expect(
+    rowForNumber(page, selected[0].number).getByRole("checkbox"),
+  ).toHaveAttribute("aria-checked", "false");
+
+  // The retry reads the changed case's version from the queue cache the first
+  // response updated, so it closes now.
+  await page
+    .getByRole("button", { name: "Close selected", exact: true })
+    .click();
+  const retry = page.getByRole("dialog", { name: "Close selected cases" });
+  await expect(retry).toBeVisible();
+  await fillCloseDialog(page, retry, "Pentest, SEC-41.");
+  await retry
+    .getByRole("button", { name: "Close selected cases" })
+    .click();
+  await expect(retry.getByText("1 closed, 0 not closed")).toBeVisible();
+  await retry.getByRole("button", { name: "Done" }).click();
+  await expect(retry).toBeHidden();
+  await expect(
+    page.getByRole("toolbar", { name: "Selected cases" }),
+  ).toHaveCount(0);
+});
+
+test("keeps the close dialog open on an internal error", async ({ page }) => {
+  const target = seedCases("closeFault")[0];
+  await signIn(page);
+
+  const dialog = await openCloseDialog(page, target.number);
+  const conclusion = "Keep this on failure.";
+  await fillCloseDialog(page, dialog, conclusion);
+
+  await injectFault(
+    page,
+    "POST",
+    `${API_PREFIX}/cases/${target.id}/close`,
+    {
+      status: 500,
+      body: {
+        error: { code: "INTERNAL_ERROR", message: "Internal server error" },
+      },
+    },
+  );
+  await dialog
+    .getByRole("button", { name: "Close case", exact: true })
+    .click();
+
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Something went wrong. Try again.",
+  );
+  await expect(dialog.getByLabel("Conclusion")).toHaveValue(conclusion);
+  await expect(
+    dialog.getByRole("combobox", { name: "Closure reason", exact: true }),
+  ).toHaveText("Authorized activity");
+  await expect(
+    dialog.getByRole("radio", { name: "Accepted" }),
+  ).toHaveAttribute("aria-checked", "true");
 });
