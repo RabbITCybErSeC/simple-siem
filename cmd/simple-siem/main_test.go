@@ -29,6 +29,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
 	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher"
 	"github.com/RabbITCybErSeC/simple-siem/internal/pipeline"
+	"github.com/RabbITCybErSeC/simple-siem/internal/scheduler"
 	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"github.com/RabbITCybErSeC/simple-siem/internal/version"
 	"gorm.io/gorm"
@@ -1073,6 +1074,9 @@ func TestExampleConfigLoads(t *testing.T) {
 		t.Fatalf("fetchers = %#v, want elastic-dev", files.Fetchers)
 	}
 	pipeline := files.Pipelines[0]
+	if every := time.Duration(pipeline.Schedule.Every); every != 5*time.Minute {
+		t.Errorf("schedule.every = %s, want 5m", every)
+	}
 	if len(pipeline.Fetchers) != 1 || pipeline.Fetchers[0].Ref != "elastic-dev" {
 		t.Errorf("fetcher steps = %#v, want one on elastic-dev", pipeline.Fetchers)
 	}
@@ -1458,6 +1462,76 @@ func TestServeHTTPTimeoutCutsOffRequest(t *testing.T) {
 	}
 }
 
+func TestServeHTTPShutsDownBackgroundServices(t *testing.T) {
+	server, address := newTestServer(t, http.NotFoundHandler())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var firstCalls, secondCalls atomic.Int32
+	services := []backgroundService{
+		{name: "first", shutdown: func(context.Context) error {
+			firstCalls.Add(1)
+			return nil
+		}},
+		{name: "second", shutdown: func(context.Context) error {
+			secondCalls.Add(1)
+			return nil
+		}},
+	}
+	exitCode := make(chan int, 1)
+	go func() { exitCode <- serveHTTP(ctx, server, services, 5*time.Second) }()
+	waitForListener(t, address)
+	cancel()
+
+	select {
+	case status := <-exitCode:
+		if status != 0 {
+			t.Errorf("serveHTTP() status = %d, want 0", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveHTTP did not return after the context was cancelled")
+	}
+	if got := firstCalls.Load(); got != 1 {
+		t.Errorf("first service shutdown calls = %d, want 1", got)
+	}
+	if got := secondCalls.Load(); got != 1 {
+		t.Errorf("second service shutdown calls = %d, want 1", got)
+	}
+}
+
+func TestServeHTTPFailsWhenABackgroundServiceFails(t *testing.T) {
+	server, address := newTestServer(t, http.NotFoundHandler())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var healthyCalls atomic.Int32
+	services := []backgroundService{
+		{name: "failing", shutdown: func(context.Context) error {
+			return errors.New("service failed")
+		}},
+		{name: "healthy", shutdown: func(context.Context) error {
+			healthyCalls.Add(1)
+			return nil
+		}},
+	}
+	exitCode := make(chan int, 1)
+	go func() { exitCode <- serveHTTP(ctx, server, services, 5*time.Second) }()
+	waitForListener(t, address)
+	cancel()
+
+	select {
+	case status := <-exitCode:
+		if status != 1 {
+			t.Errorf("serveHTTP() status = %d, want 1", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveHTTP did not return after the context was cancelled")
+	}
+	if got := healthyCalls.Load(); got != 1 {
+		t.Errorf("healthy service shutdown calls = %d, want 1", got)
+	}
+}
+
 func TestAdminCreateFromStdin(t *testing.T) {
 	database, getenv := newAdminTestDatabase(t)
 
@@ -1785,6 +1859,13 @@ func TestRunServeWithoutConfigDirListsNoPipelines(t *testing.T) {
 	}()
 	waitForListener(t, address)
 
+	// Without --config-dir the loop still runs and holds the replica lock, so
+	// another connection cannot take it.
+	waitForReplicaLock(t, database, true)
+	if !replicaLockHeld(t, database) {
+		t.Error("another connection took the scheduler replica lock while serve runs")
+	}
+
 	login, err := http.Post("http://"+address+"/api/v1/auth/login", "application/json",
 		strings.NewReader(fmt.Sprintf(`{"email":%q,"password":%q}`, "admin@example.com", cliTestPassword)))
 	if err != nil {
@@ -1829,6 +1910,62 @@ func TestRunServeWithoutConfigDirListsNoPipelines(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not stop after the context was cancelled")
 	}
+
+	waitForReplicaLock(t, database, false)
+	if replicaLockHeld(t, database) {
+		t.Error("serve did not release the scheduler replica lock")
+	}
+}
+
+// waitForReplicaLock polls until the scheduler replica lock is held or free.
+// It watches pg_locks instead of trying the lock, so it cannot steal the
+// loop's next tick.
+func waitForReplicaLock(t *testing.T, testDatabase *gorm.DB, wantHeld bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var held bool
+		mustScan(t, testDatabase, &held,
+			"SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted)")
+		if held == wantHeld {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scheduler replica lock held = %t, want %t", held, wantHeld)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// replicaLockHeld reports whether a loop holds the scheduler replica lock. It
+// releases the lock before returning when it can take it.
+func replicaLockHeld(t *testing.T, testDatabase *gorm.DB) bool {
+	t.Helper()
+	ctx := context.Background()
+	sqlDatabase, err := testDatabase.DB()
+	if err != nil {
+		t.Fatalf("connection pool: %v", err)
+	}
+	connection, err := sqlDatabase.Conn(ctx)
+	if err != nil {
+		t.Fatalf("reserve a connection: %v", err)
+	}
+	defer func() { _ = connection.Close() }()
+
+	var acquired bool
+	if err := connection.QueryRowContext(ctx,
+		"SELECT pg_try_advisory_lock(hashtextextended('scheduler:interval', 0))").Scan(&acquired); err != nil {
+		t.Fatalf("try the scheduler replica lock: %v", err)
+	}
+	if !acquired {
+		return true
+	}
+	var released bool
+	if err := connection.QueryRowContext(ctx,
+		"SELECT pg_advisory_unlock(hashtextextended('scheduler:interval', 0))").Scan(&released); err != nil {
+		t.Fatalf("release the scheduler replica lock: %v", err)
+	}
+	return false
 }
 
 func TestRunServeRefusesInvalidConfigDir(t *testing.T) {
@@ -1878,7 +2015,10 @@ func (fake *blockingServeFetcher) Fetch(ctx context.Context, _ fetcher.FetchRequ
 	}, ctx.Err()
 }
 
-func TestServeHTTPShutsDownManualRun(t *testing.T) {
+// newBlockingPipeline builds a migrated database with one pipeline scheduled
+// every five minutes whose fetcher blocks until the run is canceled.
+func newBlockingPipeline(t *testing.T) (*gorm.DB, config.Files, *pipeline.Runner, *blockingServeFetcher) {
+	t.Helper()
 	db := databasetest.New(t)
 	directory := t.TempDir()
 	mappingPath := filepath.Join(directory, "mappings", "auth.yaml")
@@ -1919,6 +2059,7 @@ func TestServeHTTPShutsDownManualRun(t *testing.T) {
 			ID:      "auth-events",
 			Version: "0.1.0",
 			Schedule: config.Schedule{
+				Every:       config.Duration(5 * time.Minute),
 				Timeout:     config.Duration(10 * time.Second),
 				IngestDelay: config.Duration(time.Minute),
 				Overlap:     config.Duration(time.Minute),
@@ -1949,7 +2090,6 @@ func TestServeHTTPShutsDownManualRun(t *testing.T) {
 		}},
 	}
 	fake := &blockingServeFetcher{entered: make(chan struct{})}
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	runner := &pipeline.Runner{
 		Files:    files,
 		Database: db,
@@ -1957,8 +2097,13 @@ func TestServeHTTPShutsDownManualRun(t *testing.T) {
 		NewFetcher: func(config.FetcherInstance) (fetcher.Fetcher, error) {
 			return fake, nil
 		},
-		Logger: logger,
+		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	}
+	return db, files, runner, fake
+}
+
+func TestServeHTTPShutsDownManualRun(t *testing.T) {
+	db, _, runner, fake := newBlockingPipeline(t)
 	manualRuns := pipeline.NewManualRuns(runner)
 	now := time.Now().UTC().Truncate(time.Second)
 	runID, err := manualRuns.Start(context.Background(), "auth-events",
@@ -1972,7 +2117,10 @@ func TestServeHTTPShutsDownManualRun(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	exitCode := make(chan int, 1)
-	go func() { exitCode <- serveHTTP(ctx, server, manualRuns, time.Second) }()
+	go func() {
+		exitCode <- serveHTTP(ctx, server,
+			[]backgroundService{{name: "manual pipeline runs", shutdown: manualRuns.Shutdown}}, time.Second)
+	}()
 	waitForListener(t, address)
 	cancel()
 
@@ -1995,6 +2143,53 @@ func TestServeHTTPShutsDownManualRun(t *testing.T) {
 	}
 	if row.Error == nil || *row.Error != "interrupted by server shutdown" {
 		t.Errorf("manual run error = %v, want interrupted by server shutdown", row.Error)
+	}
+}
+
+func TestServeHTTPShutsDownScheduledRun(t *testing.T) {
+	db, files, runner, fake := newBlockingPipeline(t)
+	loop := scheduler.New(scheduler.Dependencies{
+		Database:  db,
+		Files:     files,
+		Registry:  detection.Registry{},
+		Store:     dataset.NewPostgresStore(db),
+		Pipelines: runner,
+		Logger:    slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	if err := loop.Tick(context.Background()); err != nil {
+		t.Fatalf("Tick() error = %v", err)
+	}
+	waitForSignal(t, fake.entered, "the scheduled run did not reach the fetcher")
+
+	server, _ := newTestServer(t, http.NotFoundHandler())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	exitCode := make(chan int, 1)
+	go func() {
+		exitCode <- serveHTTP(ctx, server,
+			[]backgroundService{{name: "interval loop", shutdown: loop.Shutdown}}, time.Second)
+	}()
+
+	select {
+	case status := <-exitCode:
+		if status != 1 {
+			t.Errorf("serveHTTP() status = %d, want 1", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveHTTP did not return after the shutdown timeout")
+	}
+
+	var row struct {
+		Status string  `gorm:"column:status"`
+		Error  *string `gorm:"column:error"`
+	}
+	mustScan(t, db, &row,
+		"SELECT status, error FROM pipeline_runs WHERE pipeline_id = ? ORDER BY started_at DESC LIMIT 1", "auth-events")
+	if row.Status != "FAILED" {
+		t.Errorf("scheduled run status = %q, want FAILED", row.Status)
+	}
+	if row.Error == nil || *row.Error != "interrupted by server shutdown" {
+		t.Errorf("scheduled run error = %v, want interrupted by server shutdown", row.Error)
 	}
 }
 

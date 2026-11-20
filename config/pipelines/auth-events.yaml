@@ -2,6 +2,7 @@ id: auth-events
 version: 0.1.0
 
 schedule:
+  every: 5m
   timeout: 2m
 
 fetchers:

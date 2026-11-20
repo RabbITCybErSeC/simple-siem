@@ -30,6 +30,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher"
 	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher/elasticsearch"
 	"github.com/RabbITCybErSeC/simple-siem/internal/pipeline"
+	"github.com/RabbITCybErSeC/simple-siem/internal/scheduler"
 	"github.com/RabbITCybErSeC/simple-siem/internal/version"
 	"github.com/RabbITCybErSeC/simple-siem/web"
 	"golang.org/x/term"
@@ -677,6 +678,15 @@ func runServe(ctx context.Context, args []string, getenv func(string) string, st
 	manualRuns := pipeline.NewManualRuns(pipelineRunner)
 	casesService := cases.NewService(db, settings.PublicURL, settings.MaxCasesPerHour)
 	detectionRunner := newDetectionRunner(db, store, registry, logger, casesService)
+	loop := scheduler.New(scheduler.Dependencies{
+		Database:   db,
+		Files:      files,
+		Registry:   registry,
+		Store:      store,
+		Pipelines:  pipelineRunner,
+		Detections: detectionRunner,
+		Logger:     logger,
+	})
 
 	sqlDatabase, err := db.DB()
 	if err != nil {
@@ -696,7 +706,11 @@ func runServe(ctx context.Context, args []string, getenv func(string) string, st
 		ManualRuns:    manualRuns,
 		Detections:    detectionRunner,
 	})
-	return serveHTTP(ctx, server, manualRuns, settings.ShutdownTimeout)
+	go loop.Run(ctx)
+	return serveHTTP(ctx, server, []backgroundService{
+		{name: "manual pipeline runs", shutdown: manualRuns.Shutdown},
+		{name: "interval loop", shutdown: loop.Shutdown},
+	}, settings.ShutdownTimeout)
 }
 
 // serveConfiguration loads the file configuration serve runs with. Without a
@@ -851,10 +865,17 @@ func parseFlags(flags *flag.FlagSet, args []string) (status int, done bool) {
 	return 0, false
 }
 
+// backgroundService is work serve stops on shutdown next to the HTTP server.
+type backgroundService struct {
+	name     string // for the error log
+	shutdown func(context.Context) error
+}
+
 // serveHTTP runs server until ctx is cancelled, then stops accepting requests,
-// lets in-flight requests and manual pipeline runs finish within the timeout,
-// and cancels manual runs still running at the timeout.
-func serveHTTP(ctx context.Context, server *http.Server, manualRuns *pipeline.ManualRuns, timeout time.Duration) int {
+// lets in-flight requests, manual pipeline runs, and scheduled work finish
+// within the timeout, and cancels manual and scheduled runs still running at
+// the timeout.
+func serveHTTP(ctx context.Context, server *http.Server, services []backgroundService, timeout time.Duration) int {
 	listenErrors := make(chan error, 1)
 	go func() { listenErrors <- server.ListenAndServe() }()
 
@@ -871,24 +892,31 @@ func serveHTTP(ctx context.Context, server *http.Server, manualRuns *pipeline.Ma
 	shutdownContext, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	manualErrors := make(chan error, 1)
-	if manualRuns != nil {
-		go func() { manualErrors <- manualRuns.Shutdown(shutdownContext) }()
+	type shutdownResult struct {
+		name string
+		err  error
 	}
-	serverErr := server.Shutdown(shutdownContext)
-	var manualErr error
-	if manualRuns != nil {
-		manualErr = <-manualErrors
+	shutdownResults := make(chan shutdownResult, len(services))
+	for _, service := range services {
+		go func() {
+			shutdownResults <- shutdownResult{name: service.name, err: service.shutdown(shutdownContext)}
+		}()
 	}
 
+	serverErr := server.Shutdown(shutdownContext)
 	if serverErr != nil {
 		_ = server.Close()
 		slog.Error("shutdown http server", "error", serverErr)
 	}
-	if manualErr != nil {
-		slog.Error("shutdown manual pipeline runs", "error", manualErr)
+	serviceFailed := false
+	for range services {
+		result := <-shutdownResults
+		if result.err != nil {
+			slog.Error("shutdown "+result.name, "error", result.err)
+			serviceFailed = true
+		}
 	}
-	if serverErr != nil || manualErr != nil {
+	if serverErr != nil || serviceFailed {
 		return 1
 	}
 	return 0
