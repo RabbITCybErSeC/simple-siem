@@ -77,13 +77,13 @@ func (loop *Loop) Tick(ctx context.Context) error {
 		return fmt.Errorf("scheduler: read the database clock: %w", err)
 	}
 
+	loop.startMaintenance(ctx, now)
 	if err := loop.startPipelines(ctx, now); err != nil {
 		return err
 	}
 	if err := loop.startDetections(ctx, now); err != nil {
 		return err
 	}
-	loop.startMaintenance(ctx, now)
 	return nil
 }
 
@@ -112,7 +112,16 @@ func (loop *Loop) startPipelines(ctx context.Context, now time.Time) error {
 		}
 		pipelineID := configured.ID
 		loop.start("pipeline:"+pipelineID, func() {
-			result, err := loop.dependencies.Pipelines.Run(loop.workContext, pipelineID, pipeline.RunOptions{})
+			var runID string
+			err := loop.dependencies.Database.WithContext(loop.workContext).
+				Raw("SELECT uuidv7()::text").Scan(&runID).Error
+			if err != nil {
+				loop.logger().Error("reserve the run id of a scheduled pipeline",
+					"pipeline", pipelineID, "error", err)
+				return
+			}
+			result, err := loop.dependencies.Pipelines.Run(loop.workContext, pipelineID,
+				pipeline.RunOptions{RunID: runID})
 			if err != nil {
 				loop.logger().Error("scheduled pipeline run",
 					"pipeline", pipelineID, "error", err)
@@ -129,7 +138,7 @@ func (loop *Loop) startPipelines(ctx context.Context, now time.Time) error {
 }
 
 // startDetections starts one item for every active detection with a due
-// window.
+// window or a retention skip to write.
 func (loop *Loop) startDetections(ctx context.Context, now time.Time) error {
 	statuses, err := detection.Statuses(ctx, loop.dependencies.Database, loop.dependencies.Registry)
 	if err != nil {
@@ -155,19 +164,77 @@ func (loop *Loop) startDetections(ctx context.Context, now time.Time) error {
 	}
 	slices.Sort(detectionIDs)
 
+	progress, err := detection.ScheduledProgress(ctx, loop.dependencies.Database, detectionIDs)
+	if err != nil {
+		return fmt.Errorf("scheduler: %w", err)
+	}
 	watermarks, err := loop.dependencies.Store.Watermarks(ctx, inputDatasets)
 	if err != nil {
 		return fmt.Errorf("scheduler: %w", err)
 	}
 
+	due := make([]string, 0, len(detectionIDs))
 	for _, detectionID := range detectionIDs {
+		manifest := loop.dependencies.Registry.Manifests[detectionID]
+		if loop.detectionDue(manifest, progress[detectionID], watermarks, now) {
+			due = append(due, detectionID)
+		}
+	}
+	if len(due) == 0 {
+		return nil
+	}
+
+	// shortcut: round-robin start order, Phase 3 fair pool.
+	loop.mutex.Lock()
+	cursor := loop.detectionCursor
+	loop.mutex.Unlock()
+	startIndex := 0
+	for index, detectionID := range due {
+		if detectionID > cursor {
+			startIndex = index
+			break
+		}
+	}
+
+	lastStarted := ""
+	for offset := 0; offset < len(due); offset++ {
+		detectionID := due[(startIndex+offset)%len(due)]
 		registration := loop.dependencies.Registry.Registrations[detectionID]
 		manifest := loop.dependencies.Registry.Manifests[detectionID]
-		loop.start("detection:"+detectionID, func() {
+		started := loop.start("detection:"+detectionID, func() {
 			loop.runDetection(registration, manifest, watermarks, now)
 		})
+		if started {
+			lastStarted = detectionID
+		}
+	}
+	if lastStarted != "" {
+		loop.mutex.Lock()
+		loop.detectionCursor = lastStarted
+		loop.mutex.Unlock()
 	}
 	return nil
+}
+
+// detectionDue reports whether a detection has a due window or a retention
+// skip to write. Detections whose inputs are not ready are never due.
+func (loop *Loop) detectionDue(manifest config.DetectionManifest, progress detection.Progress,
+	watermarks map[string]dataset.Watermark, now time.Time) bool {
+	ready, ok := smallestWatermark(manifest.Inputs, watermarks)
+	if !ok {
+		return false
+	}
+	every := time.Duration(manifest.Window.Every)
+	next := nextWindowEnd(progress, ready, every)
+	if !next.After(ready) {
+		return true
+	}
+	retention := loop.shortestRetention(manifest.Inputs)
+	if retention <= 0 {
+		return false
+	}
+	size := time.Duration(manifest.Window.Size)
+	return next.Add(-size).Before(now.Add(-retention))
 }
 
 // runDetection runs a detection's due windows oldest first, stopping at the

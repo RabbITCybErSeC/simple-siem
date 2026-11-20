@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -341,6 +342,20 @@ func (fixture *schedulerFixture) shutdown(t *testing.T) {
 	defer cancel()
 	if err := fixture.loop.Shutdown(ctx); err != nil {
 		t.Errorf("Shutdown() error = %v", err)
+	}
+}
+
+// completeMaintenance records today's completion, so maintenance takes no slot
+// in a test that measures the other work items.
+func completeMaintenance(t *testing.T, database *gorm.DB) {
+	t.Helper()
+	err := database.Exec(`
+		INSERT INTO audit_events (event_name, event_category, event_outcome,
+		                          actor_type, target_type, target_id, action)
+		VALUES ('simple_siem.maintenance.completed', 'MAINTENANCE', 'SUCCESS',
+		        'SYSTEM', 'MAINTENANCE', 'daily', 'complete')`).Error
+	if err != nil {
+		t.Fatalf("record the maintenance completion: %v", err)
 	}
 }
 
@@ -1035,6 +1050,7 @@ func TestLoopRunsDetectionWindowsWhileAPipelineBlocks(t *testing.T) {
 func TestLoopCapsConcurrentItems(t *testing.T) {
 	fixture := newSchedulerFixture(t, nil, addExtraScheduledPipelines(maxConcurrentWork+1))
 	fixture.registerPipelineDatasets(t)
+	completeMaintenance(t, fixture.database)
 	fixture.fetcher.block = true
 	fixture.tick(t)
 	waitForFetches(t, fixture.fetcher, maxConcurrentWork)
@@ -1050,6 +1066,174 @@ func TestLoopCapsConcurrentItems(t *testing.T) {
 
 	fixture.fetcher.releaseAll()
 	fixture.waitForWork()
+	fixture.shutdown(t)
+}
+
+// detectionGate blocks every Evaluate until the test opens the gate, and
+// reports which detection entered.
+type detectionGate struct {
+	mutex   sync.Mutex
+	release chan struct{}
+}
+
+func newDetectionGate() *detectionGate {
+	return &detectionGate{release: make(chan struct{})}
+}
+
+func (gate *detectionGate) logic(detectionID string, entered chan<- string) stubDetection {
+	return func(context.Context, detection.Window) ([]detection.Proposal, error) {
+		// Send while holding the mutex, so a test that has read count entries
+		// knows every sender captured the gate's current release channel.
+		gate.mutex.Lock()
+		release := gate.release
+		entered <- detectionID
+		gate.mutex.Unlock()
+		<-release
+		return nil, nil
+	}
+}
+
+func (gate *detectionGate) open() {
+	gate.mutex.Lock()
+	close(gate.release)
+	gate.release = make(chan struct{})
+	gate.mutex.Unlock()
+}
+
+func waitForDetectionEntries(t *testing.T, entered <-chan string, count int) []string {
+	t.Helper()
+	detectionIDs := make([]string, 0, count)
+	for index := 0; index < count; index++ {
+		select {
+		case detectionID := <-entered:
+			detectionIDs = append(detectionIDs, detectionID)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("only %d of %d detection items entered Evaluate", index, count)
+		}
+	}
+	return detectionIDs
+}
+
+func TestLoopRoundRobinsDetectionItems(t *testing.T) {
+	anchor := detectionAnchor()
+	gate := newDetectionGate()
+	entered := make(chan string, 16)
+	detectionIDs := []string{
+		"detection-a", "detection-b", "detection-c",
+		"detection-d", "detection-e", "detection-f",
+	}
+	registrations := make([]detection.Registration, 0, len(detectionIDs))
+	for _, detectionID := range detectionIDs {
+		registrations = append(registrations, schedulerRegistration(t, detectionID, "SHADOW",
+			schedulerDataset, gate.logic(detectionID, entered)))
+	}
+	fixture := newSchedulerFixture(t, registrations, func(files *config.Files) {
+		files.Pipelines[0].Schedule.Every = 0
+	})
+	fixture.registerDataset(t, schedulerDataset, 24*time.Hour, anchor)
+	completeMaintenance(t, fixture.database)
+
+	fixture.tick(t)
+	first := waitForDetectionEntries(t, entered, maxConcurrentWork)
+	slices.Sort(first)
+	if want := detectionIDs[:maxConcurrentWork]; !slices.Equal(first, want) {
+		t.Fatalf("first tick ran %v, want %v", first, want)
+	}
+	gate.open()
+	fixture.waitForWork()
+
+	// New data makes every detection due again, including the two the first
+	// tick could not start.
+	fixture.registerDataset(t, schedulerDataset, 24*time.Hour, anchor.Add(5*time.Minute))
+	fixture.tick(t)
+	second := waitForDetectionEntries(t, entered, maxConcurrentWork)
+	slices.Sort(second)
+	wantSecond := []string{"detection-a", "detection-b", "detection-e", "detection-f"}
+	if !slices.Equal(second, wantSecond) {
+		t.Fatalf("second tick ran %v, want %v", second, wantSecond)
+	}
+	gate.open()
+	fixture.waitForWork()
+
+	for _, detectionID := range []string{"detection-e", "detection-f"} {
+		if count := countDetectionRuns(t, fixture.database, detectionID); count != 1 {
+			t.Errorf("detection runs of %q = %d, want 1", detectionID, count)
+		}
+	}
+	fixture.shutdown(t)
+}
+
+func TestLoopStartsMaintenanceBeforeDetectionItemsWithoutDueWindows(t *testing.T) {
+	anchor := detectionAnchor()
+	detectionIDs := []string{"detection-a", "detection-b", "detection-c", "detection-d"}
+	registrations := make([]detection.Registration, 0, len(detectionIDs))
+	for _, detectionID := range detectionIDs {
+		registrations = append(registrations, schedulerRegistration(t, detectionID, "SHADOW",
+			schedulerDataset, stubDetection(nil)))
+	}
+	fixture := newSchedulerFixture(t, registrations, func(files *config.Files) {
+		files.Pipelines[0].Schedule.Every = 0
+	})
+	fixture.registerDataset(t, schedulerDataset, 24*time.Hour, anchor.Add(2*time.Minute))
+	for _, detectionID := range detectionIDs {
+		insertDetectionRun(t, fixture.database, detectionRunSpec{
+			detectionID: detectionID,
+			status:      detection.RunStatusOK,
+			trigger:     detection.TriggerScheduled,
+			windowStart: anchor.Add(-15 * time.Minute),
+			windowEnd:   anchor,
+			startedAt:   anchor.Add(-time.Hour),
+			revision:    1,
+		})
+	}
+
+	fixture.tick(t)
+	fixture.waitForWork()
+
+	fixture.loop.mutex.Lock()
+	attempted := fixture.loop.lastMaintenanceAttempt
+	fixture.loop.mutex.Unlock()
+	if attempted.IsZero() {
+		t.Fatal("maintenance did not start")
+	}
+	for _, detectionID := range detectionIDs {
+		if count := countDetectionRuns(t, fixture.database, detectionID); count != 1 {
+			t.Errorf("detection runs of %q = %d, want the history row only", detectionID, count)
+		}
+	}
+	if held := len(fixture.loop.slots); held != 0 {
+		t.Errorf("slots held after the tick = %d, want 0", held)
+	}
+	fixture.shutdown(t)
+}
+
+func TestLoopReservesARunIDForScheduledPipelines(t *testing.T) {
+	fixture := newSchedulerFixture(t, nil, func(files *config.Files) {
+		files.Pipelines[0].Variables = map[string]config.Variable{
+			"unset": {Type: "string", Required: true},
+		}
+	})
+	fixture.tick(t)
+	fixture.waitForWork()
+
+	var rows []struct {
+		Status  string `gorm:"column:status"`
+		Trigger string `gorm:"column:trigger"`
+	}
+	err := fixture.database.Raw("SELECT status, trigger FROM pipeline_runs").Scan(&rows).Error
+	if err != nil {
+		t.Fatalf("read the pipeline runs: %v", err)
+	}
+	if len(rows) != 1 || rows[0].Status != string(pipeline.StatusFailed) ||
+		rows[0].Trigger != string(pipeline.TriggerScheduled) {
+		t.Fatalf("pipeline runs = %+v, want one FAILED SCHEDULED row", rows)
+	}
+
+	fixture.tick(t)
+	fixture.waitForWork()
+	if count := countPipelineRuns(t, fixture.database); count != 1 {
+		t.Errorf("pipeline runs after the next tick = %d, want 1", count)
+	}
 	fixture.shutdown(t)
 }
 

@@ -48,6 +48,7 @@ type Loop struct {
 	running                map[string]bool // item keys: "pipeline:<id>", "detection:<id>", "maintenance"
 	stopped                bool
 	lastMaintenanceAttempt time.Time
+	detectionCursor        string // last detection id that got a slot; the next tick starts after it
 
 	slots       chan struct{} // capacity maxConcurrentWork
 	waiter      sync.WaitGroup
