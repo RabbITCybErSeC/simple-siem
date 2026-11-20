@@ -199,12 +199,6 @@ func LastRuns(ctx context.Context, db *gorm.DB, pipelineIDs []string) (map[strin
 	return summaries, nil
 }
 
-// lastScheduledRow is one row of the newest-scheduled-run probe.
-type lastScheduledRow struct {
-	PipelineID string    `gorm:"column:pipeline_id"`
-	StartedAt  time.Time `gorm:"column:started_at"`
-}
-
 // LastScheduledStarts returns when the newest SCHEDULED run of each pipeline
 // started, keyed by pipeline id; pipelines without one are absent.
 func LastScheduledStarts(ctx context.Context, db *gorm.DB, pipelineIDs []string) (map[string]time.Time, error) {

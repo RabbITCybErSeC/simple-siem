@@ -122,6 +122,12 @@ type lastRunRow struct {
 	FinishedAt     *time.Time `gorm:"column:finished_at"`
 }
 
+// lastScheduledRow is one row of the newest-scheduled-run probe.
+type lastScheduledRow struct {
+	PipelineID string    `gorm:"column:pipeline_id"`
+	StartedAt  time.Time `gorm:"column:started_at"`
+}
+
 // ManualRuns starts manual backfill runs in the background and owns their
 // lifetime: one per pipeline across replicas, canceled only by Shutdown.
 type ManualRuns struct {

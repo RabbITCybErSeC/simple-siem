@@ -1424,6 +1424,84 @@ func TestServeHTTPCompletesInFlightRequest(t *testing.T) {
 	}
 }
 
+// TestServeHTTPShutsDownServicesWhileRequestsFinish holds the shutdown timeout
+// short enough that only a concurrent shutdown of requests and services fits.
+// The request finishes before http.Server.Shutdown's idle-connection poll backs
+// off past the deadline; the service runs longer than the time left to it when
+// it would only start after the server stopped.
+func TestServeHTTPShutsDownServicesWhileRequestsFinish(t *testing.T) {
+	const requestDelay = 300 * time.Millisecond
+	const serviceDelay = 600 * time.Millisecond
+	requestStarted := make(chan struct{})
+	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		close(requestStarted)
+		time.Sleep(requestDelay)
+		_, _ = writer.Write([]byte("done"))
+	})
+	server, address := newTestServer(t, handler)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls atomic.Int32
+	services := []backgroundService{
+		{name: "slow", shutdown: func(ctx context.Context) error {
+			calls.Add(1)
+			select {
+			case <-time.After(serviceDelay):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}},
+	}
+	exitCode := make(chan int, 1)
+	go func() { exitCode <- serveHTTP(ctx, server, services, time.Second) }()
+	waitForListener(t, address)
+
+	type requestResult struct {
+		body string
+		err  error
+	}
+	requestResults := make(chan requestResult, 1)
+	go func() {
+		response, err := http.Get("http://" + address + "/slow")
+		if err != nil {
+			requestResults <- requestResult{err: err}
+			return
+		}
+		defer func() { _ = response.Body.Close() }()
+		body, err := io.ReadAll(response.Body)
+		requestResults <- requestResult{body: string(body), err: err}
+	}()
+
+	waitForSignal(t, requestStarted, "request did not reach the handler")
+	cancel()
+
+	select {
+	case result := <-requestResults:
+		if result.err != nil {
+			t.Fatalf("in-flight request failed: %v", result.err)
+		}
+		if result.body != "done" {
+			t.Errorf("in-flight request body = %q, want %q", result.body, "done")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight request did not complete")
+	}
+
+	select {
+	case status := <-exitCode:
+		if status != 0 {
+			t.Errorf("serveHTTP() status = %d, want 0", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveHTTP did not return after the in-flight request completed")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("service shutdown calls = %d, want 1", got)
+	}
+}
+
 func TestServeHTTPTimeoutCutsOffRequest(t *testing.T) {
 	requestStarted := make(chan struct{})
 	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -1529,6 +1607,32 @@ func TestServeHTTPFailsWhenABackgroundServiceFails(t *testing.T) {
 	}
 	if got := healthyCalls.Load(); got != 1 {
 		t.Errorf("healthy service shutdown calls = %d, want 1", got)
+	}
+}
+
+func TestServeHTTPShutsDownServicesWhenListenFails(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("bind the occupied address: %v", err)
+	}
+	defer func() { _ = occupied.Close() }()
+	address := occupied.Addr().String()
+
+	server := &http.Server{Addr: address, Handler: http.NotFoundHandler(), ReadHeaderTimeout: 10 * time.Second}
+	var calls atomic.Int32
+	services := []backgroundService{
+		{name: "interval loop", shutdown: func(context.Context) error {
+			calls.Add(1)
+			return nil
+		}},
+	}
+
+	status := serveHTTP(context.Background(), server, services, 5*time.Second)
+	if status != 1 {
+		t.Errorf("serveHTTP() status = %d, want 1", status)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("service shutdown calls = %d, want 1", got)
 	}
 }
 

@@ -882,16 +882,36 @@ func serveHTTP(ctx context.Context, server *http.Server, services []backgroundSe
 	select {
 	case <-ctx.Done():
 	case err := <-listenErrors:
-		if !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("http server", "error", err)
-			return 1
+		if errors.Is(err, http.ErrServerClosed) {
+			return 0
 		}
-		return 0
+		slog.Error("http server", "error", err)
+		shutdownContext, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		waitForServices := shutdownBackgroundServices(shutdownContext, services)
+		waitForServices()
+		return 1
 	}
 
 	shutdownContext, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	waitForServices := shutdownBackgroundServices(shutdownContext, services)
+	serverErr := server.Shutdown(shutdownContext)
+	if serverErr != nil {
+		_ = server.Close()
+		slog.Error("shutdown http server", "error", serverErr)
+	}
+	serviceFailed := waitForServices()
+	if serverErr != nil || serviceFailed {
+		return 1
+	}
+	return 0
+}
+
+// shutdownBackgroundServices starts every service's shutdown on ctx and
+// returns a function that waits for them and reports whether one failed.
+func shutdownBackgroundServices(ctx context.Context, services []backgroundService) (wait func() bool) {
 	type shutdownResult struct {
 		name string
 		err  error
@@ -899,27 +919,20 @@ func serveHTTP(ctx context.Context, server *http.Server, services []backgroundSe
 	shutdownResults := make(chan shutdownResult, len(services))
 	for _, service := range services {
 		go func() {
-			shutdownResults <- shutdownResult{name: service.name, err: service.shutdown(shutdownContext)}
+			shutdownResults <- shutdownResult{name: service.name, err: service.shutdown(ctx)}
 		}()
 	}
-
-	serverErr := server.Shutdown(shutdownContext)
-	if serverErr != nil {
-		_ = server.Close()
-		slog.Error("shutdown http server", "error", serverErr)
-	}
-	serviceFailed := false
-	for range services {
-		result := <-shutdownResults
-		if result.err != nil {
-			slog.Error("shutdown "+result.name, "error", result.err)
-			serviceFailed = true
+	return func() bool {
+		failed := false
+		for range services {
+			result := <-shutdownResults
+			if result.err != nil {
+				slog.Error("shutdown "+result.name, "error", result.err)
+				failed = true
+			}
 		}
+		return failed
 	}
-	if serverErr != nil || serviceFailed {
-		return 1
-	}
-	return 0
 }
 
 func closeDatabase(db *gorm.DB, logger *slog.Logger) {
