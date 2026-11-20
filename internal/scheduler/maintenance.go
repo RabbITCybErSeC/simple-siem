@@ -35,6 +35,9 @@ var (
 	detectionRunBatchRows = 1000
 )
 
+// errMaintenanceStopped ends maintenance between batches when the loop stops.
+var errMaintenanceStopped = errors.New("maintenance stopped")
+
 // maintenanceDue reports whether daily maintenance should run now.
 func (loop *Loop) maintenanceDue(ctx context.Context) (bool, error) {
 	var due bool
@@ -67,7 +70,8 @@ func (loop *Loop) maintain(ctx context.Context) error {
 			return loop.expireDatasets(ctx, now, &totals)
 		}},
 		{"delete proposals", func() error {
-			deleted, err := loop.deleteExpiredRows(ctx, proposalTable, "created_at < ?",
+			deleted, err := loop.deleteExpiredRows(ctx, proposalTable,
+				"created_at < ? AND detection_run_id IN (SELECT id FROM detection_runs WHERE mode = 'SHADOW')",
 				now.Add(-proposalRetention), deleteBatchRows)
 			totals.proposals += deleted
 			return err
@@ -115,8 +119,10 @@ func (loop *Loop) expireDatasets(ctx context.Context, now time.Time, totals *mai
 func (loop *Loop) expireDataset(ctx context.Context, datasetName string, now time.Time,
 	totals *maintenanceTotals) error {
 	database := loop.dependencies.Database.WithContext(ctx)
-	olderThan := now.Add(-loop.datasetRetention(datasetName)).UTC().Format(time.RFC3339)
 	for {
+		if loop.stopContext.Err() != nil {
+			return errMaintenanceStopped
+		}
 		var result dataset.ExpireResult
 		err := database.Transaction(func(transaction *gorm.DB) error {
 			var err error
@@ -135,10 +141,13 @@ func (loop *Loop) expireDataset(ctx context.Context, datasetName string, now tim
 				Changes: map[string]any{
 					"partitionsDropped":     result.PartitionsDropped,
 					"quarantineRowsDeleted": result.QuarantineRowsDeleted,
-					"olderThan":             olderThan,
+					"olderThan":             result.Cutoff.UTC().Format(time.RFC3339),
 				},
 			})
 		})
+		if errors.Is(err, dataset.ErrUnknownDataset) {
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("expire dataset %q: %w", datasetName, err)
 		}
@@ -161,6 +170,9 @@ func (loop *Loop) deleteExpiredRows(ctx context.Context, tableName, condition st
 	database := loop.dependencies.Database.WithContext(ctx)
 	var total int64
 	for {
+		if loop.stopContext.Err() != nil {
+			return total, errMaintenanceStopped
+		}
 		var deleted int64
 		err := database.Transaction(func(transaction *gorm.DB) error {
 			result := transaction.Exec(statement, cutoff, batchSize)
@@ -189,6 +201,9 @@ func (loop *Loop) deleteExpiredDetectionRuns(ctx context.Context, cutoff time.Ti
 	database := loop.dependencies.Database.WithContext(ctx)
 	var totalRuns, totalProposals int64
 	for {
+		if loop.stopContext.Err() != nil {
+			return totalRuns, totalProposals, errMaintenanceStopped
+		}
 		var deletedRuns, deletedProposals int64
 		err := database.Transaction(func(transaction *gorm.DB) error {
 			var runIDs []string

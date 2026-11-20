@@ -629,6 +629,7 @@ func (store *PostgresStore) Expire(ctx context.Context, transaction *gorm.DB, da
 	return ExpireResult{
 		PartitionsDropped:     partitionsDropped,
 		QuarantineRowsDeleted: deleted.RowsAffected,
+		Cutoff:                cutoff,
 	}, nil
 }
 

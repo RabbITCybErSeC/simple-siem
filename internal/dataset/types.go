@@ -76,10 +76,12 @@ type Watermark struct {
 // Filter narrows a window read; zero values do not filter.
 type Filter struct{ EventTypes []udm.EventType }
 
-// ExpireResult is what one Expire call removed.
+// ExpireResult is what one Expire call removed. Cutoff is the retention cutoff
+// the call applied.
 type ExpireResult struct {
 	PartitionsDropped     int
 	QuarantineRowsDeleted int64
+	Cutoff                time.Time
 }
 
 // ExpireBatchRows bounds the quarantine rows one Expire call deletes.

@@ -77,6 +77,25 @@ func TestSeededCorpusSurvivesMaintenance(t *testing.T) {
 	if err := loop.Tick(t.Context()); err != nil {
 		t.Fatalf("tick: %v", err)
 	}
+	// A shutdown cancels the loop's stop context, which ends maintenance
+	// between batches. Wait for this tick's maintenance to finish first, as a
+	// serve process with real work would.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var completed int64
+		err := fixture.database.Raw("SELECT count(*) FROM audit_events WHERE event_name = ?",
+			"simple_siem.maintenance.completed").Scan(&completed).Error
+		if err != nil {
+			t.Fatalf("count completed events: %v", err)
+		}
+		if completed == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("maintenance did not complete after one tick")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	shutdownContext, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	if err := loop.Shutdown(shutdownContext); err != nil {

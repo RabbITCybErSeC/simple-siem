@@ -107,14 +107,21 @@ func insertMaintenanceQuarantineRows(t *testing.T, database *gorm.DB, datasetNam
 func insertMaintenanceDetectionRun(t *testing.T, database *gorm.DB, detectionID string,
 	windowEnd, finishedAt time.Time) string {
 	t.Helper()
+	return insertMaintenanceDetectionRunWithMode(t, database, detectionID, "SHADOW", windowEnd, finishedAt)
+}
+
+// insertMaintenanceDetectionRunWithMode inserts a finished OK run with mode.
+func insertMaintenanceDetectionRunWithMode(t *testing.T, database *gorm.DB, detectionID, mode string,
+	windowEnd, finishedAt time.Time) string {
+	t.Helper()
 	var id string
 	err := database.Raw(`
 		INSERT INTO detection_runs
-			(detection_id, detection_version, status, window_start, window_end,
+			(detection_id, detection_version, status, mode, window_start, window_end,
 			 revision, started_at, finished_at)
-		VALUES (?, '0.1.0', 'OK', ?, ?, 1, ?, ?)
+		VALUES (?, '0.1.0', 'OK', ?, ?, ?, 1, ?, ?)
 		RETURNING id::text`,
-		detectionID, windowEnd.Add(-time.Hour), windowEnd,
+		detectionID, mode, windowEnd.Add(-time.Hour), windowEnd,
 		finishedAt.Add(-time.Minute), finishedAt).Scan(&id).Error
 	if err != nil {
 		t.Fatalf("insert detection run: %v", err)
@@ -670,5 +677,91 @@ func TestMaintenanceRetriesAnHourAfterFailure(t *testing.T) {
 	loop.waiter.Wait()
 	if failing.calls != 2 {
 		t.Errorf("Expire calls after the retry interval = %d, want 2", failing.calls)
+	}
+}
+
+func TestMaintenanceSkipsUnknownDatasets(t *testing.T) {
+	database, store := newMaintenanceFixture(t)
+	loop := newMaintenanceLoop(t, database, maintenanceFiles(72*time.Hour, "never_written"), store)
+
+	if err := loop.maintain(context.Background()); err != nil {
+		t.Fatalf("maintain with a configured dataset that was never written: %v", err)
+	}
+	if completed := maintenanceEvents(t, database, maintenanceCompletedEvent); len(completed) != 1 {
+		t.Errorf("completed events = %d, want 1", len(completed))
+	}
+}
+
+func TestMaintenanceStopsBetweenBatches(t *testing.T) {
+	previous := deleteBatchRows
+	deleteBatchRows = 1
+	t.Cleanup(func() { deleteBatchRows = previous })
+
+	database, store := newMaintenanceFixture(t)
+	now := time.Now().UTC()
+	runID := insertMaintenanceDetectionRun(t, database, "bruteforce-login",
+		now.Add(-30*time.Minute), now.Add(-20*time.Minute))
+	for index := range 3 {
+		insertMaintenanceProposal(t, database, runID, fmt.Sprintf("proposal-%d", index),
+			now.Add(-40*24*time.Hour))
+	}
+	loop := newMaintenanceLoop(t, database, config.Files{}, store)
+	loop.stop()
+
+	if err := loop.maintain(context.Background()); !errors.Is(err, errMaintenanceStopped) {
+		t.Fatalf("maintain after stop = %v, want errMaintenanceStopped", err)
+	}
+	if remaining := countMaintenanceRows(t, database, proposalTable, ""); remaining != 3 {
+		t.Errorf("%s holds %d rows after a stopped maintain, want 3", proposalTable, remaining)
+	}
+	if completed := countMaintenanceRows(t, database, "audit_events",
+		"event_name = ?", maintenanceCompletedEvent); completed != 0 {
+		t.Errorf("completed events after a stopped maintain = %d, want none", completed)
+	}
+}
+
+func TestMaintenanceExpiresOnlyShadowProposals(t *testing.T) {
+	database, store := newMaintenanceFixture(t)
+	now := time.Now().UTC()
+	shadowRun := insertMaintenanceDetectionRunWithMode(t, database, "bruteforce-login", "SHADOW",
+		now.Add(-30*time.Minute), now.Add(-20*time.Minute))
+	enabledRun := insertMaintenanceDetectionRunWithMode(t, database, "bruteforce-login", "ENABLED",
+		now.Add(-31*time.Minute), now.Add(-21*time.Minute))
+	shadowProposal := insertMaintenanceProposal(t, database, shadowRun, "proposal-shadow",
+		now.Add(-31*24*time.Hour))
+	enabledProposal := insertMaintenanceProposal(t, database, enabledRun, "proposal-enabled",
+		now.Add(-31*24*time.Hour))
+
+	loop := newMaintenanceLoop(t, database, config.Files{}, store)
+	if err := loop.maintain(context.Background()); err != nil {
+		t.Fatalf("maintain: %v", err)
+	}
+	if maintenanceRowExists(t, database, proposalTable, shadowProposal) {
+		t.Error("maintenance kept a 31-day-old shadow proposal")
+	}
+	if !maintenanceRowExists(t, database, proposalTable, enabledProposal) {
+		t.Error("maintenance deleted a 31-day-old proposal of an ENABLED run")
+	}
+}
+
+func TestMaintenanceUsesTheStoreCutoff(t *testing.T) {
+	database, store := newMaintenanceFixture(t)
+	registerMaintenanceDataset(t, database, store, "auth_events", 72*time.Hour)
+	insertMaintenanceQuarantineRows(t, database, "auth_events", 1)
+	files := maintenanceFiles(24*time.Hour, "auth_events")
+	loop := newMaintenanceLoop(t, database, files, store)
+	now := time.Now().UTC()
+
+	totals := maintenanceTotals{datasets: make(map[string]dataset.ExpireResult)}
+	if err := loop.expireDataset(context.Background(), "auth_events", now, &totals); err != nil {
+		t.Fatalf("expireDataset: %v", err)
+	}
+	events := maintenanceEvents(t, database, datasetExpiredEvent)
+	if len(events) != 1 {
+		t.Fatalf("dataset_expired events = %d, want 1", len(events))
+	}
+	want := now.Add(-72 * time.Hour).UTC().Format(time.RFC3339)
+	if got, _ := events[0].Changes["olderThan"].(string); got != want {
+		t.Errorf("olderThan = %q, want the stored-retention cutoff %q", got, want)
 	}
 }

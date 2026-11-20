@@ -1091,6 +1091,9 @@ func TestExpire(t *testing.T) {
 	if result.QuarantineRowsDeleted != 1 {
 		t.Errorf("Expire deleted %d quarantine rows, want 1", result.QuarantineRowsDeleted)
 	}
+	if !result.Cutoff.Equal(now.Add(-testRetention)) {
+		t.Errorf("Expire cutoff = %s, want %s", result.Cutoff, now.Add(-testRetention))
+	}
 
 	if dayPartitionExists(t, db, registration.Name, today.Add(-4*24*time.Hour)) {
 		t.Error("Expire kept the partition that ended before the retention cutoff")
