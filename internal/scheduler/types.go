@@ -57,3 +57,11 @@ type Loop struct {
 	workContext context.Context // canceled with pipeline.ErrServerShutdown at the shutdown deadline
 	cancelWork  context.CancelCauseFunc
 }
+
+// maintenanceTotals accumulates what one maintenance run deleted.
+type maintenanceTotals struct {
+	proposals     int64
+	detectionRuns int64
+	pipelineRuns  int64
+	datasets      map[string]dataset.ExpireResult
+}

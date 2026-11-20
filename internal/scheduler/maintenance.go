@@ -270,14 +270,6 @@ func (loop *Loop) recordMaintenanceCompleted(ctx context.Context, totals mainten
 	return nil
 }
 
-// maintenanceTotals accumulates what one maintenance run deleted.
-type maintenanceTotals struct {
-	proposals     int64
-	detectionRuns int64
-	pipelineRuns  int64
-	datasets      map[string]dataset.ExpireResult
-}
-
 // addDataset adds one Expire call's removals to the totals.
 func (totals *maintenanceTotals) addDataset(name string, result dataset.ExpireResult) {
 	previous := totals.datasets[name]
