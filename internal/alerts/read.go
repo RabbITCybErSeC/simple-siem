@@ -1,6 +1,7 @@
 package alerts
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -93,16 +94,71 @@ const selectAlertDetail = `
 	LEFT JOIN case_alerts ON case_alerts.alert_id = alerts.id
 	LEFT JOIN cases ON cases.id = case_alerts.case_id`
 
-// Redact returns a copy of event with sensitive additional values replaced.
+// Redact returns a copy of event with sensitive typed fields and additional
+// values replaced by the any-depth audit rule.
 func Redact(event udm.Event) udm.Event {
 	event.Additional = redactMap(event.Additional)
+	if event.Network.SessionID != "" {
+		event.Network.SessionID = redactedValue
+	}
 	return event
+}
+
+// RedactIdentity returns a copy of an alert's identity with every value whose
+// path's final segment names a secret replaced. A nil map stays nil.
+func RedactIdentity(identity map[string]*string) map[string]*string {
+	if identity == nil {
+		return nil
+	}
+	redacted := make(map[string]*string, len(identity))
+	for path, value := range identity {
+		if value == nil {
+			redacted[path] = nil
+			continue
+		}
+		if audit.IsSensitiveKey(identityLeaf(path)) {
+			secret := redactedValue
+			redacted[path] = &secret
+			continue
+		}
+		copied := *value
+		redacted[path] = &copied
+	}
+	return redacted
+}
+
+// RedactUDMJSON redacts raw JSONB UDM with the same rule as alert events. A
+// value that is not a JSON object becomes null, matching the timeline contract.
+func RedactUDMJSON(raw []byte) (json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var values map[string]any
+	if err := decoder.Decode(&values); err != nil {
+		return json.RawMessage("null"), nil
+	}
+	redacted, _, err := audit.RedactValues(values)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(redacted)
+	if err != nil {
+		return nil, err
+	}
+	return encoded, nil
 }
 
 // RedactDetails returns a redacted copy of an alert's details. A nil map stays
 // nil.
 func RedactDetails(details map[string]string) map[string]string {
 	return redactMap(details)
+}
+
+// identityLeaf is the last dot-separated segment of an identity path.
+func identityLeaf(path string) string {
+	if index := strings.LastIndexByte(path, '.'); index >= 0 {
+		return path[index+1:]
+	}
+	return path
 }
 
 // redactMap copies values, replacing every key the audit rule treats as a
@@ -272,10 +328,12 @@ func alertConditions(filter ListFilter, key *paging.CursorKey) ([]string, []any)
 			arguments = append(arguments, pattern)
 		}
 	}
-	if filter.From != nil {
+	if filter.From != nil || filter.To != nil {
 		column := alertTimeFieldColumns[filter.TimeField]
-		conditions = append(conditions, column+" >= ?")
-		arguments = append(arguments, filter.From.UTC())
+		if filter.From != nil {
+			conditions = append(conditions, column+" >= ?")
+			arguments = append(arguments, filter.From.UTC())
+		}
 		if filter.To != nil {
 			conditions = append(conditions, column+" < ?")
 			arguments = append(arguments, filter.To.UTC())
@@ -388,7 +446,7 @@ func (reader *Reader) Get(ctx context.Context, alertID string) (AlertDetail, err
 		AlertSummary:          summary.summary(),
 		AlertIdentityHash:     row.AlertIdentityHash,
 		IdentitySchemaVersion: row.IdentitySchemaVersion,
-		Identity:              row.Identity,
+		Identity:              RedactIdentity(row.Identity),
 		Coalescing:            row.Coalescing,
 		Subject:               Redact(row.Subject),
 		Details:               RedactDetails(row.Details),

@@ -20,7 +20,6 @@ type accountHandler struct {
 }
 
 func (account accountHandler) changePassword(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	var request changePasswordRequest
 	if !decodeJSONBody(c, &request) {
 		return
@@ -60,7 +59,6 @@ func (account accountHandler) changePassword(c *gin.Context) {
 }
 
 func (account accountHandler) listSessions(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	actor := c.MustGet(ActorKey).(auth.Actor)
 	sessions, err := account.service.ListSessions(c.Request.Context(), actor)
 	if err != nil {
@@ -87,7 +85,6 @@ func (account accountHandler) listSessions(c *gin.Context) {
 }
 
 func (account accountHandler) revokeSession(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	sessionID, ok := pathUUID(c, "sessionId", "session not found")
 	if !ok {
 		return

@@ -1,7 +1,6 @@
 package cases
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -576,11 +575,10 @@ func validateFilterValues(filter ListFilter) error {
 	return nil
 }
 
-// normalizeFilter applies the contract's defaults and trims the query. Every
-// read entry point normalizes before validating, so the cursor hash and the
-// counts cache key see the same values.
+// normalizeFilter applies the contract's defaults. Query stays exactly as sent
+// so validateFilterValues still rejects a whitespace-only search; callers trim
+// it after validation.
 func normalizeFilter(filter ListFilter) ListFilter {
-	filter.Query = strings.TrimSpace(filter.Query)
 	if filter.Scope == "" {
 		filter.Scope = ScopeAll
 	}
@@ -604,6 +602,7 @@ func (service *Service) List(ctx context.Context, actorUserID string, filter Lis
 	if err := ValidateListFilter(filter); err != nil {
 		return CasePage{}, err
 	}
+	filter.Query = strings.TrimSpace(filter.Query)
 	filterHash := listFilterHash(filter, actorUserID)
 	limit := *filter.Limit
 
@@ -705,10 +704,12 @@ func caseConditions(filter ListFilter, actorUserID string) ([]string, []any, err
 			arguments = append(arguments, pattern)
 		}
 	}
-	if filter.From != nil {
+	if filter.From != nil || filter.To != nil {
 		column := timeFieldColumns[filter.TimeField]
-		conditions = append(conditions, column+" >= ?")
-		arguments = append(arguments, filter.From.UTC())
+		if filter.From != nil {
+			conditions = append(conditions, column+" >= ?")
+			arguments = append(arguments, filter.From.UTC())
+		}
 		if filter.To != nil {
 			conditions = append(conditions, column+" < ?")
 			arguments = append(arguments, filter.To.UTC())
@@ -1216,21 +1217,11 @@ func (row timelineRow) entry() (TimelineEntry, error) {
 		}
 		entry.UDM = json.RawMessage("null")
 		if len(row.UDM) > 0 {
-			decoder := json.NewDecoder(bytes.NewReader(row.UDM))
-			decoder.UseNumber()
-			var values map[string]any
-			// Fail closed: UDM that is not a JSON object never leaves raw.
-			if err := decoder.Decode(&values); err == nil {
-				redacted, _, err := audit.RedactValues(values)
-				if err != nil {
-					return TimelineEntry{}, fmt.Errorf("redact timeline udm: %w", err)
-				}
-				encoded, err := json.Marshal(redacted)
-				if err != nil {
-					return TimelineEntry{}, fmt.Errorf("encode timeline udm: %w", err)
-				}
-				entry.UDM = encoded
+			redacted, err := alerts.RedactUDMJSON(row.UDM)
+			if err != nil {
+				return TimelineEntry{}, fmt.Errorf("redact timeline udm: %w", err)
 			}
+			entry.UDM = redacted
 		}
 	case KindActivity:
 		if row.ActorID != nil && row.ActorDisplayName != nil {
@@ -1276,6 +1267,11 @@ func (service *Service) caseExists(ctx context.Context, caseID string) (bool, er
 
 // Assign sets or clears a case's assignee and returns the fresh detail.
 func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, assigneeID *string, version int) (CaseDetail, error) {
+	caseID = strings.ToLower(caseID)
+	if assigneeID != nil {
+		normalized := strings.ToLower(*assigneeID)
+		assigneeID = &normalized
+	}
 	if !audit.ValidID(caseID) {
 		return CaseDetail{}, ErrCaseNotFound
 	}
@@ -1385,6 +1381,7 @@ func (service *Service) Counts(ctx context.Context, actorUserID string, filter L
 	if err := ValidateListFilter(filter); err != nil {
 		return Counts{}, err
 	}
+	filter.Query = strings.TrimSpace(filter.Query)
 	tabStatus, err := countsStatus(status)
 	if err != nil {
 		return Counts{}, err
@@ -1558,6 +1555,7 @@ func (service *Service) Histogram(ctx context.Context, actorUserID string, filte
 	if err := ValidateListFilter(filter); err != nil {
 		return Histogram{}, err
 	}
+	filter.Query = strings.TrimSpace(filter.Query)
 	if filter.From == nil {
 		return Histogram{}, invalid("from", "from is required")
 	}

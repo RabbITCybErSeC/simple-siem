@@ -1534,6 +1534,45 @@ func TestWriteBatchUpsertsQuarantine(t *testing.T) {
 	}
 }
 
+// One batch may repeat a quarantined source key; PostgreSQL refuses an upsert
+// that would touch the same row twice, so only the last one may reach the
+// statement.
+func TestWriteBatchDeduplicatesQuarantineInOneBatch(t *testing.T) {
+	db := databasetest.New(t)
+	store := NewPostgresStore(db)
+	registration := registerTestDataset(t, store, db)
+	base := time.Now().UTC().Truncate(time.Minute).Add(-time.Hour)
+	first := QuarantinedRecord{
+		Key:            SourceKey{FetcherInstanceID: "fetcher", Index: "logs", DocumentID: "bad-1"},
+		Payload:        []byte("first payload"),
+		MappingID:      "mapping-1",
+		MappingVersion: 1,
+		Errors:         []udm.ValidationError{{Path: "target.user.userid", Message: "is required"}},
+	}
+	second := first
+	second.Payload = []byte("second payload")
+	second.MappingVersion = 2
+
+	err := writeBatch(t, store, db, registration.Name, Batch{
+		RunID:          "run-b",
+		Quarantined:    []QuarantinedRecord{first, second},
+		FetchWatermark: base,
+	})
+	if err != nil {
+		t.Fatalf("WriteBatch with a duplicate quarantined record: %v", err)
+	}
+	if got := countQuarantineRows(t, db, registration.Name); got != 1 {
+		t.Fatalf("dataset_quarantine holds %d rows, want 1", got)
+	}
+	stored := readQuarantine(t, db, "bad-1")
+	if string(stored.Payload) != "second payload" {
+		t.Errorf("payload = %q, want the later quarantined entry", stored.Payload)
+	}
+	if stored.MappingVersion == nil || *stored.MappingVersion != 2 {
+		t.Errorf("mapping_version = %v, want 2", stored.MappingVersion)
+	}
+}
+
 // One partition lookup and one clock read per batch keep the write path at a
 // fixed number of round trips instead of one per day plus one for now().
 func TestWriteBatchRoundTrips(t *testing.T) {

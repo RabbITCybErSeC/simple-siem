@@ -404,6 +404,28 @@ func TestCaseRoutes(t *testing.T) {
 	})
 }
 
+func TestInternalErrorLogsTheRoute(t *testing.T) {
+	router, service, database, logs := newAPIRouter(t)
+	_, token := apiAdmin(t, router, service)
+	if err := database.Exec("ALTER TABLE cases RENAME TO cases_internal_error").Error; err != nil {
+		t.Fatalf("hide the cases table: %v", err)
+	}
+
+	response := get(router, "/api/v1/cases/"+newTestUUID(), "", bearer(token))
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /api/v1/cases/:caseId with a broken table = %d, want 500: %s",
+			response.Code, response.Body)
+	}
+
+	record := logRecord(t, logs, "error")
+	if record["msg"] != "request failed" {
+		t.Errorf("internal error message = %v, want request failed", record["msg"])
+	}
+	if record["route"] != "/api/v1/cases/:caseId" {
+		t.Errorf("internal error route = %v, want /api/v1/cases/:caseId", record["route"])
+	}
+}
+
 func TestCaseCloseRoutes(t *testing.T) {
 	router, service, database, _ := newAPIRouter(t)
 	admin, _ := apiAdmin(t, router, service)

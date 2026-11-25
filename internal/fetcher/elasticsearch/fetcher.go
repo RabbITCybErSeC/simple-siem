@@ -70,10 +70,13 @@ func New(instance config.FetcherInstance, getenv func(string) string) (*Fetcher,
 		return nil, err
 	}
 
-	transport := &http.Transport{
-		TLSClientConfig: tlsConfig,
-		Proxy:           http.ProxyFromEnvironment,
-	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = tlsConfig
+	transport.Proxy = http.ProxyFromEnvironment
+	transport.DialContext = (&net.Dialer{
+		Timeout:   boundedConnectTimeout(instance.Defaults.Timeout),
+		KeepAlive: 30 * time.Second,
+	}).DialContext
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -83,8 +86,24 @@ func New(instance config.FetcherInstance, getenv func(string) string) (*Fetcher,
 	return &Fetcher{instance: instance, client: client, authorization: authorization}, nil
 }
 
+// boundedConnectTimeout keeps a SYN-dropping node from consuming the whole
+// fetch timeout, so the next configured address is tried well within
+// defaults.timeout.
+func boundedConnectTimeout(fetchTimeout config.Duration) time.Duration {
+	connect := time.Duration(fetchTimeout) / 3
+	if connect > 5*time.Second {
+		connect = 5 * time.Second
+	}
+	if connect < time.Second {
+		connect = time.Second
+	}
+	return connect
+}
+
 // Fetch streams one fetch-time window page by page.
 func (fetcherInstance *Fetcher) Fetch(ctx context.Context, request fetcher.FetchRequest, emit func(page []fetcher.SourceRecord) error) (fetcher.FetchStatus, error) {
+	// LIFO: this runs after closePIT and leaves no idle socket behind.
+	defer fetcherInstance.client.CloseIdleConnections()
 	status := fetcher.FetchStatus{Status: fetcher.StatusOK}
 
 	if !config.IndexAllowed(request.Index, fetcherInstance.instance.AllowedIndexes) {
@@ -347,11 +366,12 @@ func (fetcherInstance *Fetcher) doRequest(ctx context.Context, method, path stri
 	return fetcherInstance.exchange(requestCtx, method, path, body, limit)
 }
 
-// exchange tries each configured address in order on a transport error and
-// never retries after a response.
+// exchange tries the configured addresses in order and never retries after a
+// response. The address that answers moves to the front, so later pages of a
+// run start at the working node instead of retrying a dead one.
 func (fetcherInstance *Fetcher) exchange(ctx context.Context, method, path string, body []byte, limit int64) (int, []byte, error) {
 	var lastErr error
-	for _, address := range fetcherInstance.instance.Addresses {
+	for index, address := range fetcherInstance.instance.Addresses {
 		if err := ctx.Err(); err != nil {
 			return 0, nil, err
 		}
@@ -374,6 +394,7 @@ func (fetcherInstance *Fetcher) exchange(ctx context.Context, method, path strin
 			lastErr = err
 			continue
 		}
+		fetcherInstance.preferAddress(index)
 		responseBody, readErr := readLimited(response.Body, limit)
 		_ = response.Body.Close()
 		if readErr != nil {
@@ -385,6 +406,20 @@ func (fetcherInstance *Fetcher) exchange(ctx context.Context, method, path strin
 		lastErr = errors.New("no addresses configured")
 	}
 	return 0, nil, lastErr
+}
+
+// preferAddress moves the address that answered to the front of this fetcher's
+// address list; the caller's configured instance is untouched.
+func (fetcherInstance *Fetcher) preferAddress(index int) {
+	addresses := fetcherInstance.instance.Addresses
+	if index == 0 {
+		return
+	}
+	preferred := make([]string, 0, len(addresses))
+	preferred = append(preferred, addresses[index])
+	preferred = append(preferred, addresses[:index]...)
+	preferred = append(preferred, addresses[index+1:]...)
+	fetcherInstance.instance.Addresses = preferred
 }
 
 func readLimited(body io.Reader, limit int64) ([]byte, error) {

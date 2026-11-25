@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -298,7 +297,7 @@ func seed(ctx context.Context, databaseURL string, options seedOptions) (seedSum
 	start := time.Now()
 	end := start.UTC().Truncate(time.Minute)
 
-	name, err := databaseName(databaseURL)
+	name, err := database.DatabaseName(databaseURL)
 	if err != nil {
 		return seedSummary{}, err
 	}
@@ -382,12 +381,4 @@ func seed(ctx context.Context, databaseURL string, options seedOptions) (seedSum
 		analysts:   counts.Analysts,
 		elapsed:    time.Since(start),
 	}, nil
-}
-
-func databaseName(databaseURL string) (string, error) {
-	parsed, err := url.Parse(databaseURL)
-	if err != nil {
-		return "", fmt.Errorf("parse database URL: %w", err)
-	}
-	return strings.TrimPrefix(parsed.Path, "/"), nil
 }

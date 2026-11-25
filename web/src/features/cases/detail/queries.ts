@@ -7,7 +7,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { apiRequest, get } from "../../../api/client";
-import { casesLatestPrefix, casesListPrefix } from "../queries";
+import { casesListPrefix } from "../queries";
 import type { CaseListResponse, CaseSummary } from "../types";
 import type {
   AlertSummary,
@@ -167,7 +167,7 @@ export function useCaseTimeline(caseId: string, kind?: "ACTIVITY") {
   });
 }
 
-/** The newest cached version of every queue row, for a submit-time read. */
+/** The newest cached version of every row on the loaded list pages. */
 export function cachedCaseVersions(
   queryClient: QueryClient,
 ): Map<string, number> {
@@ -184,15 +184,6 @@ export function cachedCaseVersions(
       for (const row of page.data) {
         remember(row);
       }
-    }
-  }
-
-  const latest = queryClient.getQueriesData<CaseListResponse>({
-    queryKey: casesLatestPrefix,
-  });
-  for (const [, page] of latest) {
-    for (const row of page?.data ?? []) {
-      remember(row);
     }
   }
 

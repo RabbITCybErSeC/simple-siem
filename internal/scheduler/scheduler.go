@@ -15,6 +15,17 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/pipeline"
 )
 
+// Retry delays after the 1st, 2nd, and 3rd real failure, so a transient outage
+// is not skipped after 45 seconds. The replica-lock release is bounded so a
+// wedged database socket cannot hang process exit.
+const (
+	firstRetryDelay  = time.Minute
+	secondRetryDelay = 5 * time.Minute
+	thirdRetryDelay  = 15 * time.Minute
+
+	replicaLockReleaseTimeout = 5 * time.Second
+)
+
 // New returns a loop that runs the due work of one process.
 func New(dependencies Dependencies) *Loop {
 	stopContext, stop := context.WithCancel(context.Background())
@@ -217,7 +228,8 @@ func (loop *Loop) startDetections(ctx context.Context, now time.Time) error {
 }
 
 // detectionDue reports whether a detection has a due window or a retention
-// skip to write. Detections whose inputs are not ready are never due.
+// skip to write. Detections whose inputs are not ready are never due, and a
+// failed window waits out its retry backoff.
 func (loop *Loop) detectionDue(manifest config.DetectionManifest, progress detection.Progress,
 	watermarks map[string]dataset.Watermark, now time.Time) bool {
 	ready, ok := smallestWatermark(manifest.Inputs, watermarks)
@@ -226,6 +238,9 @@ func (loop *Loop) detectionDue(manifest config.DetectionManifest, progress detec
 	}
 	every := time.Duration(manifest.Window.Every)
 	next := nextWindowEnd(progress, ready, every)
+	if next.Equal(progress.PendingEnd) && inRetryBackoff(progress, now) {
+		return false
+	}
 	if !next.After(ready) {
 		return true
 	}
@@ -235,6 +250,29 @@ func (loop *Loop) detectionDue(manifest config.DetectionManifest, progress detec
 	}
 	size := time.Duration(manifest.Window.Size)
 	return next.Add(-size).Before(now.Add(-retention))
+}
+
+// inRetryBackoff reports whether the newest failure of the pending window is
+// still inside the wait before the next attempt.
+func inRetryBackoff(progress detection.Progress, now time.Time) bool {
+	if progress.Failures == 0 {
+		return false
+	}
+	return now.Before(progress.LastFailedAt.Add(retryBackoff(progress.Failures)))
+}
+
+// retryBackoff is the wait after the given number of real failed attempts.
+func retryBackoff(failures int) time.Duration {
+	switch {
+	case failures <= 0:
+		return 0
+	case failures == 1:
+		return firstRetryDelay
+	case failures == 2:
+		return secondRetryDelay
+	default:
+		return thirdRetryDelay
+	}
 }
 
 // runDetection runs a detection's due windows oldest first, stopping at the
@@ -276,17 +314,22 @@ func (loop *Loop) runDetection(registration detection.Registration, manifest con
 			next = first
 		}
 	}
-	if next.Equal(detectionProgress.PendingEnd) && detectionProgress.Failures >= maxFailedAttempts {
-		_, err := loop.dependencies.Detections.RecordSkip(loop.workContext, registration,
-			next.Add(-size), next, detection.SkipReasonFailedAttempts)
-		if err != nil {
-			loop.logger().Error("skip a detection window after repeated failures",
-				"detection", manifest.ID, "windowEnd", next, "error", err)
+	if next.Equal(detectionProgress.PendingEnd) {
+		if inRetryBackoff(detectionProgress, now) {
 			return
 		}
-		loop.logger().Error("skipped a detection window after repeated failures",
-			"detection", manifest.ID, "windowEnd", next)
-		next = next.Add(every)
+		if detectionProgress.Failures >= maxFailedAttempts {
+			_, err := loop.dependencies.Detections.RecordSkip(loop.workContext, registration,
+				next.Add(-size), next, detection.SkipReasonFailedAttempts)
+			if err != nil {
+				loop.logger().Error("skip a detection window after repeated failures",
+					"detection", manifest.ID, "windowEnd", next, "error", err)
+				return
+			}
+			loop.logger().Error("skipped a detection window after repeated failures",
+				"detection", manifest.ID, "windowEnd", next)
+			next = next.Add(every)
+		}
 	}
 	ran := 0
 	for !next.After(ready) && ran < maxWindowsPerTick && loop.stopContext.Err() == nil {
@@ -473,14 +516,17 @@ func (loop *Loop) acquireReplicaLock(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// releaseReplicaLock unlocks the replica lock and closes its connection.
+// releaseReplicaLock unlocks the replica lock and closes its connection. The
+// unlock is bounded so a wedged database socket cannot hang process exit.
 func (loop *Loop) releaseReplicaLock() {
 	loop.tickMutex.Lock()
 	defer loop.tickMutex.Unlock()
 	if loop.lockConnection == nil {
 		return
 	}
-	_, err := loop.lockConnection.ExecContext(context.Background(),
+	ctx, cancel := context.WithTimeout(context.Background(), replicaLockReleaseTimeout)
+	defer cancel()
+	_, err := loop.lockConnection.ExecContext(ctx,
 		"SELECT pg_advisory_unlock(hashtextextended($1, 0))", replicaLockKey)
 	if err != nil {
 		loop.logger().Warn("release the scheduler replica lock", "error", err)
@@ -490,8 +536,8 @@ func (loop *Loop) releaseReplicaLock() {
 }
 
 // Shutdown stops the loop, waits for running items within ctx, and releases
-// its replica lock. At the deadline it cancels the work with
-// pipeline.ErrServerShutdown and returns ctx.Err.
+// its replica lock. At the deadline it cancels the work with both shutdown
+// causes and returns ctx.Err.
 func (loop *Loop) Shutdown(ctx context.Context) error {
 	loop.mutex.Lock()
 	if !loop.stopped {
@@ -510,7 +556,7 @@ func (loop *Loop) Shutdown(ctx context.Context) error {
 	case <-finished:
 	case <-ctx.Done():
 		shutdownError = ctx.Err()
-		loop.cancelWork(pipeline.ErrServerShutdown)
+		loop.cancelWork(errors.Join(pipeline.ErrServerShutdown, detection.ErrServerShutdown))
 		<-finished
 	}
 	loop.releaseReplicaLock()

@@ -132,6 +132,32 @@ func TestRecordWritesEventFields(t *testing.T) {
 	}
 }
 
+func TestRecordOmitsEmptyRequestAndTraceIDs(t *testing.T) {
+	db := databasetest.New(t)
+	event := validEvent("empty-request-trace")
+
+	if err := audit.Record(db, event); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	var stored struct {
+		RequestID *string `gorm:"column:request_id"`
+		TraceID   *string `gorm:"column:trace_id"`
+	}
+	err := db.Raw(
+		"SELECT request_id, trace_id FROM audit_events WHERE target_id = ?", event.TargetID,
+	).Scan(&stored).Error
+	if err != nil {
+		t.Fatalf("read stored request and trace ids: %v", err)
+	}
+	if stored.RequestID != nil {
+		t.Errorf("stored request_id = %q, want NULL", *stored.RequestID)
+	}
+	if stored.TraceID != nil {
+		t.Errorf("stored trace_id = %q, want NULL", *stored.TraceID)
+	}
+}
+
 func TestRecordRollsBackChangeWhenAuditFails(t *testing.T) {
 	db := databasetest.New(t)
 	if err := db.Exec("CREATE TABLE rollback_probe (id integer PRIMARY KEY, value text NOT NULL)").Error; err != nil {

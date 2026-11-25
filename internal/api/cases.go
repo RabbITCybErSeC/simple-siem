@@ -392,8 +392,6 @@ func writeCaseError(c *gin.Context, logger *slog.Logger, err error) {
 		writeError(c, http.StatusConflict, codeVersionConflict, cases.ErrVersionConflict.Error())
 	case errors.Is(err, cases.ErrCaseClosed):
 		writeError(c, http.StatusConflict, codeStateConflict, cases.ErrCaseClosed.Error())
-	case errors.Is(err, cases.ErrForbidden):
-		writeError(c, http.StatusForbidden, codeForbidden, "permission denied")
 	default:
 		internalError(c, logger, err)
 	}

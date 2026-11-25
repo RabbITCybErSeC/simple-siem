@@ -211,6 +211,81 @@ func TestMigrationRunTriggers(t *testing.T) {
 	}
 }
 
+// TestMigration16AddsAlertOccurrenceDetectionRunIndex pins migration 00016:
+// maintenance deletes detection runs and checks for their occurrences, so that
+// foreign-key lookup must not scan alert_occurrences.
+func TestMigration16AddsAlertOccurrenceDetectionRunIndex(t *testing.T) {
+	db := databasetest.New(t)
+
+	var definition string
+	err := db.Raw(`
+		SELECT indexdef FROM pg_indexes
+		WHERE schemaname = 'public'
+		  AND tablename = 'alert_occurrences'
+		  AND indexname = 'alert_occurrences_detection_run_idx'`).Scan(&definition).Error
+	if err != nil {
+		t.Fatalf("read alert_occurrences indexes: %v", err)
+	}
+	if definition == "" {
+		t.Fatal("migration 00016 did not create alert_occurrences_detection_run_idx")
+	}
+	if !strings.Contains(definition, "(detection_run_id)") {
+		t.Errorf("alert_occurrences_detection_run_idx = %s, want (detection_run_id)", definition)
+	}
+}
+
+func TestDatabaseNameResolvesTheLibpqSetting(t *testing.T) {
+	tests := []struct {
+		name    string
+		rawURL  string
+		want    string
+		wantErr bool
+	}{
+		{
+			name:   "name in the path",
+			rawURL: "postgres://user:pass@db.example:5432/decoy_volume?sslmode=disable",
+			want:   "decoy_volume",
+		},
+		{
+			name:   "dbname query wins over the path",
+			rawURL: "postgres://user:pass@db.example:5432/decoy_volume?sslmode=disable&dbname=simple_siem",
+			want:   "simple_siem",
+		},
+		{
+			name:   "keyword DSN",
+			rawURL: "host=db.example user=user dbname=simple_siem_e2e",
+			want:   "simple_siem_e2e",
+		},
+		{
+			name:    "unparsable URL",
+			rawURL:  "postgres://user:pass@[::1",
+			wantErr: true,
+		},
+		{
+			name:    "empty URL",
+			rawURL:  "  ",
+			wantErr: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := database.DatabaseName(test.rawURL)
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("DatabaseName(%q) = %q, want an error", test.rawURL, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DatabaseName(%q): %v", test.rawURL, err)
+			}
+			if got != test.want {
+				t.Errorf("DatabaseName(%q) = %q, want %q", test.rawURL, got, test.want)
+			}
+		})
+	}
+}
+
 func resetSchema(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	for _, statement := range []string{"DROP SCHEMA public CASCADE", "CREATE SCHEMA public"} {

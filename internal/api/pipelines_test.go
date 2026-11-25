@@ -672,6 +672,7 @@ func TestRuntimeReadPermissions(t *testing.T) {
 		if response.Code != http.StatusOK {
 			t.Errorf("GET %s with READ_ONLY = %d, want 200: %s", target, response.Code, response.Body)
 		}
+		assertNoStore(t, response)
 	}
 	for _, target := range []string{
 		"/api/v1/pipelines/" + runtimePipelineID + "/runs",

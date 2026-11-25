@@ -17,6 +17,7 @@ import (
 
 // Close closes one case for actor and returns the updated detail.
 func (service *Service) Close(ctx context.Context, actor Actor, caseID string, request CloseRequest) (CaseDetail, error) {
+	caseID = strings.ToLower(caseID)
 	if !audit.ValidID(caseID) {
 		return CaseDetail{}, ErrCaseNotFound
 	}
@@ -32,10 +33,11 @@ func (service *Service) Close(ctx context.Context, actor Actor, caseID string, r
 		return CaseDetail{}, err
 	}
 	request.AlertDispositions = dispositions
+	request.Conclusion = conclusion
 
 	var detail CaseDetail
 	err = service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := service.closeCase(tx, actor, caseID, request, conclusion); err != nil {
+		if err := service.closeCase(tx, actor, caseID, request); err != nil {
 			return err
 		}
 		var loadErr error
@@ -58,6 +60,7 @@ func (service *Service) BulkClose(ctx context.Context, actor Actor, request Bulk
 	if err != nil {
 		return nil, err
 	}
+	request.Conclusion = conclusion
 
 	results := make([]BulkCloseResult, 0, len(bulkCases))
 	for _, bulkCase := range bulkCases {
@@ -69,7 +72,7 @@ func (service *Service) BulkClose(ctx context.Context, actor Actor, request Bulk
 			Version:       bulkCase.Version,
 		}
 		closeErr := service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			return service.closeCase(tx, actor, bulkCase.ID, closeRequest, conclusion)
+			return service.closeCase(tx, actor, bulkCase.ID, closeRequest)
 		})
 		switch {
 		case closeErr == nil:
@@ -119,7 +122,7 @@ func (service *Service) bulkCaseSummary(ctx context.Context, caseID string) (*Ca
 // closeCase closes one case inside tx. Alerts are locked before the case row
 // because an alert application locks the alert and then the case; the reverse
 // order would deadlock.
-func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, request CloseRequest, conclusion string) error {
+func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, request CloseRequest) error {
 	var allowed bool
 	err := tx.Raw(`
 		SELECT EXISTS (
@@ -186,7 +189,7 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 		    updated_at = now(),
 		    version = version + 1
 		WHERE id = ?`,
-		request.Outcome, request.ClosureReason, conclusion, actor.UserID, caseID,
+		request.Outcome, request.ClosureReason, request.Conclusion, actor.UserID, caseID,
 	).Error
 	if err != nil {
 		return fmt.Errorf("close case: %w", err)

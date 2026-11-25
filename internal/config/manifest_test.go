@@ -146,9 +146,24 @@ func TestParseDetectionManifest(t *testing.T) {
 			wantErrors:   []string{"available in Phase 3"},
 		},
 		{
+			name:         "fail stalled input policy needs Phase 3",
+			replacements: [][2]string{{"onStalledInput: wait", "onStalledInput: fail"}},
+			wantErrors:   []string{"onStalledInput", "available in Phase 3"},
+		},
+		{
 			name:         "invalid stalled input policy",
 			replacements: [][2]string{{"onStalledInput: wait", "onStalledInput: skip"}},
-			wantErrors:   []string{"onStalledInput", "wait or fail"},
+			wantErrors:   []string{"onStalledInput", "must be wait"},
+		},
+		{
+			name:         "sub-second window size",
+			replacements: [][2]string{{"size: 15m", "size: 1500ms"}},
+			wantErrors:   []string{"window.size", "whole number of seconds"},
+		},
+		{
+			name:         "sub-second window every",
+			replacements: [][2]string{{"every: 5m", "every: 500ms"}},
+			wantErrors:   []string{"window.every", "whole number of seconds"},
 		},
 		{
 			name:         "zero window size",

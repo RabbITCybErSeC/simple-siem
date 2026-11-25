@@ -1804,6 +1804,72 @@ func TestRunWindowNoWaitReportsWindowInProgress(t *testing.T) {
 	}
 }
 
+// A NoWait run must bound its lock waits to persistenceTimeout, so a manual
+// run behind a held lock cannot outlive the HTTP write deadline.
+func TestReserveRunSetsLockTimeout(t *testing.T) {
+	fixture := newRunnerFixture(t, noopDetection{}, configFilesWriting("auth_events"))
+	start, end := fixture.window()
+
+	run := func(noWait bool, allowance time.Duration) (string, error) {
+		var timeout string
+		err := fixture.database.Transaction(func(transaction *gorm.DB) error {
+			if _, err := reserveRun(transaction, fixture.manifest, start, end, allowance, noWait); err != nil {
+				return err
+			}
+			return transaction.Raw("SHOW lock_timeout").Scan(&timeout).Error
+		})
+		return timeout, err
+	}
+
+	t.Run("NoWait uses the persistence timeout", func(t *testing.T) {
+		timeout, err := run(true, 30*time.Second)
+		if err != nil {
+			t.Fatalf("reserveRun() error = %v", err)
+		}
+		if timeout != persistenceTimeout.String() {
+			t.Errorf("lock_timeout for a NoWait run = %q, want %q", timeout, persistenceTimeout)
+		}
+	})
+
+	t.Run("waiting run uses the run allowance", func(t *testing.T) {
+		timeout, err := run(false, 30*time.Second)
+		if err != nil {
+			t.Fatalf("reserveRun() error = %v", err)
+		}
+		if timeout != "30s" {
+			t.Errorf("lock_timeout for a waiting run = %q, want 30s", timeout)
+		}
+	})
+}
+
+// PostgreSQL now() is the transaction start, so reading it at both ends would
+// collapse every run's timestamps. Each end must take the database clock at
+// that moment (clock_timestamp), keeping durations real across replicas.
+func TestRunWindowUsesTheDatabaseClockForBothEnds(t *testing.T) {
+	logic := stubDetection(func(context.Context, Window) ([]Proposal, error) {
+		time.Sleep(20 * time.Millisecond)
+		return nil, nil
+	})
+	fixture := newRunnerFixture(t, logic, configFilesWriting("auth_events"))
+	fixture.markReady(t, "auth_events")
+
+	result, err := fixture.run(t)
+	if err != nil {
+		t.Fatalf("RunWindow() error = %v", err)
+	}
+	if result.DurationMs < 10 {
+		t.Errorf("RunWindow() duration = %dms, want the evaluation span", result.DurationMs)
+	}
+	runs := loadRuns(t, fixture.database)
+	if len(runs) != 1 || runs[0].FinishedAt == nil {
+		t.Fatalf("detection_runs = %+v, want one finished row", runs)
+	}
+	if !runs[0].FinishedAt.After(runs[0].StartedAt) {
+		t.Errorf("run finished_at %s is not after started_at %s",
+			runs[0].FinishedAt, runs[0].StartedAt)
+	}
+}
+
 func TestLastRunsClampsNegativeDuration(t *testing.T) {
 	database := databasetest.New(t)
 	startedAt := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
@@ -2126,6 +2192,58 @@ func TestRecordSkip(t *testing.T) {
 			t.Errorf("skip audit events = %d, want 0", count)
 		}
 	})
+}
+
+func TestScheduledProgressExcludesShutdownInterruptedRun(t *testing.T) {
+	database := databasetest.New(t)
+	base := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
+	end := func(minutes int) time.Time {
+		return base.Add(time.Duration(minutes) * time.Minute)
+	}
+	insertTestRun(t, database, testRunRow{
+		detectionID: "detection-shutdown-progress",
+		status:      RunStatusOK,
+		trigger:     TriggerScheduled,
+		windowStart: end(0).Add(-15 * time.Minute),
+		windowEnd:   end(0),
+		startedAt:   end(-1),
+		revision:    1,
+	})
+	startedAt := end(10).Add(time.Minute)
+	insertTestRun(t, database, testRunRow{
+		detectionID: "detection-shutdown-progress",
+		status:      RunStatusFailed,
+		trigger:     TriggerScheduled,
+		windowStart: end(10).Add(-15 * time.Minute),
+		windowEnd:   end(10),
+		startedAt:   startedAt,
+		revision:    1,
+		runError:    "evaluation failed",
+	})
+	insertTestRun(t, database, testRunRow{
+		detectionID: "detection-shutdown-progress",
+		status:      RunStatusFailed,
+		trigger:     TriggerScheduled,
+		windowStart: end(10).Add(-15 * time.Minute),
+		windowEnd:   end(10),
+		startedAt:   startedAt.Add(time.Minute),
+		revision:    2,
+		runError:    "interrupted by server shutdown",
+	})
+
+	progress, err := ScheduledProgress(context.Background(), database,
+		[]string{"detection-shutdown-progress"})
+	if err != nil {
+		t.Fatalf("ScheduledProgress() error = %v", err)
+	}
+	entry := progress["detection-shutdown-progress"]
+	if entry.Failures != 1 {
+		t.Errorf("Failures = %d, want the shutdown run excluded", entry.Failures)
+	}
+	wantFailedAt := startedAt.Add(time.Second)
+	if !entry.LastFailedAt.Equal(wantFailedAt) {
+		t.Errorf("LastFailedAt = %s, want the real failure's finish %s", entry.LastFailedAt, wantFailedAt)
+	}
 }
 
 func TestScheduledProgress(t *testing.T) {

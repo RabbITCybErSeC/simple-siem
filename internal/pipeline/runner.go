@@ -14,6 +14,7 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/converter"
+	"github.com/RabbITCybErSeC/simple-siem/internal/database"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher"
 	"gorm.io/gorm"
@@ -109,7 +110,7 @@ func phaseOneShape(pipeline config.Pipeline) (phaseOnePipeline, bool) {
 // Run executes one pipeline once and leaves one run record behind. The
 // returned error is non-nil only when no run record could be written.
 func (runner *Runner) Run(ctx context.Context, pipelineID string, options RunOptions) (RunResult, error) {
-	pipeline, found := runner.pipeline(pipelineID)
+	pipeline, found := runner.Pipeline(pipelineID)
 	if !found {
 		return RunResult{}, fmt.Errorf("%w %q", ErrUnknownPipeline, pipelineID)
 	}
@@ -131,9 +132,7 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string, options RunOpt
 		}
 		result, err := runner.recordFailedBeforeStart(ctx, pipeline, shape, trigger, options, cause)
 		if err != nil {
-			runner.logger().Error("pipeline run: record the failed run",
-				"pipeline", pipeline.ID, "run", options.RunID, "error", cause, "record_error", err)
-			return RunResult{}, err
+			return RunResult{}, errors.Join(cause, err)
 		}
 		return result, nil
 	}
@@ -479,7 +478,6 @@ func (runner *Runner) recordEndedRun(ctx context.Context, pipeline config.Pipeli
 		result.WindowStart = window.Start
 		result.WindowEnd = window.End
 	}
-	finishedAt := time.Now().UTC()
 
 	var row runRow
 	err := runner.Database.WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
@@ -495,13 +493,16 @@ func (runner *Runner) recordEndedRun(ctx context.Context, pipeline config.Pipeli
 			Error:       dataset.OptionalText(message),
 			FetchErrors: []fetchErrorRow{},
 			Warnings:    []string{},
-			FinishedAt:  &finishedAt,
 		}
 		if window != nil {
 			row.WindowStart = &window.Start
 			row.WindowEnd = &window.End
 		}
-		return transaction.Create(&row).Error
+		if err := transaction.Create(&row).Error; err != nil {
+			return err
+		}
+		return transaction.Model(&runRow{}).Where("id = ?", row.ID).
+			Update("finished_at", gorm.Expr("now()")).Error
 	})
 	if err != nil {
 		return RunResult{}, fmt.Errorf("pipeline %q: record the %s run: %w",
@@ -684,7 +685,8 @@ func computeWindow(now time.Time, watermark dataset.Watermark, schedule config.S
 	return window
 }
 
-func (runner *Runner) pipeline(pipelineID string) (config.Pipeline, bool) {
+// Pipeline returns one configured pipeline by id.
+func (runner *Runner) Pipeline(pipelineID string) (config.Pipeline, bool) {
 	for _, pipeline := range runner.Files.Pipelines {
 		if pipeline.ID == pipelineID {
 			return pipeline, true
@@ -807,4 +809,69 @@ func failureStatus(ctx, runContext context.Context, timeout time.Duration, cause
 // the run's outcome.
 func contextEnded(ctx, runContext context.Context) bool {
 	return ctx.Err() != nil || runContext.Err() != nil
+}
+
+// LastRuns returns the newest run of each pipeline, keyed by pipeline id. A
+// lateral probe per id walks the pipeline_runs_pipeline_started index once for
+// each requested pipeline; DISTINCT ON would read every run row.
+func LastRuns(ctx context.Context, db *gorm.DB, pipelineIDs []string) (map[string]RunSummary, error) {
+	summaries := make(map[string]RunSummary, len(pipelineIDs))
+	if len(pipelineIDs) == 0 {
+		return summaries, nil
+	}
+
+	array, arguments := database.TextArray(pipelineIDs)
+	var rows []lastRunRow
+	err := db.WithContext(ctx).Raw(`
+		SELECT runs.* FROM unnest(`+array+`) AS ids(pipeline_id)
+		CROSS JOIN LATERAL (
+			SELECT id, pipeline_id, status, trigger, records_written, started_at, finished_at
+			FROM pipeline_runs
+			WHERE pipeline_runs.pipeline_id = ids.pipeline_id
+			ORDER BY started_at DESC, id DESC
+			LIMIT 1
+		) AS runs`, arguments...).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("read the last run of %d pipelines: %w", len(pipelineIDs), err)
+	}
+	for _, row := range rows {
+		summaries[row.PipelineID] = RunSummary{
+			ID:             row.ID,
+			Status:         RunStatus(row.Status),
+			Trigger:        Trigger(row.Trigger),
+			RecordsWritten: row.RecordsWritten,
+			StartedAt:      row.StartedAt,
+			FinishedAt:     row.FinishedAt,
+		}
+	}
+	return summaries, nil
+}
+
+// LastScheduledStarts returns when the newest SCHEDULED run of each pipeline
+// started, keyed by pipeline id; pipelines without one are absent.
+func LastScheduledStarts(ctx context.Context, db *gorm.DB, pipelineIDs []string) (map[string]time.Time, error) {
+	starts := make(map[string]time.Time, len(pipelineIDs))
+	if len(pipelineIDs) == 0 {
+		return starts, nil
+	}
+
+	array, arguments := database.TextArray(pipelineIDs)
+	var rows []lastScheduledRow
+	err := db.WithContext(ctx).Raw(`
+		SELECT runs.pipeline_id, runs.started_at FROM unnest(`+array+`) AS ids(pipeline_id)
+		CROSS JOIN LATERAL (
+			SELECT pipeline_id, started_at
+			FROM pipeline_runs
+			WHERE pipeline_runs.pipeline_id = ids.pipeline_id
+			  AND trigger = 'SCHEDULED'
+			ORDER BY started_at DESC, id DESC
+			LIMIT 1
+		) AS runs`, arguments...).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("read the last scheduled start of %d pipelines: %w", len(pipelineIDs), err)
+	}
+	for _, row := range rows {
+		starts[row.PipelineID] = row.StartedAt
+	}
+	return starts, nil
 }

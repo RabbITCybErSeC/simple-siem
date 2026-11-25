@@ -24,6 +24,7 @@ import (
 func TestRedact(t *testing.T) {
 	event := udm.Event{
 		Principal: udm.Noun{Hostname: "web01"},
+		Network:   udm.Network{SessionID: "sess-abc"},
 		Additional: map[string]string{
 			"session_token":         "abc",
 			"apiKey":                "key",
@@ -56,6 +57,12 @@ func TestRedact(t *testing.T) {
 	}
 	if redacted.Principal.Hostname != "web01" {
 		t.Errorf("principal hostname = %q, want web01", redacted.Principal.Hostname)
+	}
+	if redacted.Network.SessionID != redactedValue {
+		t.Errorf("network session id = %q, want %q", redacted.Network.SessionID, redactedValue)
+	}
+	if event.Network.SessionID != "sess-abc" {
+		t.Errorf("Redact changed the input session id to %q", event.Network.SessionID)
 	}
 	if !maps.Equal(event.Additional, original) {
 		t.Error("Redact changed the input event's additional map")
@@ -101,6 +108,38 @@ func TestRedactDetails(t *testing.T) {
 	}
 	if got := RedactDetails(nil); got != nil {
 		t.Errorf("RedactDetails(nil) = %v, want nil", got)
+	}
+}
+
+func TestRedactIdentity(t *testing.T) {
+	userName := "alice"
+	sessionToken := "s3cr3t"
+	identity := map[string]*string{
+		"user.name":                &userName,
+		"host.name":                nil,
+		"additional.session_token": &sessionToken,
+		"network.session_id":       nil,
+	}
+
+	redacted := RedactIdentity(identity)
+
+	if redacted["user.name"] == nil || *redacted["user.name"] != "alice" {
+		t.Errorf("user.name = %v, want alice", redacted["user.name"])
+	}
+	if redacted["host.name"] != nil {
+		t.Errorf("host.name = %v, want nil", redacted["host.name"])
+	}
+	if redacted["additional.session_token"] == nil || *redacted["additional.session_token"] != redactedValue {
+		t.Errorf("additional.session_token = %v, want %q", redacted["additional.session_token"], redactedValue)
+	}
+	if redacted["network.session_id"] != nil {
+		t.Errorf("network.session_id = %v, want nil preserved", redacted["network.session_id"])
+	}
+	if *identity["additional.session_token"] != "s3cr3t" {
+		t.Error("RedactIdentity mutated the input map")
+	}
+	if got := RedactIdentity(nil); got != nil {
+		t.Errorf("RedactIdentity(nil) = %v, want nil", got)
 	}
 }
 
@@ -236,6 +275,11 @@ func TestListAlerts(t *testing.T) {
 				[]string{seed.One, seed.Two, seed.Three, seed.Four},
 			},
 			{
+				"last event before",
+				ListFilter{To: timePointer(base.Add(2 * time.Hour))},
+				[]string{seed.Three, seed.Four, seed.Five, seed.Six},
+			},
+			{
 				"first event from",
 				ListFilter{From: timePointer(base), TimeField: timeFieldFirstEventAt},
 				[]string{seed.One, seed.Two},
@@ -341,8 +385,10 @@ func TestGetAlert(t *testing.T) {
 	db := databasetest.New(t)
 	reader := &Reader{Database: db}
 	userName := "alice"
+	sessionToken := "s3cr3t"
 	subject := udm.Event{
 		Principal: udm.Noun{Hostname: "web01"},
+		Network:   udm.Network{SessionID: "sess-abc"},
 		Additional: map[string]string{
 			"api-key":               "key",
 			"X-Api-Key":             "mixed",
@@ -360,8 +406,12 @@ func TestGetAlert(t *testing.T) {
 		CreatedAt:    testEventTime.Add(-time.Hour),
 		Subject:      subject,
 		Details:      map[string]string{"apiKey": "key", "host": "web01"},
-		Identity:     map[string]*string{"user.name": &userName, "host.name": nil},
-		Coalescing:   true,
+		Identity: map[string]*string{
+			"user.name":                &userName,
+			"host.name":                nil,
+			"additional.session_token": &sessionToken,
+		},
+		Coalescing: true,
 	})
 	caseReference := insertReadCase(t, db, alertID, "detection-a", "MALICIOUS", "CONFIRMED_THREAT")
 	firstRun := insertRun(t, db, "detection-a")
@@ -409,12 +459,21 @@ func TestGetAlert(t *testing.T) {
 			t.Errorf("identity hash/version/coalescing = %q/%d/%t",
 				detail.AlertIdentityHash, detail.IdentitySchemaVersion, detail.Coalescing)
 		}
-		wantIdentity := map[string]*string{"user.name": &userName, "host.name": nil}
+		redactedToken := redactedValue
+		wantIdentity := map[string]*string{
+			"user.name":                &userName,
+			"host.name":                nil,
+			"additional.session_token": &redactedToken,
+		}
 		if !reflect.DeepEqual(detail.Identity, wantIdentity) {
 			t.Errorf("identity = %v, want %v", detail.Identity, wantIdentity)
 		}
 		if detail.Subject.Principal.Hostname != "web01" {
 			t.Errorf("subject hostname = %q, want web01", detail.Subject.Principal.Hostname)
+		}
+		if detail.Subject.Network.SessionID != redactedValue {
+			t.Errorf("subject network session id = %q, want %q",
+				detail.Subject.Network.SessionID, redactedValue)
 		}
 		for _, key := range []string{"api-key", "X-Api-Key", "headers.authorization"} {
 			if got := detail.Subject.Additional[key]; got != redactedValue {
@@ -585,6 +644,7 @@ func TestAlertEvidence(t *testing.T) {
 	cachedUDM := udm.Event{
 		Metadata:  udm.Metadata{EventTimestamp: cachedTime, EventType: udm.EventTypeUserLogin},
 		Principal: udm.Noun{Hostname: "web01"},
+		Network:   udm.Network{SessionID: "sess-abc"},
 		Additional: map[string]string{
 			"api-key":               "key",
 			"X-Api-Key":             "mixed",
@@ -653,6 +713,10 @@ func TestAlertEvidence(t *testing.T) {
 	}
 	if cached.UDM.Principal.Hostname != "web01" {
 		t.Errorf("cached hostname = %q, want web01", cached.UDM.Principal.Hostname)
+	}
+	if cached.UDM.Network.SessionID != redactedValue {
+		t.Errorf("cached network session id = %q, want %q",
+			cached.UDM.Network.SessionID, redactedValue)
 	}
 	for _, key := range []string{"api-key", "X-Api-Key", "headers.authorization"} {
 		if got := cached.UDM.Additional[key]; got != redactedValue {

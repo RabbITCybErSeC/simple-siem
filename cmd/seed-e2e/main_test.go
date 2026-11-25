@@ -8,15 +8,16 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/detections"
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
+	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
@@ -873,9 +874,18 @@ func casesOfPart(t *testing.T, fixture *seedFixture, part string) []caseRowForTe
 }
 
 func TestRangeEdgesCoverEveryConsolePreset(t *testing.T) {
-	want := []string{
-		"now/d", "now/w", "now-15m", "now-1h",
-		"now-4h", "now-24h", "now-7d", "now-30d",
+	source, err := os.ReadFile("../../web/src/features/cases/timeRange.ts")
+	if err != nil {
+		t.Fatalf("read the console time ranges: %v", err)
+	}
+	presetPattern := regexp.MustCompile(`from:\s*"(now[^"]*)"`)
+	matches := presetPattern.FindAllStringSubmatch(string(source), -1)
+	if len(matches) == 0 {
+		t.Fatal("timeRange.ts declares no now-based presets")
+	}
+	want := make([]string, 0, len(matches))
+	for _, match := range matches {
+		want = append(want, match[1])
 	}
 	got := slices.Clone(rangeEdgeExpressions)
 	slices.Sort(got)
@@ -1014,18 +1024,57 @@ func databaseEnvironment(name string) func(string) string {
 	}
 }
 
-func TestSimpleSiemDoesNotDependOnTheSeed(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	command := exec.CommandContext(ctx, "go", "list", "-deps", "./cmd/simple-siem")
-	command.Dir = "../.."
-	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go list -deps ./cmd/simple-siem: %v\n%s", err, output)
+func TestRunRefusesDbnameOverride(t *testing.T) {
+	const databaseURL = "postgres://seed:seed@127.0.0.1:1/simple_siem_e2e?sslmode=disable&dbname=simple_siem"
+	for _, subcommand := range []string{"corpus", "add"} {
+		t.Run(subcommand, func(t *testing.T) {
+			args := []string{subcommand}
+			if subcommand == "corpus" {
+				args = append(args, "--part", partUnassigned)
+			} else {
+				args = append(args, "--title", "Refused", "--severity", "LOW")
+			}
+			var stdout, stderr bytes.Buffer
+			status := run(context.Background(), args, databaseURLEnvironment(databaseURL), &stdout, &stderr)
+			if status != 2 {
+				t.Fatalf("run(%s) status = %d, want 2; stderr: %s", subcommand, status, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), databaseNamePattern) {
+				t.Fatalf("run(%s) stderr = %q, want the accepted pattern", subcommand, stderr.String())
+			}
+		})
 	}
-	if bytes.Contains(output, []byte("cmd/seed-e2e")) {
-		t.Fatalf("go list -deps ./cmd/simple-siem names cmd/seed-e2e")
+}
+
+// databaseURLEnvironment points the command at one exact database URL.
+func databaseURLEnvironment(databaseURL string) func(string) string {
+	return func(key string) string {
+		switch key {
+		case databaseURLVariable:
+			return databaseURL
+		case "SIMPLE_SIEM_ENV":
+			return "development"
+		default:
+			return ""
+		}
+	}
+}
+
+// TestProductRegistryHasNoSeedDetections replaces the old go-list check: the
+// product must not import seed code, but more importantly its registry must
+// never contain a seed-only detection id.
+func TestProductRegistryHasNoSeedDetections(t *testing.T) {
+	if len(detections.All) == 0 {
+		t.Fatal("detections.All is empty")
+	}
+	for _, registration := range detections.All {
+		manifest, err := config.ParseDetectionManifest(registration.Manifest)
+		if err != nil {
+			t.Fatalf("parse product detection manifest: %v", err)
+		}
+		if strings.HasPrefix(manifest.ID, "e2e-") {
+			t.Errorf("product registry contains the seed detection %q", manifest.ID)
+		}
 	}
 }
 

@@ -67,6 +67,30 @@ test.describe("the contract guard", () => {
       },
     },
     {
+      name: "an Authorization header on an API request",
+      expected: "GET /api/v1/me: unexpected authorization header",
+      send: async (page) => {
+        await page.evaluate(async (headers) => {
+          await fetch("/api/v1/me", {
+            headers: { ...headers, Authorization: "Bearer x" },
+          });
+        }, BROWSER_HEADERS);
+      },
+    },
+    {
+      name: "a POST body that is not JSON",
+      expected: "POST /api/v1/auth/login: content-type must be application/json",
+      send: async (page) => {
+        await page.evaluate(async (headers) => {
+          await fetch("/api/v1/auth/login", {
+            method: "POST",
+            headers,
+            body: "not json",
+          });
+        }, BROWSER_HEADERS);
+      },
+    },
+    {
       name: "a POST without the required header",
       expected: "POST /api/v1/auth/logout: missing x-requested-with header",
       send: async (page) => {
@@ -107,6 +131,30 @@ test.describe("the contract guard", () => {
       expect(api.violations, name).toContain(expected);
       api.violations.splice(0);
     }
+  });
+
+  test("records an unplanned 5xx response", async ({ page, api }) => {
+    await page.goto("/");
+    // Deliberately not injectFault: the guard must fail a 5xx it did not mark.
+    await page.route(/\/api\/v1\/cases\/counts(?:\?.*)?$/, (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { code: "INTERNAL_ERROR", message: "boom" },
+        }),
+      }),
+    );
+
+    const status = await page.evaluate(async (headers) => {
+      const response = await fetch("/api/v1/cases/counts", { headers });
+      return response.status;
+    }, BROWSER_HEADERS);
+    expect(status, "server status").toBe(500);
+    expect(api.violations).toContain(
+      "GET /api/v1/cases/counts: server error 500",
+    );
+    api.violations.splice(0);
   });
 
   test("injects one 500 and lets a concurrent request reach the server", async ({

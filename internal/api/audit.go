@@ -19,7 +19,6 @@ type auditHandler struct {
 }
 
 func (events auditHandler) list(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	query, ok := allowedQuery(c,
 		"eventName", "eventCategory", "eventOutcome", "actorId", "action",
 		"targetType", "targetId", "requestId", "traceId",
@@ -76,7 +75,6 @@ func (events auditHandler) list(c *gin.Context) {
 }
 
 func (events auditHandler) get(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	eventID, ok := pathUUID(c, "auditEventId", "audit event not found")
 	if !ok {
 		return

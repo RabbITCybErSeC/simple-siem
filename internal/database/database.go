@@ -15,6 +15,7 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 	"gorm.io/driver/postgres"
@@ -26,7 +27,7 @@ import (
 const (
 	slowQueryThreshold = 200 * time.Millisecond
 	pingTimeout        = 5 * time.Second
-	// shortcut: pool of 20 fits one run per process (each run holds up to three connections); make it configurable above the maximum concurrent runs when the Phase 3 scheduler lands
+	// shortcut: a pool of 20 covers one replica lock, 4 scheduled pipelines, 4 manual pipelines, and 2 manual detections (19 of 20); make it configurable above the maximum concurrent runs when the Phase 3 scheduler lands
 	maxOpenConnections = 20
 	maxIdleConnections = 5
 	connectionLifetime = 30 * time.Minute
@@ -81,6 +82,20 @@ func Open(ctx context.Context, settings config.Config) (*gorm.DB, error) {
 		return nil, openError(err, settings.DatabaseURL)
 	}
 	return db, nil
+}
+
+// DatabaseName resolves the database a PostgreSQL URL or DSN names. libpq's
+// dbname setting wins over the URL path, so a seed guard must read it here
+// rather than parsing the path itself.
+func DatabaseName(rawURL string) (string, error) {
+	if strings.TrimSpace(rawURL) == "" {
+		return "", errors.New("database URL is empty")
+	}
+	settings, err := pgconn.ParseConfig(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("parse database URL: %w", err)
+	}
+	return settings.Database, nil
 }
 
 // CheckSchema fails unless the database schema exactly matches the newest

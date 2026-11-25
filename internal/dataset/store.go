@@ -152,8 +152,9 @@ func (store *PostgresStore) WriteBatch(ctx context.Context, transaction *gorm.DB
 	}
 
 	if len(batch.Quarantined) > 0 {
-		rows := make([]quarantineRow, len(batch.Quarantined))
-		for index, record := range batch.Quarantined {
+		records := lastQuarantinedPerKey(batch.Quarantined)
+		rows := make([]quarantineRow, len(records))
+		for index, record := range records {
 			rows[index] = quarantineRowFromRecord(datasetName, batch.RunID, record)
 		}
 		err := database.Clauses(clause.OnConflict{
@@ -340,6 +341,24 @@ func lastRecordPerKey(records []Record) []Record {
 			eventTime: record.EventTime.UTC().Truncate(time.Microsecond).UnixNano(),
 			hash:      string(record.Key.Hash()),
 		}
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		kept = append(kept, record)
+	}
+	slices.Reverse(kept)
+	return kept
+}
+
+// lastQuarantinedPerKey keeps the last quarantined record per source key in
+// input order, for the same reason as lastRecordPerKey.
+func lastQuarantinedPerKey(records []QuarantinedRecord) []QuarantinedRecord {
+	seen := make(map[string]struct{}, len(records))
+	kept := make([]QuarantinedRecord, 0, len(records))
+	for index := len(records) - 1; index >= 0; index-- {
+		record := records[index]
+		key := string(record.Key.Hash())
 		if _, duplicate := seen[key]; duplicate {
 			continue
 		}

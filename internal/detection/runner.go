@@ -29,6 +29,11 @@ var (
 	ErrInvalidSkipReason = errors.New("invalid skip reason")
 )
 
+// ErrServerShutdown marks a run canceled by the process leaving, so it is not
+// a failed attempt and the window is retried on restart. It mirrors
+// pipeline.ErrServerShutdown without importing the pipeline package.
+var ErrServerShutdown = errors.New("interrupted by server shutdown")
+
 // errApplyAlerts marks an alert application failure, so the run records a
 // FAILED row instead of returning with no row.
 var errApplyAlerts = errors.New("apply alerts")
@@ -144,7 +149,12 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 			inputs:   declaredInputs(manifest),
 			budget:   newRowBudget(manifest.Budgets.MaxRows),
 		}
-		startedAt = time.Now().UTC()
+		// clock_timestamp(), not now(): now() is the transaction start, so
+		// both ends of one run's transaction would share it and every run
+		// would report a zero duration. Both still come from the database.
+		if err := transaction.Raw("SELECT clock_timestamp()").Scan(&startedAt).Error; err != nil {
+			return fmt.Errorf("read the database clock: %w", err)
+		}
 		outcome := evaluate(ctx, manifest, registration.Logic, window)
 
 		result = RunResult{
@@ -163,7 +173,10 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 			result.Error = outcome.err.Error()
 		}
 
-		finishedAt := time.Now().UTC()
+		var finishedAt time.Time
+		if err := transaction.Raw("SELECT clock_timestamp()").Scan(&finishedAt).Error; err != nil {
+			return fmt.Errorf("read the database clock: %w", err)
+		}
 		result.DurationMs = finishedAt.Sub(startedAt).Milliseconds()
 		run := runRow{
 			DetectionID:      manifest.ID,
@@ -334,7 +347,10 @@ func (runner *Runner) RecordSkip(ctx context.Context, registration Registration,
 		if err != nil {
 			return err
 		}
-		now := time.Now().UTC()
+		var now time.Time
+		if err := transaction.Raw("SELECT now()").Scan(&now).Error; err != nil {
+			return fmt.Errorf("read the database clock: %w", err)
+		}
 		skip = runRow{
 			DetectionID:      manifest.ID,
 			DetectionVersion: manifest.Version,
@@ -396,7 +412,10 @@ func (runner *Runner) recordApplyFailure(ctx context.Context, manifest config.De
 		if err != nil {
 			return err
 		}
-		finishedAt := time.Now().UTC()
+		var finishedAt time.Time
+		if err := transaction.Raw("SELECT clock_timestamp()").Scan(&finishedAt).Error; err != nil {
+			return fmt.Errorf("read the database clock: %w", err)
+		}
 		failure = runRow{
 			DetectionID:      manifest.ID,
 			DetectionVersion: manifest.Version,
@@ -511,14 +530,18 @@ func (runner *Runner) checkInputsReady(ctx context.Context, manifest config.Dete
 }
 
 // reserveRun takes the window lock and returns the next revision. Both the
-// normal run and the apply-failure record reserve through it.
+// normal run and the apply-failure record reserve through it. A NoWait run
+// bounds its lock wait to persistenceTimeout instead of omitting the timeout,
+// so it cannot outlive the caller's HTTP write deadline.
 func reserveRun(transaction *gorm.DB, manifest config.DetectionManifest,
 	windowStart, windowEnd time.Time, allowance time.Duration, noWait bool) (int, error) {
-	if !noWait {
-		err := transaction.Exec(fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", allowance.Milliseconds())).Error
-		if err != nil {
-			return 0, fmt.Errorf("set the run lock wait: %w", err)
-		}
+	lockTimeout := allowance
+	if noWait {
+		lockTimeout = persistenceTimeout
+	}
+	err := transaction.Exec(fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", lockTimeout.Milliseconds())).Error
+	if err != nil {
+		return 0, fmt.Errorf("set the run lock wait: %w", err)
 	}
 	if err := lockWindow(transaction, manifest.ID, windowStart, windowEnd, noWait); err != nil {
 		return 0, err
@@ -631,14 +654,16 @@ func ScheduledProgress(ctx context.Context, db *gorm.DB, detectionIDs []string) 
 
 	// Ordering by started_at is enough because the loop runs one detection's
 	// scheduled rows oldest window first, so a later start is a later window
-	// (design D4).
+	// (design D4). Shutdown-interrupted runs are neither failures nor retry
+	// anchors: the window is retried on restart.
 	array, arguments := database.TextArray(detectionIDs)
 	arguments = append(arguments, SkipReasonFailedAttempts, SkipReasonRetention,
-		SkipReasonFailedAttempts, SkipReasonRetention)
+		SkipReasonFailedAttempts, SkipReasonRetention, ErrServerShutdown.Error())
 	var rows []progressRow
 	err := db.WithContext(ctx).Raw(`
 		SELECT ids.detection_id, done.window_end AS last_done,
-		       pending.window_end AS pending_end, coalesce(pending.failures, 0) AS failures
+		       pending.window_end AS pending_end, coalesce(pending.failures, 0) AS failures,
+		       pending.last_failed_at
 		FROM unnest(`+array+`) AS ids(detection_id)
 		LEFT JOIN LATERAL (
 			SELECT window_end, started_at FROM detection_runs
@@ -647,9 +672,11 @@ func ScheduledProgress(ctx context.Context, db *gorm.DB, detectionIDs []string) 
 			ORDER BY started_at DESC, id DESC LIMIT 1
 		) AS done ON true
 		LEFT JOIN LATERAL (
-			SELECT window_end, count(*) AS failures FROM detection_runs
+			SELECT window_end, count(*) AS failures, max(finished_at) AS last_failed_at
+			FROM detection_runs
 			WHERE detection_id = ids.detection_id AND trigger = 'SCHEDULED'
 			  AND status <> 'OK' AND error IS DISTINCT FROM ? AND error IS DISTINCT FROM ?
+			  AND error IS DISTINCT FROM ?
 			  AND (done.started_at IS NULL OR started_at > done.started_at)
 			GROUP BY window_end ORDER BY window_end LIMIT 1
 		) AS pending ON true`, arguments...).Scan(&rows).Error
@@ -664,6 +691,9 @@ func ScheduledProgress(ctx context.Context, db *gorm.DB, detectionIDs []string) 
 		}
 		if row.PendingEnd != nil {
 			entry.PendingEnd = *row.PendingEnd
+		}
+		if row.LastFailedAt != nil {
+			entry.LastFailedAt = *row.LastFailedAt
 		}
 		entry.Failures = row.Failures
 		if entry.LastDone.IsZero() && entry.PendingEnd.IsZero() {

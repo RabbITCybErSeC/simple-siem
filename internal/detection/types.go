@@ -72,6 +72,10 @@ const (
 	RunStatusTimedOut RunStatus = "TIMED_OUT"
 )
 
+// PanicMessage is the only panic detail a client sees; the full stack stays in
+// the logs and in detection_runs.error for operators.
+const PanicMessage = "panic in detection logic"
+
 // RunOptions changes how one run treats its proposals and its window lock.
 type RunOptions struct {
 	Shadow    bool // store proposals even when the detection is ENABLED
@@ -133,17 +137,19 @@ type RunSummary struct {
 
 // Progress is where a detection's scheduled windows stand.
 type Progress struct {
-	LastDone   time.Time // newest window_end of a SCHEDULED run that is OK or a skip record; zero when none
-	PendingEnd time.Time // smallest window_end of a later SCHEDULED run that is neither; zero when none
-	Failures   int       // SCHEDULED runs for PendingEnd that are neither OK nor skip records
+	LastDone     time.Time // newest window_end of a SCHEDULED run that is OK or a skip record; zero when none
+	PendingEnd   time.Time // smallest window_end of a later SCHEDULED run that is neither; zero when none
+	Failures     int       // SCHEDULED runs for PendingEnd that are neither OK, a skip record, nor a shutdown interruption
+	LastFailedAt time.Time // newest finished_at among those runs; zero when none
 }
 
 // progressRow is one row of the ScheduledProgress probe.
 type progressRow struct {
-	DetectionID string     `gorm:"column:detection_id"`
-	LastDone    *time.Time `gorm:"column:last_done"`
-	PendingEnd  *time.Time `gorm:"column:pending_end"`
-	Failures    int        `gorm:"column:failures"`
+	DetectionID  string     `gorm:"column:detection_id"`
+	LastDone     *time.Time `gorm:"column:last_done"`
+	PendingEnd   *time.Time `gorm:"column:pending_end"`
+	Failures     int        `gorm:"column:failures"`
+	LastFailedAt *time.Time `gorm:"column:last_failed_at"`
 }
 
 // Identity is an alert proposal's coalescing key: the hash and the normalized
@@ -239,11 +245,14 @@ func (budget *rowBudget) count() int {
 }
 
 // evaluation is the outcome of one evaluation before persistence. err is set
-// for every status other than RunStatusOK.
+// for every status other than RunStatusOK. panicked marks a recovered panic,
+// whose err keeps the full stack for the run row while clients see only
+// PanicMessage.
 type evaluation struct {
 	status    RunStatus
 	proposals []Proposal
 	err       error
+	panicked  bool
 }
 
 // runRow is one detection_runs row.

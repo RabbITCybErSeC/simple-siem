@@ -12,7 +12,6 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
-	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
@@ -186,26 +185,13 @@ func runSeedCommand(ctx context.Context, getenv func(string) string, stdout, std
 // checkDatabaseName refuses, before any connection, a database that is not one
 // of the end-to-end databases. It prints the accepted pattern, never the URL.
 func checkDatabaseName(getenv func(string) string, stderr io.Writer) int {
-	name, err := databaseName(getenv(databaseURLVariable))
+	name, err := database.DatabaseName(getenv(databaseURLVariable))
 	if err == nil && e2eDatabaseName.MatchString(name) {
 		return 0
 	}
 	_, _ = fmt.Fprintf(stderr, "refusing %s: database %q does not match %s\n",
 		databaseURLVariable, name, databaseNamePattern)
 	return 2
-}
-
-// databaseName extracts the database name from a PostgreSQL URL.
-func databaseName(raw string) (string, error) {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return "", err
-	}
-	name := strings.TrimPrefix(parsed.Path, "/")
-	if name == "" || strings.Contains(name, "/") {
-		return name, errors.New("the URL names no database")
-	}
-	return name, nil
 }
 
 // openSeedDatabase opens and checks the schema exactly as the server does. It

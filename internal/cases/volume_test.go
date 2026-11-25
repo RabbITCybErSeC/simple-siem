@@ -85,6 +85,9 @@ func TestVolumeBudgets(t *testing.T) {
 	if databaseURL == "" {
 		t.Skip("set by make volume only")
 	}
+	if err := checkVolumeDatabaseName(databaseURL); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx := context.Background()
 	volumeDatabase, err := database.Open(ctx, config.Config{DatabaseURL: databaseURL})
@@ -146,6 +149,38 @@ func TestVolumeBudgets(t *testing.T) {
 		}
 		t.Logf("%-30s %8.1f ms %8d ms  %s", result.name, milliseconds, result.budget.Milliseconds(), status)
 	}
+}
+
+// TestVolumeGuardResolvesDbnameOverride pins the guard to libpq's resolved
+// dbname: a decoy _volume path must not hide a non-volume target.
+func TestVolumeGuardResolvesDbnameOverride(t *testing.T) {
+	refused := []string{
+		"postgres://user:pass@db.example:5432/decoy_volume?sslmode=disable&dbname=simple_siem",
+		"postgres://user:pass@db.example:5432/simple_siem?sslmode=disable",
+	}
+	for _, databaseURL := range refused {
+		if err := checkVolumeDatabaseName(databaseURL); err == nil {
+			t.Errorf("checkVolumeDatabaseName(%q) accepted the URL", databaseURL)
+		}
+	}
+	accepted := "postgres://user:pass@db.example:5432/simple_siem_volume?sslmode=disable"
+	if err := checkVolumeDatabaseName(accepted); err != nil {
+		t.Errorf("checkVolumeDatabaseName(%q): %v", accepted, err)
+	}
+}
+
+// checkVolumeDatabaseName refuses a target whose resolved database name does
+// not end in _volume.
+func checkVolumeDatabaseName(databaseURL string) error {
+	name, err := database.DatabaseName(databaseURL)
+	if err != nil {
+		return fmt.Errorf("parse volume database URL: %w", err)
+	}
+	if !strings.HasSuffix(name, "_volume") {
+		return fmt.Errorf(
+			"refusing database %q: the volume test reads only a database whose name ends in _volume", name)
+	}
+	return nil
 }
 
 // logCaseIndexSizes prints the size of every cases index, so each volume run

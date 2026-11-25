@@ -9,7 +9,7 @@ import type {
 import type { CaseDetail } from "../../src/features/cases/detail/types.ts";
 import type { CaseStatus } from "../../src/features/cases/types.ts";
 import { toSecondIso } from "../../src/features/cases/timeRange.ts";
-import { ContractGuard } from "./api.ts";
+import { ContractGuard, markInjectedFault } from "./api.ts";
 import { API_PREFIX } from "./routes.ts";
 import type { SeededCase } from "./seed.ts";
 
@@ -273,6 +273,7 @@ export async function injectFault(
       return;
     }
     remaining -= 1;
+    markInjectedFault(route.request());
     if (response === "abort") {
       await route.abort();
     } else {

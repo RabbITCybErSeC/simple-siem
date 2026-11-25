@@ -248,6 +248,8 @@ func requirePermission(service *auth.Service, logger *slog.Logger, permissions .
 // same body and audit event.
 func denyPermission(c *gin.Context, service *auth.Service, logger *slog.Logger, actor auth.Actor, permissions ...string) {
 	recordPermissionDenial(c, service, logger, actor, permissions...)
+	// requirePermission can be mounted outside the authenticated group, so the
+	// refusal keeps its own no-store header.
 	c.Header("Cache-Control", "no-store")
 	c.AbortWithStatusJSON(http.StatusForbidden, errorResponse{
 		Error: errorDetail{Code: codeForbidden, Message: "permission denied"},
@@ -276,7 +278,8 @@ func recordPermissionDenial(c *gin.Context, service *auth.Service, logger *slog.
 // internalError keeps database and configuration details out of responses while
 // attaching the request id to the log line.
 func internalError(c *gin.Context, logger *slog.Logger, err error) {
-	logger.Error("auth request failed",
+	logger.Error("request failed",
+		"route", c.FullPath(),
 		"request_id", c.GetString(RequestIDKey),
 		"error", err,
 	)
@@ -384,7 +387,6 @@ func (authentication authHandler) logout(c *gin.Context) {
 }
 
 func (authentication authHandler) me(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	actor := c.MustGet(ActorKey).(auth.Actor)
 	user, roles, err := authentication.service.CurrentUser(c.Request.Context(), actor)
 	if err != nil {

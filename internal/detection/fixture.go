@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"runtime/debug"
@@ -127,7 +128,11 @@ func EvaluateFixtureData(registration Registration, manifest config.DetectionMan
 	}
 	outcome := evaluate(context.Background(), manifest, registration.Logic, window)
 	if outcome.status != RunStatusOK {
-		return FixtureResult{Differences: []string{fmt.Sprintf("run %s: %v", outcome.status, outcome.err)}}, nil
+		message := fmt.Sprintf("run %s: %v", outcome.status, outcome.err)
+		if outcome.panicked {
+			message = fmt.Sprintf("run %s: %s", outcome.status, PanicMessage)
+		}
+		return FixtureResult{Differences: []string{message}}, nil
 	}
 
 	result := FixtureResult{Proposals: outcome.proposals}
@@ -174,6 +179,9 @@ func evaluate(ctx context.Context, manifest config.DetectionManifest, logic Dete
 		// shortcut: a detection stuck without reading keeps its goroutine
 		// after TIMED_OUT; Phase 6 worker processes give each run a killable
 		// process.
+		if errors.Is(context.Cause(ctx), ErrServerShutdown) {
+			return evaluation{status: RunStatusFailed, err: ErrServerShutdown}
+		}
 		if err := ctx.Err(); err != nil {
 			return evaluation{status: RunStatusFailed, err: err}
 		}
@@ -185,7 +193,12 @@ func evaluate(ctx context.Context, manifest config.DetectionManifest, logic Dete
 		if len(stack) > maxPanicStackBytes {
 			stack = stack[:maxPanicStackBytes]
 		}
-		return evaluation{status: RunStatusFailed, err: fmt.Errorf("panic: %v\n%s", result.panicValue, stack)}
+		slog.Error("detection evaluation panicked", "panic", result.panicValue, "stack", string(stack))
+		return evaluation{
+			status:   RunStatusFailed,
+			err:      fmt.Errorf("panic: %v\n%s", result.panicValue, stack),
+			panicked: true,
+		}
 	}
 	if result.err != nil {
 		if errors.Is(result.err, context.DeadlineExceeded) {

@@ -228,6 +228,21 @@ func TestRunSeedsAndPrintsCounts(t *testing.T) {
 	}
 }
 
+func TestRunRefusesDbnameOverride(t *testing.T) {
+	const databaseURL = "postgres://seed:seed@127.0.0.1:1/decoy_volume?sslmode=disable&dbname=simple_siem"
+	var stdout, stderr bytes.Buffer
+	status := run(context.Background(), []string{
+		"--cases", "10", "--open", "5", "--analysts", "1", "--detections", "1",
+		"--hourly", "1", "--burst", "1",
+	}, func(string) string { return databaseURL }, &stdout, &stderr)
+	if status != 1 {
+		t.Fatalf("run = %d, want 1; stderr: %s", status, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "ends in _volume") {
+		t.Errorf("stderr = %q, want the volume name rule", stderr.String())
+	}
+}
+
 func TestRunRejectsInvalidFlags(t *testing.T) {
 	for _, testCase := range []struct {
 		name string

@@ -145,32 +145,59 @@ const COUNT_CASES = [
         lastActivityAt: "2026-11-09T11:05:00Z",
       }),
     ],
+    loadedAt: Date.parse("2026-11-09T10:55:00Z"),
     expected: 1,
   },
   {
     name: "counts a row whose version is lower than the loaded one",
     snapshot: [caseSummary({ id: "case_1", version: 2 })],
     latest: [caseSummary({ id: "case_1", version: 1 })],
+    loadedAt: Date.parse("2026-11-09T10:55:00Z"),
     expected: 1,
   },
   {
     name: "does not count a row with the same version and activity",
     snapshot: [caseSummary({ id: "case_1", version: 2 })],
     latest: [caseSummary({ id: "case_1", version: 2 })],
+    loadedAt: Date.parse("2026-11-09T10:55:00Z"),
     expected: 0,
   },
   {
-    name: "counts a row whose id is new",
+    name: "counts a row whose activity is after the snapshot loaded",
     snapshot: [],
-    latest: [caseSummary({ id: "case_2", version: 1 })],
+    latest: [
+      caseSummary({ id: "case_2", lastActivityAt: "2026-11-09T11:05:00Z" }),
+    ],
+    loadedAt: Date.parse("2026-11-09T11:00:00Z"),
+    expected: 1,
+  },
+  {
+    name: "does not count an old row that moved up from a later page",
+    snapshot: [],
+    latest: [
+      caseSummary({ id: "case_2", lastActivityAt: "2026-11-09T10:55:00Z" }),
+    ],
+    loadedAt: Date.parse("2026-11-09T11:00:00Z"),
+    expected: 0,
+  },
+  {
+    name: "tolerates clock skew for a row that arrived just before the load",
+    snapshot: [],
+    latest: [
+      caseSummary({ id: "case_2", lastActivityAt: "2026-11-09T10:59:59Z" }),
+    ],
+    loadedAt: Date.parse("2026-11-09T11:00:00Z"),
     expected: 1,
   },
 ];
 
 describe("countNewOrUpdated", () => {
-  it.each(COUNT_CASES)("$name", ({ snapshot, latest, expected }) => {
-    expect(countNewOrUpdated(snapshot, latest)).toBe(expected);
-  });
+  it.each(COUNT_CASES)(
+    "$name",
+    ({ snapshot, latest, loadedAt, expected }) => {
+      expect(countNewOrUpdated(snapshot, latest, loadedAt)).toBe(expected);
+    },
+  );
 });
 
 class ResizeObserverStub {
@@ -1132,6 +1159,7 @@ describe("auto-refresh", () => {
         caseNumber: 320,
         title: "New arrival",
         lastEventAt: "2026-11-09T12:00:00Z",
+        lastActivityAt: "2026-11-09T12:00:00Z",
       }),
       { ...OPEN_CASES[0], version: 2 },
       OPEN_CASES[1],
@@ -1164,7 +1192,12 @@ describe("auto-refresh", () => {
     await within(table).findByText("Brute force → success");
 
     latest = [
-      caseSummary({ id: "case_321", caseNumber: 321, title: "One arrival" }),
+      caseSummary({
+        id: "case_321",
+        caseNumber: 321,
+        title: "One arrival",
+        lastActivityAt: "2026-11-09T12:00:00Z",
+      }),
       ...OPEN_CASES,
     ];
     await vi.advanceTimersByTimeAsync(30_000);
@@ -1366,6 +1399,7 @@ describe("auto-refresh", () => {
         id: "case_330",
         caseNumber: 330,
         title: "New arrival",
+        lastActivityAt: "2026-11-09T12:00:00Z",
       }),
       ...firstPage,
     ];
@@ -2196,7 +2230,7 @@ describe("bulk close", () => {
     expect(within(caseRow(table, 311)).getByText("Accepted")).toBeInTheDocument();
   });
 
-  it("sends the newest cached version when the caches disagree", async () => {
+  it("sends the loaded version when the refresh cache is newer", async () => {
     const newest = { ...OPEN_CASES[0], version: 5 };
     const { recorded, queryClient } = renderCases("/cases", {
       list: () => jsonResponse(listResponse([newest])),
@@ -2221,6 +2255,7 @@ describe("bulk close", () => {
       pages: [listResponse([{ ...OPEN_CASES[0], version: 3 }])],
       pageParams: [null],
     });
+    // The hidden refresh cache holds a version the analyst never saw.
     queryClient.setQueryData(["cases", "latest", "refresh"], {
       data: [{ ...OPEN_CASES[0], version: 6 }],
       pagination: { limit: 50, nextCursor: null },
@@ -2237,45 +2272,46 @@ describe("bulk close", () => {
       expect(bulkCloseRequests(recorded)).toHaveLength(1);
     });
     expect(bulkCloseRequests(recorded)[0].body).toMatchObject({
-      cases: [{ id: "case_312", version: 6 }],
+      cases: [{ id: "case_312", version: 5 }],
     });
   });
 
-  it("does not report the analyst's own bulk close as news", async () => {
-    const open = [
+  it("does not report the analyst's own close as news on a multi-page queue", async () => {
+    const open = Array.from({ length: 51 }, (_, index) =>
       caseSummary({
-        id: "case_312",
-        caseNumber: 312,
-        title: "Brute force → success",
+        id: `case_${500 + index}`,
+        caseNumber: 500 + index,
+        title: `Queued case ${500 + index}`,
         version: 2,
       }),
-      caseSummary({
-        id: "case_311",
-        caseNumber: 311,
-        title: "Impossible travel",
-        version: 2,
-      }),
-    ];
-    const closed = open.map((item) => closedFrom(item, 3));
-    let isClosed = false;
+    );
+    const closed = closedFrom(open[0], 3);
+    let closedId: string | null = null;
     const { recorded } = renderCases("/cases", {
-      list: () => jsonResponse(listResponse(isClosed ? closed : open)),
+      list: (url) => {
+        const rows =
+          url.searchParams.get("status") === "OPEN"
+            ? open.filter((item) => item.id !== closedId)
+            : open;
+        if (url.searchParams.get("cursor") === "second") {
+          return jsonResponse(listResponse(rows.slice(50)));
+        }
+        return jsonResponse(
+          listResponse(rows.slice(0, 50), rows.length > 50 ? "second" : null),
+        );
+      },
       bulkClose: () => {
-        isClosed = true;
+        closedId = open[0].id;
         return jsonResponse({
-          results: [
-            { caseId: "case_312", status: "CLOSED", case: closed[0] },
-            { caseId: "case_311", status: "CLOSED", case: closed[1] },
-          ],
+          results: [{ caseId: open[0].id, status: "CLOSED", case: closed }],
         });
       },
     });
     const table = await screen.findByRole("table", {
       name: "Cases: Open, Mine",
     });
-    await within(table).findByText("Brute force → success");
-    fireEvent.click(rowCheckbox(table, 312));
-    fireEvent.click(rowCheckbox(table, 311));
+    await within(table).findByText("Queued case 500");
+    fireEvent.click(rowCheckbox(table, 500));
 
     const dialog = await openBulkCloseDialog();
     await fillBulkClosureFields(dialog);
@@ -2283,7 +2319,7 @@ describe("bulk close", () => {
       within(dialog).getByRole("button", { name: "Close selected cases" }),
     );
     expect(await within(dialog).findByRole("status")).toHaveTextContent(
-      "2 closed, 0 not closed",
+      "1 closed, 0 not closed",
     );
     fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
     await waitFor(() => {

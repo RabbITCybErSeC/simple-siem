@@ -2021,6 +2021,32 @@ func TestRunServeWithoutConfigDirListsNoPipelines(t *testing.T) {
 	}
 }
 
+// waitForReplicaLock watches only the scheduler interval lock of the current
+// database; any other advisory lock in the cluster must not look like it.
+func TestWaitForReplicaLockIgnoresOtherAdvisoryLocks(t *testing.T) {
+	testDatabase, _ := newAdminTestDatabase(t)
+	sqlDatabase, err := testDatabase.DB()
+	if err != nil {
+		t.Fatalf("connection pool: %v", err)
+	}
+	ctx := context.Background()
+	connection, err := sqlDatabase.Conn(ctx)
+	if err != nil {
+		t.Fatalf("reserve a connection: %v", err)
+	}
+	defer func() { _ = connection.Close() }()
+	if _, err := connection.ExecContext(ctx,
+		"SELECT pg_advisory_lock(hashtextextended('unrelated:test', 0))"); err != nil {
+		t.Fatalf("hold an unrelated advisory lock: %v", err)
+	}
+	defer func() {
+		_, _ = connection.ExecContext(ctx,
+			"SELECT pg_advisory_unlock(hashtextextended('unrelated:test', 0))")
+	}()
+
+	waitForReplicaLock(t, testDatabase, false)
+}
+
 // waitForReplicaLock polls until the scheduler replica lock is held or free.
 // It watches pg_locks instead of trying the lock, so it cannot steal the
 // loop's next tick.
@@ -2029,8 +2055,14 @@ func waitForReplicaLock(t *testing.T, testDatabase *gorm.DB, wantHeld bool) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var held bool
-		mustScan(t, testDatabase, &held,
-			"SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted)")
+		mustScan(t, testDatabase, &held, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_locks
+				WHERE locktype = 'advisory' AND granted
+				  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+				  AND classid = ((hashtextextended('scheduler:interval', 0) >> 32) & 4294967295)::oid
+				  AND objid = (hashtextextended('scheduler:interval', 0) & 4294967295)::oid
+			)`)
 		if held == wantHeld {
 			return
 		}

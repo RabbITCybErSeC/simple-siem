@@ -301,7 +301,7 @@ func TestEvaluateFixtureReportsEvaluationFailures(t *testing.T) {
 		{
 			name:  "panic",
 			logic: stubDetection(func(context.Context, Window) ([]Proposal, error) { panic("kaboom") }),
-			want:  "panic: kaboom",
+			want:  "panic in detection logic",
 		},
 		{
 			name:  "error",

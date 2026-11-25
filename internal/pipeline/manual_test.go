@@ -408,6 +408,9 @@ func TestManualRunsRejectsPipelineLockHolder(t *testing.T) {
 	if !errors.Is(err, ErrRunInProgress) {
 		t.Errorf("Start() error = %v, want ErrRunInProgress while another run holds the pipeline lock", err)
 	}
+	if err == nil || err.Error() != "another run of this pipeline is in progress" {
+		t.Errorf("Start() error = %v, want the pipeline lock message", err)
+	}
 	if beforeRunCalled {
 		t.Error("beforeRun was called for a rejected run")
 	}
@@ -477,8 +480,16 @@ func TestManualRunsCapsConcurrentRuns(t *testing.T) {
 	}
 	rowsBefore := countRunRows(t, database)
 
-	if _, err := manualRuns.Start(context.Background(), pipelineIDs[maxManualRuns], window, nil); !errors.Is(err, ErrRunInProgress) {
-		t.Errorf("Start() beyond the cap error = %v, want ErrRunInProgress", err)
+	if _, err := manualRuns.Start(context.Background(), pipelineIDs[maxManualRuns], window, nil); !errors.Is(err, ErrManualRunCapacity) {
+		t.Errorf("Start() beyond the cap error = %v, want ErrManualRunCapacity", err)
+	}
+	if _, err := manualRuns.Start(context.Background(), pipelineIDs[maxManualRuns], window, nil); err == nil ||
+		err.Error() != "too many manual runs in progress; try again later" {
+		t.Errorf("Start() beyond the cap error = %v, want the capacity message", err)
+	}
+	invalid := Window{Start: window.Start.Add(time.Millisecond), End: window.End}
+	if _, err := manualRuns.Start(context.Background(), pipelineIDs[maxManualRuns], invalid, nil); !errors.As(err, new(WindowError)) {
+		t.Errorf("Start() with an invalid window at capacity error = %v, want a WindowError", err)
 	}
 	if len(fake.entered) != 0 {
 		t.Error("a run beyond the cap reached the fetcher")

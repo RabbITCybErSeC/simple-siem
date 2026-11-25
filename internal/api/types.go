@@ -54,7 +54,7 @@ type originPolicy struct {
 // Dependencies are the collaborators NewRouter needs.
 type Dependencies struct {
 	Database       ReadinessChecker // readiness probe only
-	AuditDatabase  *gorm.DB         // full handle for the audit and role reads
+	AuditDatabase  *gorm.DB         // full handle for the audit, pipeline, and detection reads
 	Logger         *slog.Logger
 	Auth           *auth.Service
 	Cases          *cases.Service

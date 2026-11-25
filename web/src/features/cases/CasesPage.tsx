@@ -112,6 +112,12 @@ interface CaseSelection {
   bulkCloseOpen: boolean;
 }
 
+/** The loaded first page and the moment it was read, for the refresh diff. */
+interface QueueSnapshot {
+  rows: CaseSummary[];
+  loadedAt: number;
+}
+
 /**
  * The route wrapper: an invalid case number is a page that does not exist,
  * before the queue starts loading anything.
@@ -166,7 +172,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   >();
   const [bulkCloseKey, setBulkCloseKey] = useState(0);
   const stateRef = useRef(state);
-  const firstPageRef = useRef<CaseSummary[] | undefined>(undefined);
+  const snapshotRef = useRef<QueueSnapshot | undefined>(undefined);
   const restoreFocus = useRef(false);
   const tableRef = useRef<CaseTableHandle>(null);
   const listPaneRef = useRef<HTMLDivElement>(null);
@@ -180,7 +186,11 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
 
   useEffect(() => {
     stateRef.current = state;
-    firstPageRef.current = listQuery.data?.pages[0]?.data;
+    const rows = listQuery.data?.pages[0]?.data;
+    snapshotRef.current =
+      rows === undefined
+        ? undefined
+        : { rows, loadedAt: listQuery.dataUpdatedAt };
   });
 
   const updateState = (
@@ -216,7 +226,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
       const current = stateRef.current;
       const parameters = listParams(current).toString();
       // Without a loaded first page there is no snapshot to compare against.
-      const snapshot = firstPageRef.current;
+      const snapshot = snapshotRef.current;
       if (snapshot === undefined) {
         return;
       }
@@ -227,7 +237,9 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
         if (listParams(stateRef.current).toString() !== parameters) {
           return;
         }
-        setPendingChanges(countNewOrUpdated(snapshot, latest.data));
+        setPendingChanges(
+          countNewOrUpdated(snapshot.rows, latest.data, snapshot.loadedAt),
+        );
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["cases", "counts"] }),
           queryClient.invalidateQueries({ queryKey: ["cases", "histogram"] }),

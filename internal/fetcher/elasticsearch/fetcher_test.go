@@ -1205,6 +1205,112 @@ type fetcherResult struct {
 	err    error
 }
 
+// Fetch must close its idle connections, or every scheduled run leaks one
+// socket and its goroutine until the transport reaps them.
+func TestFetchClosesIdleConnections(t *testing.T) {
+	var mutex sync.Mutex
+	states := make(map[net.Conn]http.ConnState)
+	backend := &fakeBackend{t: t, pages: [][]map[string]any{{}}}
+	backend.server = httptest.NewUnstartedServer(backend)
+	backend.server.Config.ConnState = func(connection net.Conn, state http.ConnState) {
+		mutex.Lock()
+		defer mutex.Unlock()
+		switch state {
+		case http.StateClosed, http.StateHijacked:
+			delete(states, connection)
+		default:
+			states[connection] = state
+		}
+	}
+	backend.server.Start()
+	t.Cleanup(backend.server.Close)
+	fetcherClient := newBackendFetcher(t, backend, nil)
+
+	status, err := fetcherClient.Fetch(context.Background(), testFetchRequest(), discardPage)
+	if err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+	if status.Status != fetcher.StatusOK {
+		t.Fatalf("Fetch() status = %q, want OK", status.Status)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mutex.Lock()
+		idle := 0
+		for _, state := range states {
+			if state == http.StateIdle {
+				idle++
+			}
+		}
+		mutex.Unlock()
+		if idle == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("idle connections after Fetch = %d, want 0", idle)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// After failing over, later pages start at the node that answered instead of
+// retrying the dead one.
+func TestFetchPrefersTheHealthyAddress(t *testing.T) {
+	first := newFakeBackend(t, nil)
+	first.server.Close()
+	second := newFakeBackend(t, [][]map[string]any{{fakeHit("a", 1)}})
+	instance := testInstance(first.server.URL)
+	instance.Addresses = []string{first.server.URL, second.server.URL}
+	fetcherClient := newTestFetcher(t, instance, apiKeyEnvironment())
+
+	if _, err := fetcherClient.Fetch(context.Background(), testFetchRequest(), discardPage); err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+
+	addresses := fetcherClient.instance.Addresses
+	if len(addresses) != 2 || addresses[0] != second.server.URL {
+		t.Errorf("addresses after failover = %v, want %q first", addresses, second.server.URL)
+	}
+}
+
+func TestPreferAddressMovesTheHealthyNodeToTheFront(t *testing.T) {
+	fetcherClient := newTestFetcher(t, testInstance("http://first"), apiKeyEnvironment())
+	fetcherClient.instance.Addresses = []string{"http://first", "http://second", "http://third"}
+
+	fetcherClient.preferAddress(2)
+
+	addresses := fetcherClient.instance.Addresses
+	want := []string{"http://third", "http://first", "http://second"}
+	if len(addresses) != len(want) {
+		t.Fatalf("addresses = %v, want %v", addresses, want)
+	}
+	for index := range want {
+		if addresses[index] != want[index] {
+			t.Fatalf("addresses = %v, want %v", addresses, want)
+		}
+	}
+}
+
+func TestBoundedConnectTimeout(t *testing.T) {
+	tests := []struct {
+		fetchTimeout config.Duration
+		want         time.Duration
+	}{
+		{fetchTimeout: config.Duration(30 * time.Second), want: 5 * time.Second},
+		{fetchTimeout: config.Duration(9 * time.Second), want: 3 * time.Second},
+		{fetchTimeout: config.Duration(3 * time.Second), want: time.Second},
+		{fetchTimeout: config.Duration(time.Second), want: time.Second},
+		{fetchTimeout: config.Duration(300 * time.Millisecond), want: time.Second},
+	}
+	for _, test := range tests {
+		if got := boundedConnectTimeout(test.fetchTimeout); got != test.want {
+			t.Errorf("boundedConnectTimeout(%s) = %s, want %s",
+				time.Duration(test.fetchTimeout), got, test.want)
+		}
+	}
+}
+
 type fakeBackend struct {
 	t              *testing.T
 	server         *httptest.Server

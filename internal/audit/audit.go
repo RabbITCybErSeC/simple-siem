@@ -67,7 +67,21 @@ func Record(tx *gorm.DB, event Event) error {
 		return err
 	}
 	event.Changes, event.Redactions = redact(changes, "changes")
-	if err := tx.Create(&event).Error; err != nil {
+	// The partial indexes of 00009 cover only rows that carry one of these
+	// ids, so an absent id must be NULL rather than the empty string.
+	omits := make([]string, 0, 2)
+	if event.RequestID == "" {
+		omits = append(omits, "request_id")
+	}
+	if event.TraceID == "" {
+		omits = append(omits, "trace_id")
+	}
+	insert := tx
+	if len(omits) > 0 {
+		// Omit replaces the statement's column list, so both go in one call.
+		insert = insert.Omit(omits...)
+	}
+	if err := insert.Create(&event).Error; err != nil {
 		return fmt.Errorf("record audit event: %w", err)
 	}
 	return nil

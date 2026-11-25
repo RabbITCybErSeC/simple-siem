@@ -73,19 +73,23 @@ func ParseDetectionManifest(data []byte) (DetectionManifest, error) {
 			}
 		}
 		switch input.OnStalledInput {
-		case "wait", "fail":
-		case "run_partial":
-			add(prefix+"onStalledInput", "run_partial is available in Phase 3")
+		case "wait":
+		case "fail", "run_partial":
+			add(prefix+"onStalledInput", input.OnStalledInput+" is available in Phase 3")
 		default:
-			add(prefix+"onStalledInput", "must be wait or fail")
+			add(prefix+"onStalledInput", "must be wait")
 		}
 	}
 
 	if manifest.Window.Size <= 0 {
 		add("window.size", "must be positive")
+	} else if manifest.Window.Size%Duration(time.Second) != 0 {
+		add("window.size", "must be a whole number of seconds")
 	}
 	if manifest.Window.Every <= 0 {
 		add("window.every", "must be positive")
+	} else if manifest.Window.Every%Duration(time.Second) != 0 {
+		add("window.every", "must be a whole number of seconds")
 	}
 
 	if manifest.Budgets.Timeout <= 0 {

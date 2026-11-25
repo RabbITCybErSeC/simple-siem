@@ -1399,6 +1399,37 @@ func TestListTimeRangeOnlyWhenSent(t *testing.T) {
 	if len(withRange.Items) != 0 {
 		t.Errorf("range returned %d cases, want none", len(withRange.Items))
 	}
+
+	withUpperBound, err := service.List(context.Background(), "", ListFilter{
+		Statuses: []string{StatusOpen}, Limit: intPointer(MaxListLimit),
+		To: timePointer(oldEvent.Add(time.Hour)), TimeField: TimeFieldLastEventAt,
+	})
+	if err != nil {
+		t.Fatalf("list with an upper bound only: %v", err)
+	}
+	if got := caseIDs(withUpperBound); !slices.Equal(got, []string{stale.ID}) {
+		t.Errorf("upper bound only = %v, want the stale case %q", got, stale.ID)
+	}
+
+	beforeStale, err := service.List(context.Background(), "", ListFilter{
+		Statuses: []string{StatusOpen}, Limit: intPointer(MaxListLimit),
+		To: timePointer(oldEvent), TimeField: TimeFieldLastEventAt,
+	})
+	if err != nil {
+		t.Fatalf("list before the stale case: %v", err)
+	}
+	if len(beforeStale.Items) != 0 {
+		t.Errorf("upper bound before the stale case returned %d cases, want none", len(beforeStale.Items))
+	}
+}
+
+func TestListRejectsWhitespaceOnlyQuery(t *testing.T) {
+	service, _ := newTestService(t, 50)
+
+	_, err := service.List(context.Background(), "", ListFilter{
+		Query: "   ", Limit: intPointer(MaxListLimit),
+	})
+	expectValidationError(t, err, "q")
 }
 
 func TestListCursorUsesRelativeExpressions(t *testing.T) {
@@ -2347,7 +2378,7 @@ func TestTimelineRedactsUDM(t *testing.T) {
 	hash := insertEvidence(t, db, alertID, "evt-secret", eventTime)
 	insertDatasetEvent(t, db, "aaa_logs", eventTime, hash,
 		`{"additional":{"api_key":"s1","private-key":"s2","user":"u1"},`+
-			`"network":{"http":{"Authorization":"Bearer s3"}}}`)
+			`"network":{"session_id":"sess-abc","http":{"Authorization":"Bearer s3"}}}`)
 
 	entries := timelineAll(t, service, detail.ID, KindEvidence, 50)
 	if len(entries) != 1 {
@@ -2370,6 +2401,9 @@ func TestTimelineRedactsUDM(t *testing.T) {
 	network, ok := udm["network"].(map[string]any)
 	if !ok {
 		t.Fatalf("UDM network = %T, want an object", udm["network"])
+	}
+	if network["session_id"] != "[REDACTED]" {
+		t.Errorf("UDM network.session_id = %v, want redacted", network["session_id"])
 	}
 	httpFields, ok := network["http"].(map[string]any)
 	if !ok {
@@ -2935,6 +2969,30 @@ func TestAssignSameAssigneeInProgressIsNoOp(t *testing.T) {
 	updated, err := service.Assign(context.Background(), testActor(analyst), stored.ID, &analyst, stored.Version)
 	if err != nil {
 		t.Fatalf("Assign: %v", err)
+	}
+	if updated.Version != stored.Version || updated.Status != StatusInProgress {
+		t.Errorf("detail version/status = %d/%q, want %d/%q",
+			updated.Version, updated.Status, stored.Version, StatusInProgress)
+	}
+	if updated.Assignee == nil || updated.Assignee.ID != analyst {
+		t.Errorf("assignee = %+v, want the same analyst", updated.Assignee)
+	}
+	expectNoAssignWrites(t, db, stored.ID)
+}
+
+func TestAssignUppercaseSameAssigneeIsNoOp(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	stored := insertCase(t, db, caseFixture{
+		Title: "Same upper", Status: StatusInProgress, AssigneeID: &analyst,
+	})
+	upperAssignee := strings.ToUpper(analyst)
+
+	updated, err := service.Assign(
+		context.Background(), testActor(analyst), strings.ToUpper(stored.ID), &upperAssignee, stored.Version,
+	)
+	if err != nil {
+		t.Fatalf("Assign with upper-case ids: %v", err)
 	}
 	if updated.Version != stored.Version || updated.Status != StatusInProgress {
 		t.Errorf("detail version/status = %d/%q, want %d/%q",

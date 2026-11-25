@@ -54,6 +54,7 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	v1.POST("/auth/login", authentication.login)
 	v1.POST("/auth/password-reset", users.useResetToken)
 	authenticated := v1.Group("",
+		noStore,
 		requireSameOriginForCookie(policy, dependencies.Logger),
 		requireSession(dependencies.Auth, dependencies.Logger, policy),
 	)
@@ -78,7 +79,7 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	authenticated.GET("/audit-events", requirePermission(dependencies.Auth, dependencies.Logger, "audit:read"), auditEvents.list)
 	authenticated.GET("/audit-events/:auditEventId", requirePermission(dependencies.Auth, dependencies.Logger, "audit:read"), auditEvents.get)
 
-	caseGroup := authenticated.Group("/cases", noStore)
+	caseGroup := authenticated.Group("/cases")
 	caseReads := caseGroup.Group("", requirePermission(dependencies.Auth, dependencies.Logger, "case:read"))
 	caseReads.GET("", caseHandlers.list)
 	caseReads.GET("/counts", caseHandlers.counts)
@@ -90,7 +91,7 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	caseGroup.POST("/bulk-close", requirePermission(dependencies.Auth, dependencies.Logger, "case:close"), caseHandlers.bulkClose)
 	caseGroup.POST("/:caseId/close", requirePermission(dependencies.Auth, dependencies.Logger, "case:close"), caseHandlers.close)
 
-	alertReads := authenticated.Group("/alerts", noStore,
+	alertReads := authenticated.Group("/alerts",
 		requirePermission(dependencies.Auth, dependencies.Logger, "alert:read"))
 	alertReads.GET("", alertHandlers.list)
 	alertReads.GET("/:alertId", alertHandlers.detail)

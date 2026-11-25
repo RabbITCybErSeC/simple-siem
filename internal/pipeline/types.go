@@ -86,9 +86,10 @@ type RunOptions struct {
 }
 
 var (
-	ErrUnknownPipeline = errors.New("unknown pipeline")
-	ErrRunInProgress   = errors.New("a manual run of this pipeline is in progress")
-	ErrServerShutdown  = errors.New("interrupted by server shutdown")
+	ErrUnknownPipeline   = errors.New("unknown pipeline")
+	ErrRunInProgress     = errors.New("another run of this pipeline is in progress")
+	ErrManualRunCapacity = errors.New("too many manual runs in progress; try again later")
+	ErrServerShutdown    = errors.New("interrupted by server shutdown")
 )
 
 // WindowError is a manual window the pipeline cannot run; Message is safe to

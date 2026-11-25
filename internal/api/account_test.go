@@ -369,6 +369,32 @@ func TestRevokeSession(t *testing.T) {
 	}
 }
 
+func TestRevokeSessionNormalizesPathUUID(t *testing.T) {
+	router, service, database, _ := newAPIRouter(t)
+	createTestAdmin(t, service)
+	firstToken := loginToken(t, router)
+	// A second login gives the first session another one to revoke.
+	loginToken(t, router)
+	listed, _ := listOwnSessions(t, router, bearer(firstToken))
+	otherID := otherSessionID(t, listed)
+
+	response := revokeOwnSession(router, bearer(firstToken), strings.ToUpper(otherID))
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("revoke with an upper-case path id = %d, want 204: %s", response.Code, response.Body)
+	}
+
+	var targetID string
+	err := database.Raw(`
+		SELECT target_id FROM audit_events
+		WHERE event_name = 'simple_siem.auth.session_revoked'`).Scan(&targetID).Error
+	if err != nil {
+		t.Fatalf("read the revoke audit event: %v", err)
+	}
+	if targetID != otherID {
+		t.Errorf("revoke audit target = %q, want the canonical %q", targetID, otherID)
+	}
+}
+
 func TestRevokeSessionNotFound(t *testing.T) {
 	router, service, _, _ := newAPIRouter(t)
 	createTestAdmin(t, service)

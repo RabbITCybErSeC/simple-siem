@@ -2292,7 +2292,17 @@ outputs:
 		{
 			name:       "invalid overlap policy",
 			pipeline:   strings.ReplaceAll(minimalPipeline, "timeout: 2m", "timeout: 2m\n  overlap_policy: drop"),
-			wantErrors: []string{"schedule.overlap_policy", "skip, queue or parallel"},
+			wantErrors: []string{"schedule.overlap_policy", "must be skip"},
+		},
+		{
+			name:       "queue overlap policy needs Phase 3",
+			pipeline:   strings.ReplaceAll(minimalPipeline, "timeout: 2m", "timeout: 2m\n  overlap_policy: queue"),
+			wantErrors: []string{"schedule.overlap_policy", "queue", "available in Phase 3"},
+		},
+		{
+			name:       "parallel overlap policy needs Phase 3",
+			pipeline:   strings.ReplaceAll(minimalPipeline, "timeout: 2m", "timeout: 2m\n  overlap_policy: parallel"),
+			wantErrors: []string{"schedule.overlap_policy", "parallel", "available in Phase 3"},
 		},
 		{
 			name: "duplicate pipeline id",

@@ -845,6 +845,94 @@ func TestLoopSkipsAFailedDetectionWindow(t *testing.T) {
 	}
 }
 
+// Three real failures inside one minute must not skip the window: retries wait
+// 1m, 5m, and 15m after the previous failure's finished_at.
+func TestLoopBacksOffDetectionRetries(t *testing.T) {
+	anchor := detectionAnchor()
+	registration := schedulerRegistration(t, "detection-backoff", "SHADOW", schedulerDataset,
+		stubDetection(nil))
+	fixture := newSchedulerFixture(t, []detection.Registration{registration})
+	fixture.registerDataset(t, schedulerDataset, 24*time.Hour, anchor.Add(10*time.Minute))
+	insertDetectionRun(t, fixture.database, detectionRunSpec{
+		detectionID: "detection-backoff",
+		status:      detection.RunStatusOK,
+		trigger:     detection.TriggerScheduled,
+		windowStart: anchor.Add(-15 * time.Minute),
+		windowEnd:   anchor,
+		startedAt:   anchor.Add(-time.Hour),
+		revision:    1,
+	})
+	finished := time.Now().UTC().Add(-30 * time.Second)
+	for revision := 1; revision <= maxFailedAttempts; revision++ {
+		insertDetectionRun(t, fixture.database, detectionRunSpec{
+			detectionID: "detection-backoff",
+			status:      detection.RunStatusFailed,
+			trigger:     detection.TriggerScheduled,
+			windowStart: anchor.Add(-10 * time.Minute),
+			windowEnd:   anchor.Add(5 * time.Minute),
+			startedAt:   finished.Add(-time.Duration(revision) * time.Second),
+			revision:    revision,
+			errorText:   "evaluation failed",
+		})
+	}
+
+	fixture.tick(t)
+	fixture.waitForWork()
+
+	if count := countSkipRecords(t, fixture.database, "detection-backoff",
+		detection.SkipReasonFailedAttempts); count != 0 {
+		t.Errorf("skip records within the backoff = %d, want 0", count)
+	}
+	if count := countDetectionRuns(t, fixture.database, "detection-backoff"); count != 4 {
+		t.Errorf("detection runs = %d, want the history and three attempts only", count)
+	}
+}
+
+// A shutdown-canceled scheduled run is not a failed attempt: the window is
+// retried on restart and does not count toward the three-attempt skip.
+func TestLoopRecordsShutdownInterruptedDetection(t *testing.T) {
+	anchor := detectionAnchor()
+	entered := make(chan struct{})
+	registration := schedulerRegistration(t, "detection-shutdown-cause", "SHADOW", schedulerDataset,
+		stubDetection(func(ctx context.Context, _ detection.Window) ([]detection.Proposal, error) {
+			close(entered)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}))
+	fixture := newSchedulerFixture(t, []detection.Registration{registration})
+	fixture.registerDataset(t, schedulerDataset, 24*time.Hour, anchor)
+	fixture.tick(t)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the detection window did not start")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := fixture.loop.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown() error = %v, want context.DeadlineExceeded", err)
+	}
+
+	runs := loadDetectionRuns(t, fixture.database, "detection-shutdown-cause")
+	if len(runs) != 1 {
+		t.Fatalf("detection runs after shutdown = %+v, want one row", runs)
+	}
+	if runs[0].Status != string(detection.RunStatusFailed) ||
+		runs[0].Error == nil || *runs[0].Error != "interrupted by server shutdown" {
+		t.Errorf("shutdown run = %+v, want FAILED with %q",
+			runs[0], "interrupted by server shutdown")
+	}
+	progress, err := detection.ScheduledProgress(context.Background(), fixture.database,
+		[]string{"detection-shutdown-cause"})
+	if err != nil {
+		t.Fatalf("ScheduledProgress() error = %v", err)
+	}
+	if failures := progress["detection-shutdown-cause"].Failures; failures != 0 {
+		t.Errorf("ScheduledProgress() failures = %d, want the shutdown run excluded", failures)
+	}
+}
+
 func TestLoopSkipsWindowsOlderThanInputRetention(t *testing.T) {
 	base := time.Now().UTC().Truncate(5 * time.Minute)
 	lastDone := base.Add(-30 * time.Hour)
@@ -1013,8 +1101,18 @@ func TestLoopSurvivesAPanickingDetection(t *testing.T) {
 
 	fixture.tick(t)
 	fixture.waitForWork()
+	if count := countDetectionRuns(t, fixture.database, "detection-panic"); count != 1 {
+		t.Errorf("detection runs inside the retry backoff = %d, want the one failure only", count)
+	}
+	if err := fixture.database.Exec(
+		"UPDATE detection_runs SET started_at = started_at - interval '2 minutes', finished_at = finished_at - interval '2 minutes' WHERE detection_id = ?",
+		"detection-panic").Error; err != nil {
+		t.Fatalf("backdate the failed run: %v", err)
+	}
+	fixture.tick(t)
+	fixture.waitForWork()
 	if count := countDetectionRuns(t, fixture.database, "detection-panic"); count != 2 {
-		t.Errorf("detection runs after the next tick = %d, want the panic retried", count)
+		t.Errorf("detection runs after the backoff = %d, want the panic retried", count)
 	}
 	fixture.shutdown(t)
 }

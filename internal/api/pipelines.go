@@ -71,20 +71,25 @@ type pipelineHandler struct {
 	files      config.Files
 	registry   detection.Registry
 	datasets   dataset.Store
+	runner     *pipeline.Runner
 	manualRuns *pipeline.ManualRuns
 	auditDB    *gorm.DB
-	auth       *auth.Service
 	logger     *slog.Logger
 }
 
 func newPipelineHandler(dependencies Dependencies) pipelineHandler {
+	// Reads need only the files; manual runs bring the runner that owns them.
+	runner := &pipeline.Runner{Files: dependencies.Files}
+	if dependencies.ManualRuns != nil {
+		runner = dependencies.ManualRuns.Runner
+	}
 	return pipelineHandler{
 		files:      dependencies.Files,
 		registry:   dependencies.Registry,
 		datasets:   dependencies.Datasets,
+		runner:     runner,
 		manualRuns: dependencies.ManualRuns,
 		auditDB:    dependencies.AuditDatabase,
-		auth:       dependencies.Auth,
 		logger:     dependencies.Logger,
 	}
 }
@@ -247,12 +252,7 @@ func (handler pipelineHandler) item(configured config.Pipeline,
 }
 
 func (handler pipelineHandler) pipeline(pipelineID string) (config.Pipeline, bool) {
-	for _, pipeline := range handler.files.Pipelines {
-		if pipeline.ID == pipelineID {
-			return pipeline, true
-		}
-	}
-	return config.Pipeline{}, false
+	return handler.runner.Pipeline(pipelineID)
 }
 
 // pipelineDataset is the name of the pipeline's one Phase 1 output.
@@ -311,6 +311,8 @@ func writePipelineRunError(c *gin.Context, logger *slog.Logger, err error) {
 	switch {
 	case errors.As(err, &windowError):
 		writeError(c, http.StatusBadRequest, codeValidationError, windowError.Error())
+	case errors.Is(err, pipeline.ErrManualRunCapacity):
+		writeError(c, http.StatusConflict, codeRunInProgress, err.Error())
 	case errors.Is(err, pipeline.ErrRunInProgress):
 		writeError(c, http.StatusConflict, codeRunInProgress, err.Error())
 	case errors.Is(err, pipeline.ErrUnknownPipeline):

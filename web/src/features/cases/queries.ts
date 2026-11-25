@@ -101,22 +101,33 @@ export function fetchLatestFirstPage(
   });
 }
 
+/** Server and browser clocks drift a little; a row this close is still new. */
+const CLOCK_SKEW_MILLISECONDS = 2000;
+
 /**
  * Counts rows whose case id is new, or whose version or activity differs from
  * the loaded row. System writes (new evidence, recurrence linking) move only
  * `lastActivityAt`; analysts' writes move `version` too (contract D1). Both are
  * compared for inequality, because a lower version is still a change.
+ *
+ * An id missing from the snapshot is new only when its activity is later than
+ * the snapshot load: a row that merely moved up from page 2 after the analyst
+ * closed cases on page 1 has older activity and is not news.
  */
 export function countNewOrUpdated(
   snapshot: CaseSummary[],
   latest: CaseSummary[],
+  snapshotLoadedAt: number,
 ): number {
   const loaded = new Map(snapshot.map((item) => [item.id, item]));
+  const newSince = snapshotLoadedAt - CLOCK_SKEW_MILLISECONDS;
 
   return latest.filter((item) => {
     const previous = loaded.get(item.id);
+    if (previous === undefined) {
+      return Date.parse(item.lastActivityAt) > newSince;
+    }
     return (
-      previous === undefined ||
       item.version !== previous.version ||
       item.lastActivityAt !== previous.lastActivityAt
     );

@@ -29,7 +29,6 @@ type userHandler struct {
 type userTransition func(ctx context.Context, actor auth.Actor, client auth.ClientInfo, userID string, version int) (auth.UserWithRoles, error)
 
 func (users userHandler) list(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	query, ok := allowedQuery(c, "status", "page", "pageSize")
 	if !ok {
 		return
@@ -55,7 +54,6 @@ func (users userHandler) list(c *gin.Context) {
 }
 
 func (users userHandler) directory(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	query, ok := allowedQuery(c, "q", "ids", "limit")
 	if !ok {
 		return
@@ -82,7 +80,6 @@ func (users userHandler) directory(c *gin.Context) {
 }
 
 func (users userHandler) setOnCall(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	userID, ok := pathUUID(c, "userId", "user not found")
 	if !ok {
 		return
@@ -153,7 +150,6 @@ func parseDirectoryFilter(c *gin.Context, query url.Values) (auth.DirectoryFilte
 }
 
 func (users userHandler) create(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	var request createUserRequest
 	if !decodeJSONBody(c, &request) {
 		return
@@ -177,7 +173,6 @@ func (users userHandler) create(c *gin.Context) {
 }
 
 func (users userHandler) get(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	userID, ok := pathUUID(c, "userId", "user not found")
 	if !ok {
 		return
@@ -192,7 +187,6 @@ func (users userHandler) get(c *gin.Context) {
 }
 
 func (users userHandler) update(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	userID, ok := pathUUID(c, "userId", "user not found")
 	if !ok {
 		return
@@ -230,7 +224,6 @@ func (users userHandler) enable(c *gin.Context) {
 // setStatus serves both state transitions, so their validation and response
 // cannot drift apart.
 func (users userHandler) setStatus(c *gin.Context, transition userTransition) {
-	c.Header("Cache-Control", "no-store")
 	userID, ok := pathUUID(c, "userId", "user not found")
 	if !ok {
 		return
@@ -254,7 +247,6 @@ func (users userHandler) setStatus(c *gin.Context, transition userTransition) {
 }
 
 func (users userHandler) createResetToken(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	userID, ok := pathUUID(c, "userId", "user not found")
 	if !ok {
 		return
@@ -273,7 +265,6 @@ func (users userHandler) createResetToken(c *gin.Context) {
 }
 
 func (users userHandler) roles(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	roles, err := users.service.ListRoles(c.Request.Context())
 	if err != nil {
 		internalError(c, users.logger, err)
@@ -292,7 +283,6 @@ func (users userHandler) roles(c *gin.Context) {
 }
 
 func (users userHandler) assignRole(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	userID, ok := pathUUID(c, "userId", "user not found")
 	if !ok {
 		return
@@ -316,7 +306,6 @@ func (users userHandler) assignRole(c *gin.Context) {
 }
 
 func (users userHandler) removeRole(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	userID, ok := pathUUID(c, "userId", "user not found")
 	if !ok {
 		return
@@ -408,7 +397,7 @@ func newPagination(page, pageSize int, total int64) pagination {
 }
 
 func pathUUID(c *gin.Context, parameter, notFoundMessage string) (string, bool) {
-	value := c.Param(parameter)
+	value := strings.ToLower(c.Param(parameter))
 	if !audit.ValidID(value) {
 		writeError(c, http.StatusNotFound, codeNotFound, notFoundMessage)
 		return "", false

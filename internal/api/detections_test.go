@@ -3,11 +3,11 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -234,6 +234,20 @@ func registerDetectionDataset(t *testing.T, fixture *runtimeFixture, watermark t
 	).Error; err != nil {
 		t.Fatalf("set watermarks: %v", err)
 	}
+}
+
+// detectionDependencies swaps in a test registry and a runner that shares it,
+// so a route and its runner agree on the detection catalog.
+func detectionDependencies(fixture *runtimeFixture, registry detection.Registry) api.Dependencies {
+	dependencies := fixture.dependencies
+	dependencies.Registry = registry
+	dependencies.Detections = &detection.Runner{
+		Database: fixture.db,
+		Store:    fixture.dependencies.Datasets,
+		Registry: registry,
+		Logger:   fixture.dependencies.Logger,
+	}
+	return dependencies
 }
 
 func writePositiveDetectionRecords(t *testing.T, fixture *runtimeFixture, windowEnd time.Time) {
@@ -719,13 +733,13 @@ func TestFixtureTests(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects a concurrent test", func(t *testing.T) {
+	t.Run("shares the detection semaphore with manual runs", func(t *testing.T) {
 		manifest := testFixtureManifest("blocking-fixture", "Blocking fixture")
 		parsed, err := config.ParseDetectionManifest(manifest)
 		if err != nil {
 			t.Fatalf("ParseDetectionManifest: %v", err)
 		}
-		logic := &blockingFixtureDetection{entered: make(chan struct{}), release: make(chan struct{})}
+		logic := &blockingFixtureDetection{entered: make(chan struct{}, 2), release: make(chan struct{})}
 		registration := detection.Registration{Manifest: manifest, Logic: logic}
 		dependencies := fixture.dependencies
 		dependencies.Registry = detection.Registry{
@@ -738,18 +752,171 @@ func TestFixtureTests(t *testing.T) {
 		target := "/api/v1/detections/" + parsed.ID + "/test"
 		token := fixture.token(t, roleSecurity)
 
-		firstCode := make(chan int, 1)
-		go func() {
-			firstCode <- sendJSONWithHeaders(router, http.MethodPost, target, bearer(token), body).Code
-		}()
-		<-logic.entered
+		firstCodes := make(chan int, 2)
+		for index := 0; index < 2; index++ {
+			go func() {
+				firstCodes <- sendJSONWithHeaders(router, http.MethodPost, target, bearer(token), body).Code
+			}()
+		}
+		for index := 0; index < 2; index++ {
+			select {
+			case <-logic.entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the fixture test did not reach the detection")
+			}
+		}
+
+		runRequested := countRows(t, fixture.db,
+			"SELECT count(*) FROM audit_events WHERE event_name = ?",
+			"simple_siem.detection.run_requested")
+		runs := countRows(t, fixture.db,
+			"SELECT count(*) FROM detection_runs WHERE detection_id = ?", parsed.ID)
+
 		second := sendJSONWithHeaders(router, http.MethodPost, target, bearer(token), body)
 		if second.Code != http.StatusConflict {
-			t.Errorf("second concurrent fixture test = %d, want 409: %s", second.Code, second.Body)
+			t.Errorf("third concurrent detection request = %d, want 409: %s", second.Code, second.Body)
 		}
+		manual := sendJSONWithHeaders(router, http.MethodPost,
+			"/api/v1/detections/"+parsed.ID+"/runs", bearer(token),
+			`{"window":{"start":"2026-05-11T10:00:00Z","end":"2026-05-11T10:15:00Z"}}`)
+		if manual.Code != http.StatusConflict {
+			t.Errorf("manual run while the semaphore is full = %d, want 409: %s", manual.Code, manual.Body)
+		}
+		if !strings.Contains(manual.Body.String(), "too many detection runs in progress") {
+			t.Errorf("body = %s, want the capacity message", manual.Body)
+		}
+		if count := countRows(t, fixture.db,
+			"SELECT count(*) FROM audit_events WHERE event_name = ?",
+			"simple_siem.detection.run_requested"); count != runRequested {
+			t.Errorf("run_requested events = %d, want the unchanged %d", count, runRequested)
+		}
+		if count := countRows(t, fixture.db,
+			"SELECT count(*) FROM detection_runs WHERE detection_id = ?", parsed.ID); count != runs {
+			t.Errorf("detection runs = %d, want the unchanged %d", count, runs)
+		}
+
 		close(logic.release)
-		if code := <-firstCode; code != http.StatusOK {
-			t.Errorf("first fixture test = %d, want 200", code)
+		for index := 0; index < 2; index++ {
+			if code := <-firstCodes; code != http.StatusOK {
+				t.Errorf("in-flight fixture test = %d, want 200", code)
+			}
+		}
+	})
+
+	t.Run("sanitizes a panicking manual run", func(t *testing.T) {
+		manifest := testFixtureManifest("panicking-run", "Panicking run")
+		parsed, err := config.ParseDetectionManifest(manifest)
+		if err != nil {
+			t.Fatalf("ParseDetectionManifest: %v", err)
+		}
+		registration := detection.Registration{Manifest: manifest, Logic: panickingDetection{}}
+		registry := detection.Registry{
+			Manifests:     map[string]config.DetectionManifest{parsed.ID: parsed},
+			Registrations: map[string]detection.Registration{parsed.ID: registration},
+			Inactive:      map[string]string{},
+		}
+		router := api.NewRouter(detectionDependencies(fixture, registry))
+		windowEnd := time.Date(2026, 5, 11, 10, 15, 0, 0, time.UTC)
+		registerDetectionDataset(t, fixture, windowEnd)
+		windowStart := windowEnd.Add(-15 * time.Minute)
+
+		response := sendJSONWithHeaders(router, http.MethodPost,
+			"/api/v1/detections/"+parsed.ID+"/runs", bearer(fixture.token(t, roleSecurity)),
+			runBody(windowStart, windowEnd))
+		if response.Code != http.StatusOK {
+			t.Fatalf("POST panicking detection run = %d: %s", response.Code, response.Body)
+		}
+		var run detectionRunBody
+		decodeJSON(t, response, &run)
+		if run.Error == nil || *run.Error != "panic in detection logic" {
+			t.Errorf("run error = %v, want the sanitized panic message", run.Error)
+		}
+		if strings.Contains(response.Body.String(), "goroutine") {
+			t.Errorf("body = %s, want no stack frames", response.Body)
+		}
+		var stored string
+		if err := fixture.db.Raw(
+			"SELECT coalesce(error, '') FROM detection_runs WHERE detection_id = ?",
+			parsed.ID).Scan(&stored).Error; err != nil {
+			t.Fatalf("read the run row error: %v", err)
+		}
+		if !strings.Contains(stored, "panic: kaboom") {
+			t.Errorf("stored run error = %q, want the full panic kept for operators", stored)
+		}
+	})
+
+	t.Run("sanitizes a raw evaluation error", func(t *testing.T) {
+		manifest := testFixtureManifest("failing-run", "Failing run")
+		parsed, err := config.ParseDetectionManifest(manifest)
+		if err != nil {
+			t.Fatalf("ParseDetectionManifest: %v", err)
+		}
+		registration := detection.Registration{Manifest: manifest, Logic: failingDetection{}}
+		registry := detection.Registry{
+			Manifests:     map[string]config.DetectionManifest{parsed.ID: parsed},
+			Registrations: map[string]detection.Registration{parsed.ID: registration},
+			Inactive:      map[string]string{},
+		}
+		router := api.NewRouter(detectionDependencies(fixture, registry))
+		windowEnd := time.Date(2026, 5, 11, 10, 15, 0, 0, time.UTC)
+		registerDetectionDataset(t, fixture, windowEnd)
+
+		response := sendJSONWithHeaders(router, http.MethodPost,
+			"/api/v1/detections/"+parsed.ID+"/runs", bearer(fixture.token(t, roleSecurity)),
+			runBody(windowEnd.Add(-15*time.Minute), windowEnd))
+		if response.Code != http.StatusOK {
+			t.Fatalf("POST failing detection run = %d: %s", response.Code, response.Body)
+		}
+		var run detectionRunBody
+		decodeJSON(t, response, &run)
+		if run.Error == nil || *run.Error != "detection evaluation failed" {
+			t.Errorf("run error = %v, want the sanitized evaluation message", run.Error)
+		}
+		if strings.Contains(response.Body.String(), "internal detail") {
+			t.Errorf("body = %s, want no raw evaluation error", response.Body)
+		}
+		var stored string
+		if err := fixture.db.Raw(
+			"SELECT coalesce(error, '') FROM detection_runs WHERE detection_id = ?",
+			parsed.ID).Scan(&stored).Error; err != nil {
+			t.Fatalf("read the run row error: %v", err)
+		}
+		if !strings.Contains(stored, "internal detail") {
+			t.Errorf("stored run error = %q, want the raw error kept for operators", stored)
+		}
+	})
+
+	t.Run("sanitizes a panicking fixture test", func(t *testing.T) {
+		manifest := testFixtureManifest("panicking-fixture", "Panicking fixture")
+		parsed, err := config.ParseDetectionManifest(manifest)
+		if err != nil {
+			t.Fatalf("ParseDetectionManifest: %v", err)
+		}
+		registration := detection.Registration{Manifest: manifest, Logic: panickingDetection{}}
+		dependencies := fixture.dependencies
+		dependencies.Registry = detection.Registry{
+			Manifests:     map[string]config.DetectionManifest{parsed.ID: parsed},
+			Registrations: map[string]detection.Registration{parsed.ID: registration},
+			Inactive:      map[string]string{},
+		}
+		router := api.NewRouter(dependencies)
+		body := `{"window":{"start":"2026-05-11T10:00:00Z","end":"2026-05-11T10:15:00Z"},"datasets":{},"expect":{"proposals":[]}}`
+
+		response := sendJSONWithHeaders(router, http.MethodPost,
+			"/api/v1/detections/"+parsed.ID+"/test", bearer(fixture.token(t, roleSecurity)), body)
+		if response.Code != http.StatusOK {
+			t.Fatalf("POST panicking fixture test = %d: %s", response.Code, response.Body)
+		}
+		var result struct {
+			Differences []string `json:"differences"`
+		}
+		decodeJSON(t, response, &result)
+		if len(result.Differences) != 1 ||
+			!strings.Contains(result.Differences[0], "panic in detection logic") {
+			t.Errorf("fixture differences = %v, want the sanitized panic message", result.Differences)
+		}
+		if strings.Contains(response.Body.String(), "goroutine") {
+			t.Errorf("body = %s, want no stack frames", response.Body)
 		}
 	})
 }
@@ -776,17 +943,28 @@ func (redactionFixtureDetection) Evaluate(_ context.Context, window detection.Wi
 }
 
 type blockingFixtureDetection struct {
-	once    sync.Once
 	entered chan struct{}
 	release chan struct{}
 }
 
 func (logic *blockingFixtureDetection) Evaluate(ctx context.Context, _ detection.Window) ([]detection.Proposal, error) {
-	logic.once.Do(func() { close(logic.entered) })
+	logic.entered <- struct{}{}
 	select {
 	case <-logic.release:
 		return nil, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+type panickingDetection struct{}
+
+func (panickingDetection) Evaluate(context.Context, detection.Window) ([]detection.Proposal, error) {
+	panic("kaboom")
+}
+
+type failingDetection struct{}
+
+func (failingDetection) Evaluate(context.Context, detection.Window) ([]detection.Proposal, error) {
+	return nil, errors.New("internal detail")
 }

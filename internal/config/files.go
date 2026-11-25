@@ -756,10 +756,15 @@ func validatePipelineSchedule(pipeline *Pipeline) []error {
 		problems = append(problems, fileError(pipeline.File, "schedule.overlap",
 			fmt.Sprintf("must be between 0s and %s", maxOverlap)))
 	}
-	if pipeline.Schedule.OverlapPolicy == "" {
+	switch pipeline.Schedule.OverlapPolicy {
+	case "":
 		pipeline.Schedule.OverlapPolicy = "skip"
-	} else if !slices.Contains([]string{"skip", "queue", "parallel"}, pipeline.Schedule.OverlapPolicy) {
-		problems = append(problems, fileError(pipeline.File, "schedule.overlap_policy", "must be skip, queue or parallel"))
+	case "skip":
+	case "queue", "parallel":
+		problems = append(problems, fileError(pipeline.File, "schedule.overlap_policy",
+			fmt.Sprintf("%s is available in Phase 3", pipeline.Schedule.OverlapPolicy)))
+	default:
+		problems = append(problems, fileError(pipeline.File, "schedule.overlap_policy", "must be skip"))
 	}
 	return problems
 }

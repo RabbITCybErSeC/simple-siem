@@ -1135,7 +1135,7 @@ func TestRunBesideOpenClose(t *testing.T) {
 		}
 	}()
 	request := newCloseRequest(opened.Version)
-	if err := service.closeCase(tx, testActor(analyst), opened.ID, request, request.Conclusion); err != nil {
+	if err := service.closeCase(tx, testActor(analyst), opened.ID, request); err != nil {
 		t.Fatalf("hold the close open: %v", err)
 	}
 
@@ -1278,6 +1278,30 @@ func TestCloseAcceptsUppercaseDispositionID(t *testing.T) {
 		disposition.ClosureReason == nil || *disposition.ClosureReason != ClosureReasonFalsePositive {
 		t.Errorf("alert B disposition = %v/%v, want ACCEPTED/FALSE_POSITIVE",
 			disposition.Outcome, disposition.ClosureReason)
+	}
+}
+
+func TestCloseAcceptsUppercaseCaseID(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analyst := createUser(t, db, "analyst@example.com", "ANALYST")
+	stored := insertCaseWithID(t, db, uppercaseCaseID, "Uppercase close")
+
+	detail, err := service.Close(
+		context.Background(), testActor(analyst), strings.ToUpper(stored.ID), newCloseRequest(stored.Version),
+	)
+	if err != nil {
+		t.Fatalf("Close with an upper-case case id: %v", err)
+	}
+	if detail.Status != StatusClosed {
+		t.Errorf("status = %q, want CLOSED", detail.Status)
+	}
+	if audits := closeAudits(t, db, stored.ID); len(audits) != 1 {
+		t.Fatalf("case.closed audits under the canonical id = %d, want 1", len(audits))
+	}
+	for _, event := range outboxEventsOfType(t, db, outbox.TypeCaseClosed) {
+		if event.SubjectID != stored.ID {
+			t.Errorf("case.closed outbox subject = %q, want %q", event.SubjectID, stored.ID)
+		}
 	}
 }
 

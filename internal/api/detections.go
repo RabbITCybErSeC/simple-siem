@@ -8,7 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"sync"
+	"strings"
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
@@ -105,6 +105,16 @@ type fixtureEvidence struct {
 	EventTime string            `json:"eventTime"`
 }
 
+// shortcut: per-process cap on synchronous detection work; Phase 3
+// simple-siem-tc3 removes the long run transaction.
+const maxManualDetectionWork = 2
+
+// Messages the manual detection routes return instead of raw internals.
+const (
+	detectionCapacityMessage = "too many detection runs in progress; try again later"
+	detectionEvaluateMessage = "detection evaluation failed"
+)
+
 type detectionHandler struct {
 	registry     detection.Registry
 	ids          []string
@@ -114,12 +124,7 @@ type detectionHandler struct {
 	auth         *auth.Service
 	writeTimeout time.Duration
 	logger       *slog.Logger
-	running      *fixtureRuns
-}
-
-type fixtureRuns struct {
-	mutex sync.Mutex
-	ids   map[string]bool
+	slots        chan struct{}
 }
 
 func newDetectionHandler(dependencies Dependencies) detectionHandler {
@@ -132,7 +137,7 @@ func newDetectionHandler(dependencies Dependencies) detectionHandler {
 		auth:         dependencies.Auth,
 		writeTimeout: dependencies.WriteTimeout,
 		logger:       dependencies.Logger,
-		running:      &fixtureRuns{ids: make(map[string]bool)},
+		slots:        make(chan struct{}, maxManualDetectionWork),
 	}
 }
 
@@ -223,6 +228,11 @@ func (handler detectionHandler) run(c *gin.Context) {
 		writeError(c, http.StatusConflict, codeStateConflict, "detection is not enabled")
 		return
 	}
+	if !handler.acquireSlot() {
+		writeError(c, http.StatusConflict, codeRunInProgress, detectionCapacityMessage)
+		return
+	}
+	defer handler.releaseSlot()
 
 	event := audit.Event{
 		EventName:     "simple_siem.detection.run_requested",
@@ -265,9 +275,41 @@ func (handler detectionHandler) run(c *gin.Context) {
 		DurationMs:            result.DurationMs,
 	}
 	if result.Error != "" {
-		response.Error = &result.Error
+		sanitized := sanitizeDetectionError(result.Error)
+		response.Error = &sanitized
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+// sanitizeDetectionError keeps the documented budget, timeout, and shutdown
+// messages and hides everything a detection's own code produced: clients get no
+// raw evaluation errors or Go stack frames. The full text stays in the run row
+// and the logs.
+func sanitizeDetectionError(message string) string {
+	switch {
+	case strings.HasPrefix(message, "panic:"):
+		return detection.PanicMessage
+	case strings.Contains(message, "budget exceeded"),
+		strings.Contains(message, "timed out"),
+		message == detection.ErrServerShutdown.Error():
+		return message
+	default:
+		return detectionEvaluateMessage
+	}
+}
+
+// acquireSlot reserves one synchronous detection slot without waiting.
+func (handler detectionHandler) acquireSlot() bool {
+	select {
+	case handler.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (handler detectionHandler) releaseSlot() {
+	<-handler.slots
 }
 
 // rejectLongBudget answers 409 when a synchronous run of the manifest could
@@ -356,11 +398,11 @@ func (handler detectionHandler) test(c *gin.Context) {
 		"budget too long for a synchronous run; use simple-siem detect --fixture") {
 		return
 	}
-	if !handler.running.begin(manifest.ID) {
-		writeError(c, http.StatusConflict, codeRunInProgress, "a fixture test of this detection is in progress")
+	if !handler.acquireSlot() {
+		writeError(c, http.StatusConflict, codeRunInProgress, detectionCapacityMessage)
 		return
 	}
-	defer handler.running.end(manifest.ID)
+	defer handler.releaseSlot()
 
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 	data, err := io.ReadAll(body)
@@ -417,24 +459,6 @@ func (handler detectionHandler) test(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, response)
-}
-
-// begin reserves one fixture test slot for a detection, false when it is held.
-func (runs *fixtureRuns) begin(detectionID string) bool {
-	runs.mutex.Lock()
-	defer runs.mutex.Unlock()
-	if runs.ids[detectionID] {
-		return false
-	}
-	runs.ids[detectionID] = true
-	return true
-}
-
-// end releases a fixture test slot.
-func (runs *fixtureRuns) end(detectionID string) {
-	runs.mutex.Lock()
-	defer runs.mutex.Unlock()
-	delete(runs.ids, detectionID)
 }
 
 // items builds every detection item in id order.
