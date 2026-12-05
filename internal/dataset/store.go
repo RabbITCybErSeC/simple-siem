@@ -28,17 +28,25 @@ const (
 // any DDL is formatted.
 var datasetNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 
+// PostgresStore implements Store on PostgreSQL. Reads use the store's own
+// connection; writes take the caller's transaction.
+type PostgresStore struct {
+	database *gorm.DB
+}
+
+// recordKey is the upsert conflict key inside one batch. Event times are
+// compared at PostgreSQL's microsecond resolution so two times that the column
+// stores as one value also dedupe as one value.
+type recordKey struct {
+	eventTime int64
+	hash      string
+}
+
 func validateDatasetName(name string) error {
 	if !datasetNamePattern.MatchString(name) {
 		return fmt.Errorf("%w: %q", ErrInvalidDatasetName, name)
 	}
 	return nil
-}
-
-// PostgresStore implements Store on PostgreSQL. Reads use the store's own
-// connection; writes take the caller's transaction.
-type PostgresStore struct {
-	database *gorm.DB
 }
 
 // NewPostgresStore returns a store whose reads use database.
@@ -320,14 +328,6 @@ func nullableInt(value int) *int {
 		return nil
 	}
 	return &value
-}
-
-// recordKey is the upsert conflict key inside one batch. Event times are
-// compared at PostgreSQL's microsecond resolution so two times that the column
-// stores as one value also dedupe as one value.
-type recordKey struct {
-	eventTime int64
-	hash      string
 }
 
 // lastRecordPerKey keeps the last record per (event time, source key hash) in

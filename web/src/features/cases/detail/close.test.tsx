@@ -638,6 +638,65 @@ describe("close case dialog", () => {
       await within(dialog).findByText("Could not load the case alerts."),
     ).toBeInTheDocument();
     expect(calls).toBeLessThanOrEqual(2);
+    expect(
+      within(dialog).getByRole("button", { name: "Close case" }),
+    ).toBeDisabled();
+  });
+
+  it("retries failed alert loading and re-enables submission", async () => {
+    let attempts = 0;
+    renderClose({
+      alerts: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return errorResponse(500, "INTERNAL_ERROR", "Database error");
+        }
+        return pageResponse(ALERTS);
+      },
+    });
+    const dialog = await openCloseDialog();
+
+    expect(
+      await within(dialog).findByText("Could not load the case alerts."),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Close case" }),
+    ).toBeDisabled();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+
+    expect(
+      await within(dialog).findByRole("list", { name: "Alert dispositions" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Close case" }),
+    ).toBeEnabled();
+  });
+
+  it("clears a previous submission failure when reopened", async () => {
+    renderClose({
+      detail: () => jsonResponse(makeDetail({ alertCount: 1 })),
+      close: () =>
+        errorResponse(409, "VERSION_CONFLICT", "Case was changed by someone else."),
+    });
+    const dialog = await openCloseDialog();
+
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Accepted" }));
+    await chooseOption(
+      within(dialog).getByRole("combobox", { name: "Closure reason" }),
+      "False positive",
+    );
+    fireEvent.change(within(dialog).getByLabelText("Conclusion"), {
+      target: { value: "False positive." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close case" }));
+
+    expect(await within(dialog).findByRole("alert")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    const reopened = await openCloseDialog();
+
+    expect(within(reopened).queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("sends only the overridden alert rows", async () => {

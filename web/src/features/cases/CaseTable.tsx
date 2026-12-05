@@ -26,6 +26,7 @@ import {
 } from "../../components/ui/table";
 import type { TimeZoneSetting } from "../shell/types";
 import { EmptyState } from "../shell/EmptyState";
+import { hasOpenDialog, isTextEntryTarget } from "../shell/shortcuts";
 import { cn } from "@/lib/utils";
 import { formatExact, relativeTime } from "./timeRange";
 import type {
@@ -58,6 +59,27 @@ export interface CaseTableProps {
 export interface CaseTableHandle {
   /** Focus a row by case id; used when the detail closes back to the list. */
   focusCase: (caseId: string) => void;
+}
+
+interface StateRowProps {
+  children: ReactNode;
+}
+
+interface CaseRowProps {
+  item: CaseSummary;
+  timeZone: TimeZoneSetting;
+  now: Date;
+  active: boolean;
+  selected: boolean;
+  onFocus: () => void;
+  onSelect: (item: CaseSummary, selected: boolean) => void;
+  onOpen: ((item: CaseSummary) => void) | undefined;
+}
+
+interface TimeCellProps {
+  value: string;
+  timeZone: TimeZoneSetting;
+  now: Date;
 }
 
 export interface SeverityStyle {
@@ -168,7 +190,7 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
       if (
         cases.length === 0 ||
         isTextEntryTarget(event.target) ||
-        dialogOpen() ||
+        hasOpenDialog() ||
         event.metaKey ||
         event.ctrlKey ||
         event.altKey
@@ -354,10 +376,6 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
   },
 );
 
-interface StateRowProps {
-  children: ReactNode;
-}
-
 function StateRow({ children }: StateRowProps) {
   return (
     <TableRow>
@@ -366,17 +384,6 @@ function StateRow({ children }: StateRowProps) {
       </TableCell>
     </TableRow>
   );
-}
-
-interface CaseRowProps {
-  item: CaseSummary;
-  timeZone: TimeZoneSetting;
-  now: Date;
-  active: boolean;
-  selected: boolean;
-  onFocus: () => void;
-  onSelect: (item: CaseSummary, selected: boolean) => void;
-  onOpen: ((item: CaseSummary) => void) | undefined;
 }
 
 function CaseRow({
@@ -436,12 +443,6 @@ function CaseRow({
       </TableCell>
     </TableRow>
   );
-}
-
-interface TimeCellProps {
-  value: string;
-  timeZone: TimeZoneSetting;
-  now: Date;
 }
 
 export function TimeCell({ value, timeZone, now }: TimeCellProps) {
@@ -527,23 +528,6 @@ function emptyMessage(tab: CaseTab, scope: CaseScope): string {
 
 function outcomeLabel(outcome: CaseOutcome | null): string {
   return outcome === null ? "—" : OUTCOME_LABELS[outcome];
-}
-
-export function isTextEntryTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
-    return false;
-  }
-  const tagName = target.tagName.toLowerCase();
-  return (
-    tagName === "input" ||
-    tagName === "textarea" ||
-    tagName === "select" ||
-    target.isContentEditable
-  );
-}
-
-function dialogOpen(): boolean {
-  return document.querySelector('[role="dialog"]') !== null;
 }
 
 function caseErrorMessage(error: Error): string {

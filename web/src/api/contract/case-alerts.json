@@ -1,0 +1,22 @@
+{
+  "data": [
+    {
+      "closureReason": "CONFIRMED_THREAT",
+      "detectionId": "contract-brute-force",
+      "detectionVersion": "1.0.0",
+      "evidenceCount": 1,
+      "firstEventAt": "2026-01-01T00:00:00Z",
+      "id": "user_id",
+      "lastEventAt": "2026-01-01T00:00:00Z",
+      "occurrenceCount": 1,
+      "outcome": "MALICIOUS",
+      "severity": "HIGH",
+      "status": "CLOSED",
+      "title": "Brute force -\u003e success"
+    }
+  ],
+  "pagination": {
+    "limit": 50,
+    "nextCursor": null
+  }
+}

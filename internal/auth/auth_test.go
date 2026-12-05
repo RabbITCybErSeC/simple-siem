@@ -2630,6 +2630,43 @@ func TestChangePasswordFailureAuditSurvivesCanceledContext(t *testing.T) {
 	}
 }
 
+func TestLoginFailureAuditAndAttemptSurviveCanceledContext(t *testing.T) {
+	test := newTestService(t)
+	user := test.createAdmin(t, testEmail)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	original := test.service.provider
+	test.service.provider = cancelOnInvalidProvider{provider: original, cancel: cancel}
+	t.Cleanup(func() { test.service.provider = original })
+
+	_, err := test.service.Login(
+		ctx, LoginRequest{Email: testEmail, Password: testPassword + "-wrong"}, testClient(),
+	)
+	if !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("Login with a wrong password and a canceled context = %v, want ErrInvalidCredentials", err)
+	}
+
+	var failed int64
+	if err := test.database.Raw(
+		"SELECT count(*) FROM login_attempts WHERE NOT succeeded AND email_hash = ?", emailHash(testEmail),
+	).Scan(&failed).Error; err != nil {
+		t.Fatalf("count failed attempts: %v", err)
+	}
+	if failed != 1 {
+		t.Errorf("failed attempts = %d, want 1 (the attempt row is kept)", failed)
+	}
+	events := authEventsNamed(t, test.database, user.ID, "simple_siem.auth.login")
+	if len(events) != 1 {
+		t.Fatalf("canceled login wrote %d FAILED audits, want 1", len(events))
+	}
+	if events[0].EventOutcome != "FAILED" {
+		t.Errorf("canceled login audit outcome = %q, want FAILED", events[0].EventOutcome)
+	}
+	if changes := storedChanges(t, events[0]); changes["reason"] != "invalid_credentials" {
+		t.Errorf("canceled login reason = %v, want invalid_credentials", changes["reason"])
+	}
+}
+
 func TestChangePasswordRejectsDisabledUser(t *testing.T) {
 	test := newTestService(t)
 	user := test.createAdmin(t, testEmail)

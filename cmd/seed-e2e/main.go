@@ -26,6 +26,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
+	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
 	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"gorm.io/gorm"
 )
@@ -80,6 +81,10 @@ var (
 		"now-7d", "now-30d", "now/d", "now/w",
 	}
 )
+
+// seedCommand is the work one subcommand runs once the database is open.
+type seedCommand func(ctx context.Context, settings config.Config, databaseConnection *gorm.DB,
+	logger *slog.Logger) (any, error)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -154,10 +159,6 @@ func runAdd(ctx context.Context, args []string, getenv func(string) string, stdo
 		return reference, err
 	})
 }
-
-// seedCommand is the work one subcommand runs once the database is open.
-type seedCommand func(ctx context.Context, settings config.Config, databaseConnection *gorm.DB,
-	logger *slog.Logger) (any, error)
 
 // runSeedCommand runs the shared tail of both subcommands: the name guard, the
 // database, the seeding step, and the JSON result.
@@ -769,7 +770,7 @@ func safeWindows(now time.Time) ([]time.Time, error) {
 func rangeEdgeTimes(now time.Time) ([]time.Time, error) {
 	edges := make([]time.Time, 0, len(rangeEdgeExpressions))
 	for _, expression := range rangeEdgeExpressions {
-		edge, err := cases.ParseTime(expression, now)
+		edge, err := paging.ParseTime(expression, now)
 		if err != nil {
 			return nil, fmt.Errorf("parse range edge %q: %w", expression, err)
 		}
@@ -832,12 +833,12 @@ func incidentEvent(item incident, eventIndex int, eventTime time.Time) udm.Event
 	if userID == "" {
 		userID = fmt.Sprintf("%s-user", item.ID)
 	}
-	principal := udm.Noun{IP: []string{fmt.Sprintf("192.0.2.%d", item.Number%254+1)}}
 	if item.LongValue && eventIndex == 0 {
 		// The evidence table's User column is a nowrap summary column, so the
 		// long value widens the table and exercises its scroll frame.
-		principal.User.UserID = strings.Repeat("a", longEvidenceRunes)
+		userID = strings.Repeat("a", longEvidenceRunes)
 	}
+	principal := udm.Noun{IP: []string{fmt.Sprintf("192.0.2.%d", item.Number%254+1)}}
 	return udm.Event{
 		Metadata: udm.Metadata{
 			EventTimestamp:    eventTime,

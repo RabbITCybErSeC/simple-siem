@@ -19,6 +19,12 @@ var (
 	ErrRowBudgetExceeded = errors.New("row budget exceeded")
 )
 
+// fixtureReader is the in-memory windowReader for fixtures. It applies the
+// same window bounds, event-type filter, and order as the dataset store.
+type fixtureReader struct {
+	records map[string][]dataset.Record
+}
+
 // Events streams the records of one declared input in (event time, source
 // key) order. Reading a dataset the manifest does not declare is an error.
 func (window Window) Events(ctx context.Context, datasetName string) iter.Seq2[dataset.Record, error] {
@@ -67,12 +73,6 @@ func declaredInputs(manifest config.DetectionManifest) map[string][]udm.EventTyp
 		inputs[input.Dataset] = eventTypes
 	}
 	return inputs
-}
-
-// fixtureReader is the in-memory windowReader for fixtures. It applies the
-// same window bounds, event-type filter, and order as the dataset store.
-type fixtureReader struct {
-	records map[string][]dataset.Record
 }
 
 func newFixtureReader(datasets map[string][]dataset.Record) fixtureReader {

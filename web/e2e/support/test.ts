@@ -73,7 +73,7 @@ export async function openCases(page: Page): Promise<Locator> {
   await signIn(page);
   await page.goto("/cases");
   const table = openCasesTable(page);
-  await expect(table.locator("tbody tr").first()).toBeVisible();
+  await expect(table.locator("tbody tr[data-case-id]").first()).toBeVisible();
   return table;
 }
 

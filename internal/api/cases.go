@@ -15,6 +15,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
+	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
 	"github.com/gin-gonic/gin"
 )
 
@@ -317,7 +318,7 @@ func parseCaseFilter(c *gin.Context, allowedNames ...string) (url.Values, cases.
 	now := time.Now()
 	if query.Has("from") {
 		filter.FromExpression = query.Get("from")
-		from, err := cases.ParseTime(filter.FromExpression, now)
+		from, err := paging.ParseTime(filter.FromExpression, now)
 		if err != nil {
 			invalidParameter(c, "from")
 			return nil, cases.ListFilter{}, false
@@ -326,7 +327,7 @@ func parseCaseFilter(c *gin.Context, allowedNames ...string) (url.Values, cases.
 	}
 	if query.Has("to") {
 		filter.ToExpression = query.Get("to")
-		to, err := cases.ParseTime(filter.ToExpression, now)
+		to, err := paging.ParseTime(filter.ToExpression, now)
 		if err != nil {
 			invalidParameter(c, "to")
 			return nil, cases.ListFilter{}, false

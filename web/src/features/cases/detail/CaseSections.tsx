@@ -61,6 +61,29 @@ interface DescriptionProps {
   children: ReactNode;
 }
 
+interface AlertsSectionProps {
+  caseId: string;
+  timeZone: TimeZoneSetting;
+}
+
+interface AlertRowProps {
+  alert: AlertSummary;
+  timeZone: TimeZoneSetting;
+  now: Date;
+}
+
+interface TimelineSectionProps {
+  caseId: string;
+  kind?: "ACTIVITY";
+  timeZone: TimeZoneSetting;
+}
+
+interface ActivityItemProps {
+  entry: TimelineActivityEntry;
+  timeZone: TimeZoneSetting;
+  now: Date;
+}
+
 type TimelineItem =
   | { kind: "evidence"; entries: TimelineEvidenceEntry[] }
   | { kind: "activity"; entry: TimelineActivityEntry };
@@ -145,11 +168,6 @@ function Description({ term, children }: DescriptionProps) {
   );
 }
 
-interface AlertsSectionProps {
-  caseId: string;
-  timeZone: TimeZoneSetting;
-}
-
 export function AlertsSection({ caseId, timeZone }: AlertsSectionProps) {
   const alertQuery = useCaseAlerts(caseId);
   const now = useMinuteNow();
@@ -186,7 +204,7 @@ export function AlertsSection({ caseId, timeZone }: AlertsSectionProps) {
     <div>
       <TableRegion label="Alerts">
         <Table aria-busy={alertQuery.isFetchingNextPage}>
-          <TableCaption>Alerts</TableCaption>
+          <TableCaption className="sr-only">Alerts</TableCaption>
           <TableHeader>
             <TableRow>
               <TableHead>Title</TableHead>
@@ -227,12 +245,6 @@ export function AlertsSection({ caseId, timeZone }: AlertsSectionProps) {
   );
 }
 
-interface AlertRowProps {
-  alert: AlertSummary;
-  timeZone: TimeZoneSetting;
-  now: Date;
-}
-
 function AlertRow({ alert, timeZone, now }: AlertRowProps) {
   const severity = SEVERITY_STYLES[alert.severity];
 
@@ -257,12 +269,6 @@ function AlertRow({ alert, timeZone, now }: AlertRowProps) {
       <TableCell>{alertDisposition(alert)}</TableCell>
     </TableRow>
   );
-}
-
-interface TimelineSectionProps {
-  caseId: string;
-  kind?: "ACTIVITY";
-  timeZone: TimeZoneSetting;
 }
 
 export function TimelineSection({
@@ -357,12 +363,6 @@ export function TimelineSection({
       ) : null}
     </div>
   );
-}
-
-interface ActivityItemProps {
-  entry: TimelineActivityEntry;
-  timeZone: TimeZoneSetting;
-  now: Date;
 }
 
 function ActivityItem({ entry, timeZone, now }: ActivityItemProps) {

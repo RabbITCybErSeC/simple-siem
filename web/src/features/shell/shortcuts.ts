@@ -25,6 +25,7 @@ export function shortcutFor(
   if (
     event.key === "?" &&
     !dialogOpen &&
+    !hasOpenDialog() &&
     !isTextEntryTarget(event.target)
   ) {
     return "help";
@@ -33,7 +34,19 @@ export function shortcutFor(
   return undefined;
 }
 
-function isTextEntryTarget(target: EventTarget | null): boolean {
+export function hasOpenDialog(): boolean {
+  return document.querySelector('[role="dialog"]') !== null;
+}
+
+export function hasOpenOverlay(): boolean {
+  return (
+    document.querySelector(
+      '[role="dialog"], [data-radix-popper-content-wrapper]',
+    ) !== null
+  );
+}
+
+export function isTextEntryTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
   }

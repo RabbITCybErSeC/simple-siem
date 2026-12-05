@@ -24,9 +24,10 @@ import {
   TabsTrigger,
 } from "../../components/ui/tabs";
 import { NotFoundPage } from "../shell/AppShell";
+import { hasOpenOverlay, isTextEntryTarget } from "../shell/shortcuts";
 import { useTimeZone } from "../shell/timeZone";
 import { useCurrentUser } from "../auth/session";
-import { CaseTable, isTextEntryTarget } from "./CaseTable";
+import { CaseTable } from "./CaseTable";
 import type { CaseTableHandle } from "./CaseTable";
 import {
   CaseActionAlert,
@@ -118,6 +119,10 @@ interface QueueSnapshot {
   loadedAt: number;
 }
 
+interface CaseQueuePageProps {
+  caseNumber: number | undefined;
+}
+
 /**
  * The route wrapper: an invalid case number is a page that does not exist,
  * before the queue starts loading anything.
@@ -131,10 +136,6 @@ export function CasesPage() {
   }
 
   return <CaseQueuePage caseNumber={caseNumber} />;
-}
-
-interface CaseQueuePageProps {
-  caseNumber: number | undefined;
 }
 
 function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
@@ -818,11 +819,7 @@ function refreshPaused(): boolean {
   if (isTextEntryTarget(document.activeElement)) {
     return true;
   }
-  return (
-    document.querySelector(
-      '[role="dialog"], [data-radix-popper-content-wrapper]',
-    ) !== null
-  );
+  return hasOpenOverlay();
 }
 
 function sameSearch(left: string, right: string): boolean {

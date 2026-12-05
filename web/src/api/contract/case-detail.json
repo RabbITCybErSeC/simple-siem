@@ -1,0 +1,27 @@
+{
+  "alertCount": 1,
+  "assignee": {
+    "displayName": "User Name",
+    "id": "user_id"
+  },
+  "caseNumber": 1,
+  "closedAt": "2026-01-01T00:00:00Z",
+  "closedBy": {
+    "displayName": "User Name",
+    "id": "user_id"
+  },
+  "closureReason": "CONFIRMED_THREAT",
+  "conclusion": "Confirmed brute force.",
+  "createdAt": "2026-01-01T00:00:00Z",
+  "firstEventAt": "2026-01-01T00:00:00Z",
+  "id": "user_id",
+  "lastActivityAt": "2026-01-01T00:00:00Z",
+  "lastEventAt": "2026-01-01T00:00:00Z",
+  "linkedCases": [],
+  "mergedInto": null,
+  "outcome": "MALICIOUS",
+  "severity": "HIGH",
+  "status": "CLOSED",
+  "title": "Brute force -\u003e success",
+  "version": 3
+}

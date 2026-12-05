@@ -19,7 +19,34 @@ const (
 	redactedValue = "[REDACTED]"
 	// MaxPage is the highest page number the list endpoints accept.
 	MaxPage = 100000
+
+	selectEventColumns = `
+	id, event_name, event_category, event_outcome, actor_type, actor_id,
+	actor_session_id, request_id, trace_id, host(source_ip) AS source_ip,
+	target_type, target_id, action, changes, redactions, created_at`
 )
+
+// storedEvent is the read-side row. PostgreSQL returns inet as text, which
+// database/sql cannot scan into net.IP, so host(source_ip) lands in a string
+// and event() converts it back.
+type storedEvent struct {
+	ID             string         `gorm:"column:id"`
+	EventName      string         `gorm:"column:event_name"`
+	EventCategory  string         `gorm:"column:event_category"`
+	EventOutcome   string         `gorm:"column:event_outcome"`
+	ActorType      string         `gorm:"column:actor_type"`
+	ActorID        *string        `gorm:"column:actor_id"`
+	ActorSessionID *string        `gorm:"column:actor_session_id"`
+	RequestID      string         `gorm:"column:request_id"`
+	TraceID        string         `gorm:"column:trace_id"`
+	SourceIP       *string        `gorm:"column:source_ip"`
+	TargetType     string         `gorm:"column:target_type"`
+	TargetID       string         `gorm:"column:target_id"`
+	Action         string         `gorm:"column:action"`
+	Changes        map[string]any `gorm:"column:changes;serializer:json"`
+	Redactions     []string       `gorm:"column:redactions;serializer:json"`
+	CreatedAt      time.Time      `gorm:"column:created_at"`
+}
 
 // ErrInvalidPage is returned when a list request asks for a page outside
 // 1 to MaxPage.
@@ -86,33 +113,6 @@ func Record(tx *gorm.DB, event Event) error {
 	}
 	return nil
 }
-
-// storedEvent is the read-side row. PostgreSQL returns inet as text, which
-// database/sql cannot scan into net.IP, so host(source_ip) lands in a string
-// and event() converts it back.
-type storedEvent struct {
-	ID             string         `gorm:"column:id"`
-	EventName      string         `gorm:"column:event_name"`
-	EventCategory  string         `gorm:"column:event_category"`
-	EventOutcome   string         `gorm:"column:event_outcome"`
-	ActorType      string         `gorm:"column:actor_type"`
-	ActorID        *string        `gorm:"column:actor_id"`
-	ActorSessionID *string        `gorm:"column:actor_session_id"`
-	RequestID      string         `gorm:"column:request_id"`
-	TraceID        string         `gorm:"column:trace_id"`
-	SourceIP       *string        `gorm:"column:source_ip"`
-	TargetType     string         `gorm:"column:target_type"`
-	TargetID       string         `gorm:"column:target_id"`
-	Action         string         `gorm:"column:action"`
-	Changes        map[string]any `gorm:"column:changes;serializer:json"`
-	Redactions     []string       `gorm:"column:redactions;serializer:json"`
-	CreatedAt      time.Time      `gorm:"column:created_at"`
-}
-
-const selectEventColumns = `
-	id, event_name, event_category, event_outcome, actor_type, actor_id,
-	actor_session_id, request_id, trace_id, host(source_ip) AS source_ip,
-	target_type, target_id, action, changes, redactions, created_at`
 
 func (stored storedEvent) event() Event {
 	event := Event{
