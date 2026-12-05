@@ -59,6 +59,13 @@ interface RangeDraft {
   end: EndpointDraft;
 }
 
+interface EndpointEditorProps {
+  id: "start" | "end";
+  label: string;
+  draft: EndpointDraft;
+  onChange: (draft: EndpointDraft) => void;
+}
+
 const RECENT_RANGES_KEY = "simple-siem.recent-ranges";
 const RECENT_RANGE_LIMIT = 5;
 const RANGE_ERROR_ID = "time-range-error";
@@ -179,7 +186,10 @@ export function TimeRangePicker({
           </Button>
         </div>
 
-        <PopoverContent align="start" className="w-[26rem] p-0">
+        <PopoverContent
+          align="start"
+          className="w-[26rem] max-w-[calc(100vw-2rem)] p-0"
+        >
           <section
             role="group"
             aria-labelledby="quick-select-heading"
@@ -349,13 +359,6 @@ export function TimeRangePicker({
       </Select>
     </div>
   );
-}
-
-interface EndpointEditorProps {
-  id: "start" | "end";
-  label: string;
-  draft: EndpointDraft;
-  onChange: (draft: EndpointDraft) => void;
 }
 
 function EndpointEditor({

@@ -15,6 +15,7 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
+	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -154,7 +155,7 @@ func (service *Service) Directory(ctx context.Context, filter DirectoryFilter) (
 		arguments := []any{StatusActive}
 		if query != "" {
 			condition += ` AND lower(display_name) LIKE lower(?) || '%' ESCAPE '\'`
-			arguments = append(arguments, escapeLike(query))
+			arguments = append(arguments, paging.EscapeLike(query))
 		}
 		arguments = append(arguments, limit)
 		err = database.Raw(`
@@ -288,7 +289,7 @@ func (service *Service) UpdateUser(ctx context.Context, actor Actor, client Clie
 			after["email"] = *email
 		}
 		if displayName != nil && *displayName != user.DisplayName {
-			columns["displayName"] = *displayName
+			columns["display_name"] = *displayName
 			before["displayName"] = user.DisplayName
 			after["displayName"] = *displayName
 		}
@@ -861,14 +862,6 @@ func splitNames(names string) []string {
 		return []string{}
 	}
 	return strings.Split(names, ",")
-}
-
-// escapeLike makes the three LIKE metacharacters match literally under
-// ESCAPE '\'.
-func escapeLike(value string) string {
-	value = strings.ReplaceAll(value, `\`, `\\`)
-	value = strings.ReplaceAll(value, `%`, `\%`)
-	return strings.ReplaceAll(value, `_`, `\_`)
 }
 
 // uniqueRoles collapses duplicates and sorts the result, so stored and audited

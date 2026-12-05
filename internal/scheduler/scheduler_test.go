@@ -845,47 +845,126 @@ func TestLoopSkipsAFailedDetectionWindow(t *testing.T) {
 	}
 }
 
-// Three real failures inside one minute must not skip the window: retries wait
-// 1m, 5m, and 15m after the previous failure's finished_at.
+// Retries wait 1m after the 1st failure and 5m after the 2nd; once the 3rd
+// failure hits maxFailedAttempts, the window is skipped on the next tick
+// without waiting for another backoff.
 func TestLoopBacksOffDetectionRetries(t *testing.T) {
-	anchor := detectionAnchor()
-	registration := schedulerRegistration(t, "detection-backoff", "SHADOW", schedulerDataset,
-		stubDetection(nil))
-	fixture := newSchedulerFixture(t, []detection.Registration{registration})
-	fixture.registerDataset(t, schedulerDataset, 24*time.Hour, anchor.Add(10*time.Minute))
-	insertDetectionRun(t, fixture.database, detectionRunSpec{
-		detectionID: "detection-backoff",
-		status:      detection.RunStatusOK,
-		trigger:     detection.TriggerScheduled,
-		windowStart: anchor.Add(-15 * time.Minute),
-		windowEnd:   anchor,
-		startedAt:   anchor.Add(-time.Hour),
-		revision:    1,
-	})
-	finished := time.Now().UTC().Add(-30 * time.Second)
-	for revision := 1; revision <= maxFailedAttempts; revision++ {
+	t.Run("waits 1m after first failure", func(t *testing.T) {
+		anchor := detectionAnchor()
+		registration := schedulerRegistration(t, "detection-backoff-1", "SHADOW", schedulerDataset,
+			stubDetection(nil))
+		fixture := newSchedulerFixture(t, []detection.Registration{registration})
+		fixture.registerDataset(t, schedulerDataset, 24*time.Hour, anchor.Add(10*time.Minute))
 		insertDetectionRun(t, fixture.database, detectionRunSpec{
-			detectionID: "detection-backoff",
+			detectionID: "detection-backoff-1",
+			status:      detection.RunStatusOK,
+			trigger:     detection.TriggerScheduled,
+			windowStart: anchor.Add(-15 * time.Minute),
+			windowEnd:   anchor,
+			startedAt:   anchor.Add(-time.Hour),
+			revision:    1,
+		})
+		insertDetectionRun(t, fixture.database, detectionRunSpec{
+			detectionID: "detection-backoff-1",
 			status:      detection.RunStatusFailed,
 			trigger:     detection.TriggerScheduled,
 			windowStart: anchor.Add(-10 * time.Minute),
 			windowEnd:   anchor.Add(5 * time.Minute),
-			startedAt:   finished.Add(-time.Duration(revision) * time.Second),
-			revision:    revision,
+			startedAt:   time.Now().UTC().Add(-30 * time.Second),
+			revision:    1,
 			errorText:   "evaluation failed",
 		})
-	}
 
-	fixture.tick(t)
-	fixture.waitForWork()
+		fixture.tick(t)
+		fixture.waitForWork()
+		if count := countDetectionRuns(t, fixture.database, "detection-backoff-1"); count != 2 {
+			t.Errorf("detection runs during 1st backoff = %d, want 2", count)
+		}
+	})
 
-	if count := countSkipRecords(t, fixture.database, "detection-backoff",
-		detection.SkipReasonFailedAttempts); count != 0 {
-		t.Errorf("skip records within the backoff = %d, want 0", count)
-	}
-	if count := countDetectionRuns(t, fixture.database, "detection-backoff"); count != 4 {
-		t.Errorf("detection runs = %d, want the history and three attempts only", count)
-	}
+	t.Run("waits 5m after second failure", func(t *testing.T) {
+		anchor := detectionAnchor()
+		registration := schedulerRegistration(t, "detection-backoff-2", "SHADOW", schedulerDataset,
+			stubDetection(nil))
+		fixture := newSchedulerFixture(t, []detection.Registration{registration})
+		fixture.registerDataset(t, schedulerDataset, 24*time.Hour, anchor.Add(10*time.Minute))
+		insertDetectionRun(t, fixture.database, detectionRunSpec{
+			detectionID: "detection-backoff-2",
+			status:      detection.RunStatusOK,
+			trigger:     detection.TriggerScheduled,
+			windowStart: anchor.Add(-15 * time.Minute),
+			windowEnd:   anchor,
+			startedAt:   anchor.Add(-time.Hour),
+			revision:    1,
+		})
+		now := time.Now().UTC()
+		insertDetectionRun(t, fixture.database, detectionRunSpec{
+			detectionID: "detection-backoff-2",
+			status:      detection.RunStatusFailed,
+			trigger:     detection.TriggerScheduled,
+			windowStart: anchor.Add(-10 * time.Minute),
+			windowEnd:   anchor.Add(5 * time.Minute),
+			startedAt:   now.Add(-6 * time.Minute),
+			revision:    1,
+			errorText:   "evaluation failed",
+		})
+		insertDetectionRun(t, fixture.database, detectionRunSpec{
+			detectionID: "detection-backoff-2",
+			status:      detection.RunStatusFailed,
+			trigger:     detection.TriggerScheduled,
+			windowStart: anchor.Add(-10 * time.Minute),
+			windowEnd:   anchor.Add(5 * time.Minute),
+			startedAt:   now.Add(-3 * time.Minute),
+			revision:    2,
+			errorText:   "evaluation failed",
+		})
+
+		fixture.tick(t)
+		fixture.waitForWork()
+		if count := countDetectionRuns(t, fixture.database, "detection-backoff-2"); count != 3 {
+			t.Errorf("detection runs during 2nd backoff = %d, want 3", count)
+		}
+	})
+
+	t.Run("skips immediately after third failure", func(t *testing.T) {
+		anchor := detectionAnchor()
+		registration := schedulerRegistration(t, "detection-backoff-3", "SHADOW", schedulerDataset,
+			stubDetection(nil))
+		fixture := newSchedulerFixture(t, []detection.Registration{registration})
+		fixture.registerDataset(t, schedulerDataset, 24*time.Hour, anchor.Add(10*time.Minute))
+		insertDetectionRun(t, fixture.database, detectionRunSpec{
+			detectionID: "detection-backoff-3",
+			status:      detection.RunStatusOK,
+			trigger:     detection.TriggerScheduled,
+			windowStart: anchor.Add(-15 * time.Minute),
+			windowEnd:   anchor,
+			startedAt:   anchor.Add(-time.Hour),
+			revision:    1,
+		})
+		now := time.Now().UTC()
+		for revision := 1; revision <= maxFailedAttempts; revision++ {
+			insertDetectionRun(t, fixture.database, detectionRunSpec{
+				detectionID: "detection-backoff-3",
+				status:      detection.RunStatusFailed,
+				trigger:     detection.TriggerScheduled,
+				windowStart: anchor.Add(-10 * time.Minute),
+				windowEnd:   anchor.Add(5 * time.Minute),
+				startedAt:   now.Add(-time.Duration(maxFailedAttempts-revision+1) * 10 * time.Second),
+				revision:    revision,
+				errorText:   "evaluation failed",
+			})
+		}
+
+		fixture.tick(t)
+		fixture.waitForWork()
+		if count := countSkipRecords(t, fixture.database, "detection-backoff-3",
+			detection.SkipReasonFailedAttempts); count != 1 {
+			t.Errorf("skip records after 3rd failure = %d, want 1", count)
+		}
+		if count := countDetectionRuns(t, fixture.database, "detection-backoff-3"); count != 6 {
+			t.Errorf("detection runs = %d, want history, three attempts, skip record, and next window", count)
+		}
+	})
 }
 
 // A shutdown-canceled scheduled run is not a failed attempt: the window is

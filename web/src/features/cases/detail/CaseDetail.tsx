@@ -24,6 +24,7 @@ import type {
   TimeZoneSetting,
 } from "../../shell/types";
 import { setCaseCommands } from "../../shell/commands";
+import { hasOpenOverlay } from "../../shell/shortcuts";
 import { SEVERITY_STYLES } from "../CaseTable";
 import type {
   CaseDetailLayout,
@@ -254,7 +255,7 @@ export function CaseDetail({
   ]);
 
   function handleKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
-    if (event.key !== "Escape" || overlayOpen()) {
+    if (event.key !== "Escape" || hasOpenOverlay()) {
       return;
     }
     event.preventDefault();
@@ -498,12 +499,4 @@ function describeDetailFailure(
     }
   }
   return { message: "Something went wrong. Try again.", retry: true };
-}
-
-function overlayOpen(): boolean {
-  return (
-    document.querySelector(
-      '[role="dialog"], [data-radix-popper-content-wrapper]',
-    ) !== null
-  );
 }

@@ -1,0 +1,97 @@
+{
+  "data": [
+    {
+      "alertId": "alert_id",
+      "at": "2026-01-01T00:00:00Z",
+      "id": "ev_id",
+      "kind": "EVIDENCE",
+      "sourceId": "doc-1",
+      "udm": {
+        "metadata": {
+          "event_timestamp": "2026-01-01T00:00:00Z",
+          "event_type": "USER_LOGIN"
+        },
+        "principal": {
+          "ip": [
+            "198.51.100.42"
+          ]
+        },
+        "security_result": {
+          "action": "BLOCK"
+        },
+        "target": {
+          "hostname": "bastion-01",
+          "user": {
+            "userid": "alice"
+          }
+        }
+      }
+    },
+    {
+      "action": "CASE_CREATED",
+      "actor": null,
+      "at": "2026-01-01T00:00:00Z",
+      "details": {},
+      "id": "ac_id",
+      "kind": "ACTIVITY"
+    },
+    {
+      "action": "ALERT_ADDED",
+      "actor": null,
+      "at": "2026-01-01T00:00:00Z",
+      "details": {
+        "alertId": "alert_id"
+      },
+      "id": "ac_id",
+      "kind": "ACTIVITY"
+    },
+    {
+      "action": "ASSIGNED",
+      "actor": {
+        "displayName": "User Name",
+        "id": "user_id"
+      },
+      "at": "2026-01-01T00:00:00Z",
+      "details": {
+        "assignee": {
+          "displayName": "User Name",
+          "id": "user_id"
+        }
+      },
+      "id": "ac_id",
+      "kind": "ACTIVITY"
+    },
+    {
+      "action": "STATUS_CHANGED",
+      "actor": {
+        "displayName": "User Name",
+        "id": "user_id"
+      },
+      "at": "2026-01-01T00:00:00Z",
+      "details": {
+        "from": "OPEN",
+        "to": "IN_PROGRESS"
+      },
+      "id": "ac_id",
+      "kind": "ACTIVITY"
+    },
+    {
+      "action": "CLOSED",
+      "actor": {
+        "displayName": "User Name",
+        "id": "user_id"
+      },
+      "at": "2026-01-01T00:00:00Z",
+      "details": {
+        "closureReason": "CONFIRMED_THREAT",
+        "outcome": "MALICIOUS"
+      },
+      "id": "ac_id",
+      "kind": "ACTIVITY"
+    }
+  ],
+  "pagination": {
+    "limit": 50,
+    "nextCursor": null
+  }
+}

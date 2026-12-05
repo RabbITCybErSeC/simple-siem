@@ -70,24 +70,12 @@ export const CLOSURE_REASON_OPTIONS: {
 
 export const OUTCOME_OPTIONS: CaseOutcome[] = ["MALICIOUS", "ACCEPTED"];
 
-export function closureReasonLabel(value: unknown): string {
-  if (typeof value === "string" && value in CLOSURE_REASON_LABELS) {
-    return CLOSURE_REASON_LABELS[value as StoredClosureReason];
-  }
-  return typeof value === "string" ? value : "unknown";
-}
-
 // Tab, line feed, and carriage return stay allowed; every other C0/C1 control
 // and the bidi controls (U+202A..U+202E, U+2066..U+2069) are refused.
 const CONCLUSION_CONTROL_CHARACTERS =
   /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/;
 
 const CONCLUSION_MAX_LENGTH = 10_000;
-
-/** The server counts Unicode code points, which an emoji uses one of. */
-function conclusionLength(value: string): number {
-  return [...value].length;
-}
 
 export const closeSchema = z.object({
   outcome: z.enum(["MALICIOUS", "ACCEPTED"], {
@@ -120,6 +108,7 @@ export const closeSchema = z.object({
 export type ClosureValues = z.infer<typeof closeSchema>;
 
 const SAME = "SAME";
+const DISPOSITIONS_LABEL_ID = "close-dispositions-label";
 
 export const CLOSE_DIALOG_LAYOUT = {
   content: "flex max-h-[calc(100svh-2rem)] flex-col gap-0 p-0 sm:max-w-xl",
@@ -140,6 +129,43 @@ export interface CloseCaseDialogProps {
   onClosed: (detail: CaseDetail) => void;
 }
 
+export interface ClosureFieldsProps {
+  form: UseFormReturn<ClosureValues>;
+  idPrefix: string;
+}
+
+interface AlertDispositionsProps {
+  alerts: AlertSummary[];
+  overrides: Record<string, AlertOverride>;
+  onChange: (
+    alertId: string,
+    field: keyof AlertOverride,
+    value: string,
+  ) => void;
+}
+
+interface AlertDispositionRowProps {
+  alert: AlertSummary;
+  override: AlertOverride | undefined;
+  onChange: (
+    alertId: string,
+    field: keyof AlertOverride,
+    value: string,
+  ) => void;
+}
+
+export function closureReasonLabel(value: unknown): string {
+  if (typeof value === "string" && value in CLOSURE_REASON_LABELS) {
+    return CLOSURE_REASON_LABELS[value as StoredClosureReason];
+  }
+  return typeof value === "string" ? value : "unknown";
+}
+
+/** The server counts Unicode code points, which an emoji uses one of. */
+function conclusionLength(value: string): number {
+  return [...value].length;
+}
+
 export function CloseCaseDialog({
   detail,
   open,
@@ -154,6 +180,13 @@ export function CloseCaseDialog({
     shouldFocusError: true,
   });
   const [failure, setFailure] = useState<CaseActionFailure | null>(null);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) {
+      setFailure(null);
+    }
+  }
   const [overrides, setOverrides] = useState<Record<string, AlertOverride>>({});
   const [opener, setOpener] = useState<HTMLElement | null>(null);
   const closedSuccessfully = useRef(false);
@@ -161,6 +194,7 @@ export function CloseCaseDialog({
   const showDispositions = detail.alertCount > 1;
   const alertsQuery = useAllCaseAlerts(detail.id, open && showDispositions);
   const alerts = useMemo(() => alertsQuery.data ?? [], [alertsQuery.data]);
+  const dispositionsBlocked = showDispositions && alertsQuery.isError;
 
   const changeOverride = useCallback(
     (alertId: string, field: keyof AlertOverride, value: string) => {
@@ -252,9 +286,21 @@ export function CloseCaseDialog({
                   Loading alerts…
                 </p>
               ) : alertsQuery.isError ? (
-                <p className="text-sm text-muted-foreground">
-                  Could not load the case alerts.
-                </p>
+                <div
+                  role="alert"
+                  className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-foreground"
+                >
+                  <p>Could not load the case alerts.</p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="mt-2"
+                    onClick={() => void alertsQuery.refetch()}
+                  >
+                    Retry
+                  </Button>
+                </div>
               ) : (
                 <AlertDispositions
                   alerts={alerts}
@@ -291,7 +337,10 @@ export function CloseCaseDialog({
                 Cancel
               </Button>
             </DialogClose>
-            <Button type="submit" disabled={closeCase.isPending}>
+            <Button
+              type="submit"
+              disabled={closeCase.isPending || dispositionsBlocked}
+            >
               Close case
             </Button>
           </DialogFooter>
@@ -299,11 +348,6 @@ export function CloseCaseDialog({
       </DialogContent>
     </Dialog>
   );
-}
-
-export interface ClosureFieldsProps {
-  form: UseFormReturn<ClosureValues>;
-  idPrefix: string;
 }
 
 export function ClosureFields({ form, idPrefix }: ClosureFieldsProps) {
@@ -420,28 +464,6 @@ export function ClosureFields({ form, idPrefix }: ClosureFieldsProps) {
     </div>
   );
 }
-
-interface AlertDispositionsProps {
-  alerts: AlertSummary[];
-  overrides: Record<string, AlertOverride>;
-  onChange: (
-    alertId: string,
-    field: keyof AlertOverride,
-    value: string,
-  ) => void;
-}
-
-interface AlertDispositionRowProps {
-  alert: AlertSummary;
-  override: AlertOverride | undefined;
-  onChange: (
-    alertId: string,
-    field: keyof AlertOverride,
-    value: string,
-  ) => void;
-}
-
-const DISPOSITIONS_LABEL_ID = "close-dispositions-label";
 
 function AlertDispositions({
   alerts,

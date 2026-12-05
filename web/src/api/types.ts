@@ -18,18 +18,6 @@ export interface ErrorEnvelope {
   };
 }
 
-export interface Pagination {
-  page: number;
-  pageSize: number;
-  totalItems: number;
-  totalPages: number;
-}
-
-export interface ListResponse<T> {
-  data: T[];
-  pagination: Pagination;
-}
-
 export interface CursorPagination {
   limit: number;
   nextCursor: string | null;

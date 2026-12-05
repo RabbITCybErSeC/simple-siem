@@ -324,7 +324,7 @@ export function NotFoundPage() {
       <title>Page not found · Simple SIEM</title>
       <h1
         tabIndex={-1}
-        className="text-2xl font-semibold tracking-tight outline-none"
+        className="text-xl leading-8 font-semibold tracking-tight outline-none"
       >
         Page not found
       </h1>

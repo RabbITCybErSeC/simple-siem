@@ -29,7 +29,7 @@ export interface UdmField {
 
 interface SummaryColumn {
   header: string;
-  path: string;
+  paths: readonly string[];
 }
 
 interface EvidenceRowsProps {
@@ -49,10 +49,13 @@ interface FieldTableProps {
 }
 
 const SUMMARY_COLUMNS: SummaryColumn[] = [
-  { header: "User", path: "principal.user.userid" },
-  { header: "Host", path: "principal.hostname" },
-  { header: "Action", path: "metadata.event_type" },
-  { header: "Source IP", path: "principal.ip[0]" },
+  { header: "User", paths: ["target.user.userid", "principal.user.userid"] },
+  { header: "Host", paths: ["target.hostname", "principal.hostname"] },
+  {
+    header: "Action",
+    paths: ["security_result.action", "metadata.event_type"],
+  },
+  { header: "Source IP", paths: ["principal.ip[0]", "target.ip[0]"] },
 ];
 
 const STATUS_MILLISECONDS = 2_000;
@@ -102,12 +105,12 @@ export function EventViewer({
     <div>
       <TableRegion label="Evidence events">
         <Table>
-          <TableCaption>Evidence events</TableCaption>
+          <TableCaption className="sr-only">Evidence events</TableCaption>
           <TableHeader>
             <TableRow>
               <TableHead>Time</TableHead>
               {SUMMARY_COLUMNS.map((column) => (
-                <TableHead key={column.path}>{column.header}</TableHead>
+                <TableHead key={column.header}>{column.header}</TableHead>
               ))}
             </TableRow>
           </TableHeader>
@@ -187,8 +190,8 @@ function EvidenceRows({
           <TimeCell value={entry.at} timeZone={timeZone} now={now} />
         </TableCell>
         {SUMMARY_COLUMNS.map((column) => (
-          <TableCell key={column.path} className="font-mono">
-            {fieldValue(fields, column.path)}
+          <TableCell key={column.header} className="font-mono">
+            {fieldValue(fields, column.paths)}
           </TableCell>
         ))}
       </TableRow>
@@ -296,8 +299,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function fieldValue(fields: UdmField[], path: string): string {
-  return fields.find((field) => field.path === path)?.value ?? "—";
+function fieldValue(fields: UdmField[], paths: readonly string[]): string {
+  for (const path of paths) {
+    const match = fields.find((field) => field.path === path);
+    if (match !== undefined && match.value !== "") {
+      return match.value;
+    }
+  }
+  return "—";
 }
 
 function toggled(current: ReadonlySet<string>, id: string): Set<string> {

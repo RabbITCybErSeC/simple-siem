@@ -165,6 +165,40 @@ describe("EventViewer", () => {
     ]);
   });
 
+  it("extracts target user/host, security_result.action, and principal IP from login UDM shapes", () => {
+    const sshLogin = entryAt("tl_ssh", AT, {
+      metadata: { event_type: "USER_LOGIN" },
+      principal: { ip: ["198.51.100.42"] },
+      target: {
+        hostname: "bastion-01",
+        user: { userid: "alice" },
+      },
+      security_result: { action: "BLOCK" },
+    });
+    const windowsLogon = entryAt("tl_win", LATER_AT, {
+      metadata: { event_type: "USER_LOGIN" },
+      target: {
+        hostname: "dc-01",
+        ip: ["192.0.2.55"],
+        user: { userid: "bob" },
+      },
+      security_result: { action: "ALLOW" },
+    });
+    const { container } = renderViewer([sshLogin, windowsLogon]);
+
+    const sshCells = within(rowAt(container, AT))
+      .getAllByRole("cell")
+      .slice(1)
+      .map((cell) => cell.textContent);
+    expect(sshCells).toEqual(["alice", "bastion-01", "BLOCK", "198.51.100.42"]);
+
+    const winCells = within(rowAt(container, LATER_AT))
+      .getAllByRole("cell")
+      .slice(1)
+      .map((cell) => cell.textContent);
+    expect(winCells).toEqual(["bob", "dc-01", "ALLOW", "192.0.2.55"]);
+  });
+
   it("keeps the time, alert, and source id for an event no longer cached", () => {
     const uncached: TimelineEvidenceEntry = {
       ...ENTRY,

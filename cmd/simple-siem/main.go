@@ -69,6 +69,20 @@ usage: simple-siem detect <detection-id> --fixture <path>`
 	authPurgeInterval = 10 * time.Minute
 )
 
+// adminSetup is what both admin subcommands need once the configuration,
+// database, schema, password, and service are ready.
+type adminSetup struct {
+	service  *auth.Service
+	password string
+	cleanup  func()
+}
+
+// backgroundService is work serve stops on shutdown next to the HTTP server.
+type backgroundService struct {
+	name     string // for the error log
+	shutdown func(context.Context) error
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -427,14 +441,6 @@ func runAdmin(ctx context.Context, args []string, getenv func(string) string, st
 	}
 }
 
-// adminSetup is what both admin subcommands need once the configuration,
-// database, schema, password, and service are ready.
-type adminSetup struct {
-	service  *auth.Service
-	password string
-	cleanup  func()
-}
-
 // openAdminSetup prepares an admin subcommand and reports false when a step
 // fails; the caller runs cleanup when it is not nil.
 func openAdminSetup(ctx context.Context, getenv func(string) string, stdin io.Reader, stderr io.Writer, logger *slog.Logger, passwordFile string) (*adminSetup, bool) {
@@ -670,9 +676,6 @@ func runServe(ctx context.Context, args []string, getenv func(string) string, st
 		logger.Warn(`no users exist; run "simple-siem admin create --email <email>"`)
 	}
 
-	// shortcut: purge ticker in serve, move into the scheduler when Phase 3 lands
-	go purgeExpiredAuthRows(ctx, authService, logger)
-
 	store := dataset.NewPostgresStore(db)
 	pipelineRunner := newPipelineRunner(files, db, store, getenv, logger)
 	manualRuns := pipeline.NewManualRuns(pipelineRunner)
@@ -706,8 +709,11 @@ func runServe(ctx context.Context, args []string, getenv func(string) string, st
 		ManualRuns:    manualRuns,
 		Detections:    detectionRunner,
 	})
+	// shortcut: purge ticker in serve, move into the scheduler when Phase 3 lands
+	authPurge := startAuthRowPurge(ctx, authService, logger)
 	go loop.Run(ctx)
 	return serveHTTP(ctx, server, []backgroundService{
+		authPurge,
 		{name: "manual pipeline runs", shutdown: manualRuns.Shutdown},
 		{name: "interval loop", shutdown: loop.Shutdown},
 	}, settings.ShutdownTimeout)
@@ -754,12 +760,39 @@ func newDetectionRunner(db *gorm.DB, store dataset.Store, registry detection.Reg
 	}
 }
 
+// startAuthRowPurge runs purgeExpiredAuthRows in the background and returns a
+// backgroundService whose shutdown cancels it and waits for it to stop before
+// the database pool closes.
+func startAuthRowPurge(ctx context.Context, service *auth.Service, logger *slog.Logger) backgroundService {
+	purgeContext, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		purgeExpiredAuthRows(purgeContext, service, logger)
+	}()
+	return backgroundService{
+		name: "auth row purge",
+		shutdown: func(shutdownContext context.Context) error {
+			cancel()
+			select {
+			case <-done:
+				return nil
+			case <-shutdownContext.Done():
+				return shutdownContext.Err()
+			}
+		},
+	}
+}
+
 // purgeExpiredAuthRows deletes stale auth rows once, then on every tick until
-// the serve context ends. A failed pass is logged and retried on the next tick.
+// its context ends. A failed pass is logged and retried on the next tick.
 func purgeExpiredAuthRows(ctx context.Context, service *auth.Service, logger *slog.Logger) {
 	purge := func() {
 		result, err := service.PurgeExpired(ctx)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
 			logger.Error("purge expired auth rows", "error", err)
 			return
 		}
@@ -863,12 +896,6 @@ func parseFlags(flags *flag.FlagSet, args []string) (status int, done bool) {
 		return 2, true
 	}
 	return 0, false
-}
-
-// backgroundService is work serve stops on shutdown next to the HTTP server.
-type backgroundService struct {
-	name     string // for the error log
-	shutdown func(context.Context) error
 }
 
 // serveHTTP runs server until ctx is cancelled, then stops accepting requests,

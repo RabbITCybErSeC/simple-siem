@@ -17,6 +17,8 @@ export type CurrentUser = Pick<
   "id" | "email" | "displayName" | "roles"
 >;
 
+export type SessionView = "loading" | "login" | "offline" | "ready";
+
 const CASES_PATH = "/cases";
 const ME_QUERY_KEY = ["me"] as const;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
@@ -100,8 +102,6 @@ export function useSignOut() {
   });
 }
 
-export type SessionView = "loading" | "login" | "offline" | "ready";
-
 export function sessionView(
   data: CurrentUser | undefined,
   error: Error | null,
@@ -167,7 +167,7 @@ export function RequireSession() {
     return (
       <main className="flex min-h-svh items-center justify-center bg-background p-6 text-foreground">
         <section className="w-full max-w-sm rounded-xl border border-border bg-card p-8 text-card-foreground shadow-sm">
-          <h1 className="text-2xl font-semibold tracking-tight">
+          <h1 className="text-xl leading-8 font-semibold tracking-tight">
             Cannot reach Simple SIEM.
           </h1>
           <Button className="mt-4" onClick={() => void refetch()}>

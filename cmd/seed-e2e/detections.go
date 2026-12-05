@@ -26,6 +26,19 @@ type seedDetection struct {
 	Dataset  string
 }
 
+// incidentDetection turns the seed's events into one proposal per incident.
+// The incident marker is metadata.product_log_id; the detection only reads
+// events whose metadata.product_event_type names it.
+type incidentDetection struct {
+	detection seedDetection
+}
+
+// incidentGroup is the window's records of one incident, oldest first.
+type incidentGroup struct {
+	first    dataset.Record
+	evidence []detection.Evidence
+}
+
 // corpusDetections are the five detections the purpose table cycles through.
 var corpusDetections = []seedDetection{
 	{"e2e-suspicious-signin", "Suspicious sign-in from a new location", "MEDIUM", e2eDatasetName},
@@ -96,19 +109,6 @@ alerting:
       required: true
   maxAlertSpan: 24h
 `, seed.ID, seed.Name, seed.Severity, seed.Dataset)
-}
-
-// incidentDetection turns the seed's events into one proposal per incident.
-// The incident marker is metadata.product_log_id; the detection only reads
-// events whose metadata.product_event_type names it.
-type incidentDetection struct {
-	detection seedDetection
-}
-
-// incidentGroup is the window's records of one incident, oldest first.
-type incidentGroup struct {
-	first    dataset.Record
-	evidence []detection.Evidence
 }
 
 func (logic incidentDetection) Evaluate(ctx context.Context, window detection.Window) ([]detection.Proposal, error) {

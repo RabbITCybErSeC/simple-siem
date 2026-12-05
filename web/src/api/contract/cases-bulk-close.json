@@ -1,0 +1,24 @@
+{
+  "results": [
+    {
+      "case": {
+        "assignee": null,
+        "caseNumber": 2,
+        "closedAt": "2026-01-01T00:00:00Z",
+        "closureReason": "FALSE_POSITIVE",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "firstEventAt": "2026-01-01T00:00:00Z",
+        "id": "user_id",
+        "lastActivityAt": "2026-01-01T00:00:00Z",
+        "lastEventAt": "2026-01-01T00:00:00Z",
+        "outcome": "ACCEPTED",
+        "severity": "MEDIUM",
+        "status": "CLOSED",
+        "title": "Unusual SSH login",
+        "version": 2
+      },
+      "caseId": "case_id",
+      "status": "CLOSED"
+    }
+  ]
+}
