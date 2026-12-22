@@ -656,7 +656,7 @@ test("the queue does not scroll sideways at 390", async ({ page }) => {
 
 test("the split keeps the timeline inside the detail pane", async ({ page }) => {
   const evidenceCase = seedCases("manyEvidence")[0];
-  await storeSidebar(page, true);
+  await storeSidebar(page, false);
   await page.setViewportSize(VIEWPORTS.desktop);
   await signIn(page);
   await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
@@ -681,8 +681,8 @@ test("the split keeps the timeline inside the detail pane", async ({ page }) => 
 
 test("the split panes scroll on their own", async ({ page }) => {
   const evidenceCase = seedCases("manyEvidence")[0];
-  await storeSidebar(page, true);
-  await page.setViewportSize(VIEWPORTS.wide);
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
   await signIn(page);
   await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
   await expect(page.getByRole("list", { name: "Timeline" })).toBeVisible();
@@ -707,52 +707,144 @@ test("the split panes scroll on their own", async ({ page }) => {
     await queuePane.evaluate((element) => element.scrollTop),
     "scrolling the detail leaves the queue where it was",
   ).toBe(queueScroll);
+  await expect(page.getByRole("heading", { name: "Cases" })).toBeInViewport();
+  expect(
+    await page.locator("#main").evaluate((element) => element.scrollTop),
+    "main does not scroll under the split",
+  ).toBe(0);
+});
+
+test("the split shows on a laptop with the sidebar expanded", async ({
+  page,
+}) => {
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
+  const table = await openCases(page);
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+
+  await expect(page.locator("[data-case-list]")).toBeVisible();
+  await expect(page.locator("[data-case-list] + div")).toBeVisible();
+  await expect(page.locator(".recharts-wrapper")).toHaveCount(0);
+});
+
+test("the split shows at 1280 with the sidebar collapsed", async ({ page }) => {
+  await storeSidebar(page, true);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const table = await openCases(page);
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+
+  await expect(page.locator("[data-case-list]")).toBeVisible();
+});
+
+test("the toolbar spans both panes and the panes end at the viewport", async ({
+  page,
+}) => {
+  const evidenceCase = seedCases("manyEvidence")[0];
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await signIn(page);
+  await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
+  await expect(page.getByRole("list", { name: "Timeline" })).toBeVisible();
+
+  const heading = await page.getByRole("heading", { name: "Cases" }).boundingBox();
+  const sort = await page.getByRole("combobox", { name: "Sort" }).boundingBox();
+  const queue = await page.locator("[data-case-list]").boundingBox();
+  const detail = await page.locator("[data-case-list] + div").boundingBox();
+  const main = await page.locator("#main").boundingBox();
+  if (heading === null || sort === null || queue === null || detail === null || main === null) {
+    throw new Error("a toolbar or pane element has no box");
+  }
+  expect(heading.y + heading.height, "the heading is above the queue").toBeLessThan(queue.y);
+  expect(sort.y + sort.height, "the sort is above the detail").toBeLessThan(detail.y);
+  expect(
+    Math.abs(sort.x + sort.width - (detail.x + detail.width)),
+    "the toolbar ends with the detail pane",
+  ).toBeLessThanOrEqual(1);
+
+  const mainPaddingBottom = 24;
+  for (const [name, pane] of [["queue", queue], ["detail", detail]] as const) {
+    expect(
+      Math.abs(pane.y + pane.height - (main.y + main.height - mainPaddingBottom)),
+      `the ${name} pane ends at the bottom of main`,
+    ).toBeLessThanOrEqual(1);
+  }
+  const mainOverflow = await page
+    .locator("#main")
+    .evaluate((element) => element.scrollHeight - element.clientHeight);
+  expect(mainOverflow, "main has no scrollbar of its own").toBeLessThanOrEqual(0);
+});
+
+test("the selection bar stays above the split while the queue scrolls", async ({
+  page,
+}) => {
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
+  const table = await openCases(page);
+  for (let index = 0; index < 3; index += 1) {
+    await table
+      .locator("tbody tr")
+      .nth(index)
+      .getByRole("checkbox", { name: /^Select case/ })
+      .click();
+  }
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+
+  await page.locator("[data-case-list]").evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  await expect(
+    page.getByRole("toolbar", { name: "Selected cases" }),
+  ).toBeInViewport();
 });
 
 test("an open case fills the main area below the split width", async ({
   page,
 }) => {
   const table = await openCases(page);
+  const viewport = VIEWPORTS.tablet;
+  await page.setViewportSize(viewport);
 
-  for (const viewport of [VIEWPORTS.tablet, VIEWPORTS.desktop]) {
-    await page.setViewportSize(viewport);
-
-    const row = table.locator("tbody tr").first();
-    await row.focus();
-    const number = (await row.locator("td").nth(1).textContent())?.trim();
-    if (number === undefined) {
-      throw new Error("the first row has no case number");
-    }
-    await page.keyboard.press("Enter");
-    await expect(
-      page.getByRole("region", { name: `Case ${number}` }),
-    ).toBeVisible();
-    await expect(
-      page.locator("[data-case-list]"),
-      `at ${viewport.width}px the queue makes room for the case`,
-    ).toBeHidden();
-
-    const main = await page.locator("main").boundingBox();
-    const pane = await page.locator("[data-case-list] + div").boundingBox();
-    if (main === null || pane === null) {
-      throw new Error("the main area or detail pane has no box");
-    }
-    expect(
-      Math.abs(pane.width - (main.width - 48)),
-      `at ${viewport.width}px the detail pane fills the main content width`,
-    ).toBeLessThanOrEqual(2);
-
-    await page.keyboard.press("Escape");
-    await expect(page.locator("[data-case-list]")).toBeVisible();
-    const focused = page.locator("tbody tr:focus");
-    await expect(focused).toHaveCount(1);
-    expect((await focused.locator("td").nth(1).textContent())?.trim()).toBe(
-      number,
-    );
+  const row = table.locator("tbody tr").first();
+  await row.focus();
+  const number = (await row.locator("td").nth(1).textContent())?.trim();
+  if (number === undefined) {
+    throw new Error("the first row has no case number");
   }
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("region", { name: `Case ${number}` }),
+  ).toBeVisible();
+  await expect(
+    page.locator("[data-case-list]"),
+    `at ${viewport.width}px the queue makes room for the case`,
+  ).toBeHidden();
+
+  const main = await page.locator("main").boundingBox();
+  const pane = await page.locator("[data-case-list] + div").boundingBox();
+  if (main === null || pane === null) {
+    throw new Error("the main area or detail pane has no box");
+  }
+  expect(
+    Math.abs(pane.width - (main.width - 48)),
+    `at ${viewport.width}px the detail pane fills the main content width`,
+  ).toBeLessThanOrEqual(2);
+
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-case-list]")).toBeVisible();
+  const focused = page.locator("tbody tr:focus");
+  await expect(focused).toHaveCount(1);
+  expect((await focused.locator("td").nth(1).textContent())?.trim()).toBe(
+    number,
+  );
 });
 
-test("a case opened by URL hides the queue without a Recharts warning", async ({
+test("a case opened by URL hides the queue and the chart without a warning", async ({
   page,
 }) => {
   const target = seedCases("queue")[0];
@@ -766,6 +858,7 @@ test("a case opened by URL hides the queue without a Recharts warning", async ({
     page.locator("[data-case-list]"),
     "at the tablet width the queue makes room for the case",
   ).toBeHidden();
+  await expect(page.locator(".recharts-wrapper")).toHaveCount(0);
 
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-case-list]")).toBeVisible();
@@ -798,4 +891,37 @@ test("the select-all checkbox shows a minus for a partial selection", async ({
     Number.parseFloat(minusWidth),
     "the select-all minus has a width",
   ).toBeGreaterThan(0);
+});
+
+test("the queue shows compact columns in the split and on a phone", async ({
+  page,
+}) => {
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
+  const table = await openCases(page);
+  const header = (name: string) =>
+    table.getByRole("columnheader", { name, exact: true });
+
+  for (const name of ["Number", "Title", "Severity", "Assignee", "Last event", "Age"]) {
+    await expect(header(name), `${name} without an open case`).toBeVisible();
+  }
+
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+  for (const name of ["Assignee", "Last event"]) {
+    await expect(header(name), `${name} in the split`).toBeHidden();
+  }
+  for (const name of ["Number", "Title", "Severity", "Age"]) {
+    await expect(header(name), `${name} in the split`).toBeVisible();
+  }
+  const row = table.locator("tbody tr").first();
+  await expect(row).toHaveAttribute("aria-current", "true");
+
+  await page.keyboard.press("Escape");
+  await page.setViewportSize(VIEWPORTS.phone);
+  for (const name of ["Assignee", "Last event"]) {
+    await expect(header(name), `${name} on a phone`).toBeHidden();
+  }
+  await expectNoSideScroll(page);
 });

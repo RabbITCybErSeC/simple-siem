@@ -93,7 +93,10 @@ export function Overview({ detail, queueState, timeZone }: OverviewProps) {
 
   return (
     <div className="rounded-xl border bg-card px-4 py-3">
-      <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+      <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-sm sm:grid-cols-[8rem_minmax(0,1fr)]">
+        <Description term="Title">
+          <span className="wrap-break-word">{detail.title}</span>
+        </Description>
         <Description term="Status">{STATUS_LABELS[detail.status]}</Description>
         <Description term="Severity">
           {SEVERITY_STYLES[detail.severity].label}
@@ -132,7 +135,9 @@ export function Overview({ detail, queueState, timeZone }: OverviewProps) {
         )}
         {detail.conclusion === null ? null : (
           <Description term="Conclusion">
-            <p className="whitespace-pre-wrap">{detail.conclusion}</p>
+            <p className="wrap-break-word whitespace-pre-wrap">
+              {detail.conclusion}
+            </p>
           </Description>
         )}
         {detail.linkedCases.length === 0 ? null : (
@@ -146,7 +151,7 @@ export function Overview({ detail, queueState, timeZone }: OverviewProps) {
                     queueState,
                     defaultCaseDetailState,
                   )}
-                  className="text-primary underline-offset-4 hover:underline"
+                  className="wrap-break-word text-primary underline-offset-4 hover:underline"
                 >
                   {`#${linked.caseNumber} ${linked.title}`}
                 </Link>
@@ -163,7 +168,7 @@ function Description({ term, children }: DescriptionProps) {
   return (
     <>
       <dt className="text-xs font-medium text-muted-foreground">{term}</dt>
-      <dd>{children}</dd>
+      <dd className="min-w-0">{children}</dd>
     </>
   );
 }
@@ -368,8 +373,10 @@ export function TimelineSection({
 function ActivityItem({ entry, timeZone, now }: ActivityItemProps) {
   return (
     <li className="flex items-baseline gap-3 text-sm">
-      <TimeCell value={entry.at} timeZone={timeZone} now={now} />
-      <span>{activitySentence(entry)}</span>
+      <span className="shrink-0 whitespace-nowrap">
+        <TimeCell value={entry.at} timeZone={timeZone} now={now} />
+      </span>
+      <span className="min-w-0 wrap-break-word">{activitySentence(entry)}</span>
     </li>
   );
 }

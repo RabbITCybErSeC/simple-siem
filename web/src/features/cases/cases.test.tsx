@@ -1760,28 +1760,12 @@ describe("case detail route and layout", () => {
   });
 });
 
-describe("trend chart and the list pane width", () => {
-  // Recharts and the time range picker observe their own boxes; the list pane
-  // is the one whose target is [data-case-list].
-  function reportListPaneWidth(width: number): void {
-    const pane = document.querySelector("[data-case-list]");
-    if (pane === null) {
-      throw new Error("the list pane is not rendered");
-    }
-    const observer = ResizeObserverStub.instances.find((candidate) =>
-      candidate.targets.includes(pane),
-    );
-    if (observer === undefined) {
-      throw new Error("no ResizeObserver observes the list pane");
-    }
-    const entry = {
-      target: pane,
-      contentRect: { width },
-    } as ResizeObserverEntry;
-    act(() => observer.callback([entry], observer));
-  }
+describe("trend chart only without an open case", () => {
+  const histogramRequests = (requests: string[]) =>
+    requests.filter((request) => request.startsWith("/api/v1/cases/histogram?"))
+      .length;
 
-  it("renders the trend chart before the list pane is measured", async () => {
+  it("renders the trend chart while no case is open", async () => {
     renderCases();
 
     expect(
@@ -1789,46 +1773,34 @@ describe("trend chart and the list pane width", () => {
     ).toBeInTheDocument();
   });
 
-  it("drops the trend chart while the list pane has no width and restores it", async () => {
-    renderCases("/cases/312?scope=all");
-    expect(
-      await screen.findByRole("region", { name: "Cases over time by severity" }),
-    ).toBeInTheDocument();
+  it("renders no chart and requests no histogram while a case is open", async () => {
+    const { requests } = renderCases("/cases/312?scope=all");
+    await screen.findByRole("heading", {
+      name: "#312 Brute force → success",
+      level: 2,
+    });
 
-    reportListPaneWidth(0);
     expect(
       screen.queryByRole("region", { name: "Cases over time by severity" }),
     ).toBeNull();
-
-    reportListPaneWidth(640);
-    expect(
-      screen.getByRole("region", { name: "Cases over time by severity" }),
-    ).toBeInTheDocument();
+    expect(histogramRequests(requests)).toBe(0);
   });
 
-  it("restores the trend chart immediately when Escape closes a collapsed split", async () => {
+  it("restores the trend chart when Escape closes the case", async () => {
     renderCases("/cases/312?scope=all");
     const heading = await screen.findByRole("heading", {
       name: "#312 Brute force → success",
       level: 2,
     });
-    expect(
-      await screen.findByRole("region", { name: "Cases over time by severity" }),
-    ).toBeInTheDocument();
-
-    reportListPaneWidth(0);
-    expect(
-      screen.queryByRole("region", { name: "Cases over time by severity" }),
-    ).toBeNull();
 
     fireEvent.keyDown(heading, { key: "Escape" });
 
     expect(
-      screen.getByRole("region", { name: "Cases over time by severity" }),
+      await screen.findByRole("region", { name: "Cases over time by severity" }),
     ).toBeInTheDocument();
   });
 
-  it("does not refetch the histogram while a split pane is collapsed", async () => {
+  it("does not request the histogram on auto-refresh while a case is open", async () => {
     vi.useFakeTimers({
       shouldAdvanceTime: true,
       now: new Date("2026-11-09T12:00:00Z"),
@@ -1839,12 +1811,6 @@ describe("trend chart and the list pane width", () => {
         name: "#312 Brute force → success",
         level: 2,
       });
-      reportListPaneWidth(0);
-      const histogramRequests = () =>
-        requests.filter((request) =>
-          request.startsWith("/api/v1/cases/histogram?"),
-        ).length;
-      const histogramBefore = histogramRequests();
       const countsBefore = requests.filter((request) =>
         request.startsWith("/api/v1/cases/counts?"),
       ).length;
@@ -1858,7 +1824,7 @@ describe("trend chart and the list pane width", () => {
           ).length,
         ).toBeGreaterThan(countsBefore);
       });
-      expect(histogramRequests()).toBe(histogramBefore);
+      expect(histogramRequests(requests)).toBe(0);
     } finally {
       vi.useRealTimers();
     }
@@ -2832,5 +2798,128 @@ describe("review fixes: row shortcuts and detail state", () => {
         within(caseRow(table, 312)).getByText("Accepted"),
       ).toBeInTheDocument();
     });
+  });
+});
+
+describe("open row marker and row links", () => {
+  async function queueTable(name = "Cases: Open, All"): Promise<HTMLElement> {
+    const table = await screen.findByRole("table", { name });
+    await within(table).findByText("Brute force → success");
+    return table;
+  }
+
+  it("marks only the open case's row", async () => {
+    renderCases("/cases/312?scope=all");
+    const table = await queueTable();
+
+    expect(caseRow(table, 312)).toHaveAttribute("aria-current", "true");
+    expect(caseRow(table, 311)).not.toHaveAttribute("aria-current");
+  });
+
+  it("moves the marker when another case opens", async () => {
+    const { router } = renderCases("/cases/312?scope=all");
+    const table = await queueTable();
+
+    await act(() => router.navigate("/cases/311?scope=all"));
+
+    await waitFor(() => {
+      expect(caseRow(table, 311)).toHaveAttribute("aria-current", "true");
+    });
+    expect(caseRow(table, 312)).not.toHaveAttribute("aria-current");
+  });
+
+  it("marks no row without an open case or when the open case is not listed", async () => {
+    const { router } = renderCases("/cases?scope=all");
+    const table = await queueTable();
+    expect(table.querySelector("[aria-current]")).toBeNull();
+
+    await act(() => router.navigate("/cases/99999?scope=all"));
+    expect(table.querySelector("[aria-current]")).toBeNull();
+  });
+
+  it("makes the title a link to the case with the queue parameters", async () => {
+    renderCases("/cases?tab=closed&scope=all");
+    const table = await queueTable("Cases: Closed, All");
+
+    const link = within(caseRow(table, 312)).getByRole("link", {
+      name: "Brute force → success",
+    });
+    expect(link).toHaveAttribute("href", "/cases/312?tab=closed&scope=all");
+    expect(link).toHaveAttribute("tabindex", "-1");
+  });
+
+  it("opens the case on a click anywhere on the row", async () => {
+    const { router } = renderCases("/cases?scope=all");
+    const table = await queueTable();
+
+    fireEvent.click(within(caseRow(table, 312)).getByText("HIGH"));
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/cases/312");
+    });
+    expect(
+      new URLSearchParams(router.state.location.search).get("scope"),
+    ).toBe("all");
+  });
+
+  it("only selects when the checkbox is clicked", async () => {
+    const { router } = renderCases("/cases?scope=all");
+    const table = await queueTable();
+
+    fireEvent.click(
+      within(caseRow(table, 312)).getByRole("checkbox", {
+        name: "Select case #312",
+      }),
+    );
+
+    expect(
+      await screen.findByRole("toolbar", { name: "Selected cases" }),
+    ).toHaveTextContent("1 selected");
+    expect(router.state.location.pathname).toBe("/cases");
+  });
+
+  it("leaves a modified click on the title to the browser", async () => {
+    const { router } = renderCases("/cases?scope=all");
+    const table = await queueTable();
+    const link = within(caseRow(table, 312)).getByRole("link", {
+      name: "Brute force → success",
+    });
+
+    fireEvent.click(link, { ctrlKey: true });
+    fireEvent.click(link, { button: 1 });
+
+    expect(router.state.location.pathname).toBe("/cases");
+  });
+});
+
+describe("row clicks that are not meant to open", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("does not open the case when the click ends a text selection", async () => {
+    const { router } = renderCases("/cases?scope=all");
+    const table = await screen.findByRole("table", { name: "Cases: Open, All" });
+    await within(table).findByText("Brute force → success");
+    vi.spyOn(window, "getSelection").mockReturnValue({
+      toString: () => "#312",
+    } as Selection);
+
+    fireEvent.click(within(caseRow(table, 312)).getByText("#312"));
+
+    expect(router.state.location.pathname).toBe("/cases");
+  });
+
+  it("does not open the case on a modified click on a non-link cell", async () => {
+    const { router } = renderCases("/cases?scope=all");
+    const table = await screen.findByRole("table", { name: "Cases: Open, All" });
+    await within(table).findByText("Brute force → success");
+    const badge = within(caseRow(table, 312)).getByText("HIGH");
+
+    fireEvent.click(badge, { ctrlKey: true });
+    fireEvent.click(badge, { metaKey: true });
+    fireEvent.click(badge, { button: 1 });
+
+    expect(router.state.location.pathname).toBe("/cases");
   });
 });

@@ -1,12 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { RefreshCwIcon } from "lucide-react";
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type RefObject,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { Button } from "../../components/ui/button";
 import { Label } from "../../components/ui/label";
@@ -28,7 +22,6 @@ import { hasOpenOverlay, isTextEntryTarget } from "../shell/shortcuts";
 import { useTimeZone } from "../shell/timeZone";
 import { useCurrentUser } from "../auth/session";
 import { CaseTable } from "./CaseTable";
-import type { CaseTableHandle } from "./CaseTable";
 import {
   CaseActionAlert,
   CaseDetail,
@@ -58,6 +51,7 @@ import type {
   CaseSort,
   CaseSummary,
   CaseTab,
+  CaseTableHandle,
   RefreshInterval,
 } from "./types";
 import {
@@ -86,6 +80,8 @@ const SCOPE_OPTIONS: { value: CaseScope; label: string }[] = [
   { value: "unassigned", label: "Unassigned" },
   { value: "all", label: "All" },
 ];
+
+const MAX_BULK_CLOSE = 100;
 
 const STATUS_KEYS: Record<CaseTab, keyof CaseCounts["status"]> = {
   open: "OPEN",
@@ -147,7 +143,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const timeZone = useTimeZone();
-  const { data: me } = useCurrentUser();
+  const { data: currentUser } = useCurrentUser();
   const assignRowMutation = useAssignCase();
   const [pendingChanges, setPendingChanges] = useState(0);
   const [rowAssignFailure, setRowAssignFailure] =
@@ -176,14 +172,16 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const snapshotRef = useRef<QueueSnapshot | undefined>(undefined);
   const restoreFocus = useRef(false);
   const tableRef = useRef<CaseTableHandle>(null);
-  const listPaneRef = useRef<HTMLDivElement>(null);
   const pendingRowFocus = useRef<string | undefined>(undefined);
   const pendingAssignments = useRef<Set<string>>(new Set());
-  const listCollapsed = usePaneCollapsed(listPaneRef);
   const detailOpen = caseNumber !== undefined;
   const listHidden = detailOpen && detailState.layout === "full";
-  const chartShown = !listHidden && !(detailOpen && listCollapsed);
-  const histogramQuery = useCaseHistogram(state, chartShown);
+  const splitLayoutClass = !detailOpen
+    ? undefined
+    : detailState.layout === "full"
+      ? "grid @[64rem]:h-full @[64rem]:grid-rows-[minmax(0,1fr)]"
+      : "grid gap-6 @[64rem]:h-full @[64rem]:grid-cols-[minmax(22rem,2fr)_minmax(0,3fr)] @[64rem]:grid-rows-[minmax(0,1fr)]";
+  const histogramQuery = useCaseHistogram(state, !detailOpen);
 
   useEffect(() => {
     stateRef.current = state;
@@ -376,7 +374,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   };
 
   const assignRow = (item: CaseSummary) => {
-    if (me === undefined || pendingAssignments.current.has(item.id)) {
+    if (currentUser === undefined || pendingAssignments.current.has(item.id)) {
       return;
     }
     const cached = queryClient.getQueryData<CaseDetailData>(
@@ -391,7 +389,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
         caseId: item.id,
         caseNumber: item.caseNumber,
         request: {
-          assigneeId: assignee?.id === me.id ? null : me.id,
+          assigneeId: assignee?.id === currentUser.id ? null : currentUser.id,
           version,
         },
       },
@@ -437,287 +435,296 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
       <title>
         {detailOpen ? `Case #${caseNumber} · Simple SIEM` : "Cases · Simple SIEM"}
       </title>
-      <div className="@container">
+      <div className={detailOpen ? "@container h-full" : "@container"}>
+        {/* From 64rem an open case splits the height under the toolbar;
+            narrower, the page flows and main scrolls it. */}
         <div
           className={
-            detailOpen ? layoutGridClass(detailState.layout) : undefined
+            detailOpen
+              ? "@[64rem]:flex @[64rem]:h-full @[64rem]:flex-col"
+              : undefined
           }
         >
-          <div
-            ref={listPaneRef}
-            data-case-list
-            hidden={listHidden}
-            className={listPaneClass(detailOpen, detailState.layout)}
-          >
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
-              <h1
-                tabIndex={-1}
-                className="text-xl leading-8 font-semibold tracking-tight outline-none"
-              >
-                Cases
-              </h1>
-              <div className="flex min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:justify-end">
-                {usesTimeRange(state.tab) ? null : (
-                  <span className="text-xs text-muted-foreground max-lg:sr-only">
-                    Open work ignores the time range.
-                  </span>
-                )}
-                <TimeRangePicker
-                  range={state.range}
-                  field={state.field}
-                  timeZone={timeZone}
-                  onRangeChange={(range) => updateState({ range }, false)}
-                  onFieldChange={(field) => updateState({ field }, false)}
-                />
-                <div className="control-group">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    aria-label="Refresh now"
-                    onClick={() => void refreshTick(true)}
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
+            <h1
+              tabIndex={-1}
+              className="text-xl leading-8 font-semibold tracking-tight outline-none"
+            >
+              Cases
+            </h1>
+            <div className="flex min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:justify-end">
+              {usesTimeRange(state.tab) ? null : (
+                <span className="text-xs text-muted-foreground max-lg:sr-only">
+                  Open work ignores the time range.
+                </span>
+              )}
+              <TimeRangePicker
+                range={state.range}
+                field={state.field}
+                timeZone={timeZone}
+                onRangeChange={(range) => updateState({ range }, false)}
+                onFieldChange={(field) => updateState({ field }, false)}
+              />
+              <div className="control-group">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Refresh now"
+                  onClick={() => void refreshTick(true)}
+                >
+                  <RefreshCwIcon aria-hidden="true" />
+                </Button>
+                <Select
+                  value={state.refresh}
+                  onValueChange={(value) =>
+                    updateState({ refresh: value as RefreshInterval }, true)
+                  }
+                >
+                  <SelectTrigger
+                    aria-label="Refresh interval"
+                    className="w-40 border-0 bg-transparent dark:bg-transparent"
                   >
-                    <RefreshCwIcon aria-hidden="true" />
-                  </Button>
-                  <Select
-                    value={state.refresh}
-                    onValueChange={(value) =>
-                      updateState({ refresh: value as RefreshInterval }, true)
-                    }
-                  >
-                    <SelectTrigger
-                      aria-label="Refresh interval"
-                      className="w-40 border-0 bg-transparent dark:bg-transparent"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent align="end">
-                      {REFRESH_OPTIONS.map((option) => (
-                        <SelectItem key={option.value} value={option.value}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    {REFRESH_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
             </div>
-
-            <Tabs
-              value={state.tab}
-              onValueChange={(value) =>
-                updateState({ tab: value as CaseTab }, false)
-              }
-              className="mt-4 gap-4"
-            >
-              <div className="-mx-4 overflow-x-auto border-b border-border px-4 sm:mx-0 sm:px-0">
-                <TabsList
-                  variant="line"
-                  aria-label="Status"
-                  className="h-10 gap-4 p-0"
-                >
-                  {TAB_OPTIONS.map((option) => {
-                    const count = countLabel(
-                      counts?.status[STATUS_KEYS[option.value]],
-                      counts?.cap,
-                    );
-                    return (
-                      <TabsTrigger
-                        key={option.value}
-                        value={option.value}
-                        className="group/status h-10 flex-none gap-2 px-0.5 after:bottom-[-1px]"
-                      >
-                        {option.label}
-                        {count === "" ? null : (
-                          <>
-                            {" "}
-                            <span className="inline-flex h-5 min-w-6 items-center justify-center rounded-md bg-muted px-1.5 text-xs font-medium tabular-nums text-muted-foreground group-data-active/status:bg-foreground group-data-active/status:text-background">
-                              {count}
-                            </span>
-                          </>
-                        )}
-                      </TabsTrigger>
-                    );
-                  })}
-                </TabsList>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                <div
-                  role="radiogroup"
-                  aria-label="Assignee scope"
-                  className="segmented"
-                >
-                  {SCOPE_OPTIONS.map((option) => {
-                    const count = countLabel(
-                      counts?.scope[option.value],
-                      counts?.cap,
-                    );
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={state.scope === option.value}
-                        className="segmented-item"
-                        onClick={() =>
-                          updateState({ scope: option.value }, false)
-                        }
-                      >
-                        {option.label}
-                        {count === "" ? null : (
-                          <>
-                            {" "}
-                            <span className="text-xs text-muted-foreground tabular-nums">
-                              {count}
-                            </span>
-                          </>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex items-center gap-2 sm:ml-auto">
-                  <Label
-                    htmlFor="case-sort"
-                    className="text-sm font-normal text-muted-foreground"
-                  >
-                    Sort
-                  </Label>
-                  <Select
-                    value={state.sort}
-                    onValueChange={(value) =>
-                      updateState({ sort: value as CaseSort }, true)
-                    }
-                  >
-                    <SelectTrigger id="case-sort" className="w-48">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent align="end">
-                      {SORT_OPTIONS.map((option) => (
-                        <SelectItem key={option.value} value={option.value}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-
-              {chartShown ? (
-                <div>
-                  <TrendChart
-                    histogram={histogramQuery.data}
-                    timeZone={timeZone}
-                    loading={histogramQuery.isPending}
-                    error={histogramQuery.isError}
-                    onRetry={() => void histogramQuery.refetch()}
-                    onZoom={(range) => updateState({ range }, false)}
-                  />
-                </div>
-              ) : null}
-
-              {caseNumber === undefined && rowAssignFailure !== null ? (
-                <CaseActionAlert
-                  failure={rowAssignFailure}
-                  onReload={reloadRow}
-                />
-              ) : null}
-
-              <TabsContent value={state.tab}>
-                {selectedIds.size > 0 ? (
-                  <div
-                    role="toolbar"
-                    aria-label="Selected cases"
-                    className="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
-                  >
-                    <span>{`${selectedIds.size} selected`}</span>
-                    <Button
-                      type="button"
-                      disabled={selectedIds.size > 100}
-                      onClick={openBulkClose}
-                    >
-                      {selectedIds.size > 100
-                        ? "Close selected (max 100)"
-                        : "Close selected"}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={clearSelection}
-                    >
-                      Clear selection
-                    </Button>
-                  </div>
-                ) : null}
-                {pendingChanges > 0 && (
-                  <div
-                    role="status"
-                    className="mb-3 flex items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
-                  >
-                    <span>{pendingLabel(pendingChanges)}</span>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={() => void showPendingChanges()}
-                    >
-                      Show
-                    </Button>
-                  </div>
-                )}
-                <CaseTable
-                  ref={tableRef}
-                  cases={cases}
-                  tab={state.tab}
-                  scope={state.scope}
-                  timeZone={timeZone}
-                  loading={listQuery.isPending}
-                  error={listError}
-                  selectedIds={selectedIds}
-                  onRetry={() => void listQuery.refetch()}
-                  onScopeChange={(next) => updateState({ scope: next }, false)}
-                  onLoadMore={
-                    listQuery.hasNextPage && listError === null
-                      ? () => void listQuery.fetchNextPage()
-                      : undefined
-                  }
-                  loadingMore={listQuery.isFetchingNextPage}
-                  onSelectCase={selectCase}
-                  onSelectAll={selectPage}
-                  onOpen={openCase}
-                  onAssign={assignRow}
-                  onClose={requestClose}
-                />
-              </TabsContent>
-            </Tabs>
           </div>
 
-          {caseNumber === undefined ? null : (
-            <div className={detailPaneClass(detailState.layout)}>
-              {rowAssignFailure === null ? null : (
-                <div className="mb-3">
-                  <CaseActionAlert
-                    failure={rowAssignFailure}
-                    onReload={reloadRow}
+          <Tabs
+            value={state.tab}
+            onValueChange={(value) =>
+              updateState({ tab: value as CaseTab }, false)
+            }
+            className={
+              detailOpen ? "mt-4 gap-4 @[64rem]:min-h-0 @[64rem]:flex-1" : "mt-4 gap-4"
+            }
+          >
+            <div className="-mx-4 overflow-x-auto border-b border-border px-4 sm:mx-0 sm:px-0">
+              <TabsList
+                variant="line"
+                aria-label="Status"
+                className="h-10 gap-4 p-0"
+              >
+                {TAB_OPTIONS.map((option) => {
+                  const count = countLabel(
+                    counts?.status[STATUS_KEYS[option.value]],
+                    counts?.cap,
+                  );
+                  return (
+                    <TabsTrigger
+                      key={option.value}
+                      value={option.value}
+                      className="group/status h-10 flex-none gap-2 px-0.5 after:bottom-0"
+                    >
+                      {option.label}
+                      {count === "" ? null : (
+                        <>
+                          {" "}
+                          <span className="inline-flex h-5 min-w-6 items-center justify-center rounded-md bg-muted px-1.5 text-xs font-medium tabular-nums text-muted-foreground group-data-active/status:bg-foreground group-data-active/status:text-background">
+                            {count}
+                          </span>
+                        </>
+                      )}
+                    </TabsTrigger>
+                  );
+                })}
+              </TabsList>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <div
+                role="radiogroup"
+                aria-label="Assignee scope"
+                className="segmented"
+              >
+                {SCOPE_OPTIONS.map((option) => {
+                  const count = countLabel(
+                    counts?.scope[option.value],
+                    counts?.cap,
+                  );
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={state.scope === option.value}
+                      className="segmented-item"
+                      onClick={() =>
+                        updateState({ scope: option.value }, false)
+                      }
+                    >
+                      {option.label}
+                      {count === "" ? null : (
+                        <>
+                          {" "}
+                          <span className="text-xs text-muted-foreground tabular-nums">
+                            {count}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2 sm:ml-auto">
+                <Label
+                  htmlFor="case-sort"
+                  className="text-sm font-normal text-muted-foreground"
+                >
+                  Sort
+                </Label>
+                <Select
+                  value={state.sort}
+                  onValueChange={(value) =>
+                    updateState({ sort: value as CaseSort }, true)
+                  }
+                >
+                  <SelectTrigger id="case-sort" className="w-48">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    {SORT_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            {rowAssignFailure === null ? null : (
+              <CaseActionAlert
+                failure={rowAssignFailure}
+                onReload={reloadRow}
+              />
+            )}
+
+            {selectedIds.size > 0 ? (
+              <div
+                role="toolbar"
+                aria-label="Selected cases"
+                className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
+              >
+                <span>{`${selectedIds.size} selected`}</span>
+                <Button
+                  type="button"
+                  disabled={selectedIds.size > MAX_BULK_CLOSE}
+                  onClick={openBulkClose}
+                >
+                  {selectedIds.size > MAX_BULK_CLOSE
+                    ? `Close selected (max ${MAX_BULK_CLOSE})`
+                    : "Close selected"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={clearSelection}
+                >
+                  Clear selection
+                </Button>
+              </div>
+            ) : null}
+            {pendingChanges > 0 && (
+              <div
+                role="status"
+                className="flex items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
+              >
+                <span>{pendingLabel(pendingChanges)}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => void showPendingChanges()}
+                >
+                  Show
+                </Button>
+              </div>
+            )}
+
+            {detailOpen ? null : (
+              <TrendChart
+                histogram={histogramQuery.data}
+                timeZone={timeZone}
+                loading={histogramQuery.isPending}
+                error={histogramQuery.isError}
+                onRetry={() => void histogramQuery.refetch()}
+                onZoom={(range) => updateState({ range }, false)}
+              />
+            )}
+
+            <TabsContent
+              value={state.tab}
+              className={detailOpen ? "@[64rem]:min-h-0" : undefined}
+            >
+              <div className={splitLayoutClass}>
+                <div
+                  data-case-list
+                  hidden={listHidden}
+                  className={
+                    detailOpen
+                      ? "min-h-0 min-w-0 overflow-y-auto @max-[64rem]:hidden"
+                      : undefined
+                  }
+                >
+                  <CaseTable
+                    ref={tableRef}
+                    cases={cases}
+                    queueState={state}
+                    openCaseNumber={caseNumber}
+                    timeZone={timeZone}
+                    loading={listQuery.isPending}
+                    error={listError}
+                    selectedIds={selectedIds}
+                    onRetry={() => void listQuery.refetch()}
+                    onScopeChange={(next) =>
+                      updateState({ scope: next }, false)
+                    }
+                    onLoadMore={
+                      listQuery.hasNextPage && listError === null
+                        ? () => void listQuery.fetchNextPage()
+                        : undefined
+                    }
+                    loadingMore={listQuery.isFetchingNextPage}
+                    onSelectCase={selectCase}
+                    onSelectAll={selectPage}
+                    onOpen={openCase}
+                    onAssign={assignRow}
+                    onClose={requestClose}
                   />
                 </div>
-              )}
-              <CaseDetail
-                key={caseNumber}
-                caseNumber={caseNumber}
-                view={detailState.view}
-                layout={detailState.layout}
-                queueState={state}
-                timeZone={timeZone}
-                closeRequested={closeRequestedFor === caseNumber}
-                onCloseRequestHandled={() => setCloseRequestedFor(undefined)}
-                onViewChange={changeView}
-                onLayoutChange={changeLayout}
-                onClose={closeDetail}
-              />
-            </div>
-          )}
+
+                {caseNumber === undefined ? null : (
+                  <div className="min-w-0 overflow-x-clip @[64rem]:min-h-0 @[64rem]:overflow-x-hidden @[64rem]:overflow-y-auto">
+                    <CaseDetail
+                      key={caseNumber}
+                      caseNumber={caseNumber}
+                      view={detailState.view}
+                      layout={detailState.layout}
+                      queueState={state}
+                      timeZone={timeZone}
+                      closeRequested={closeRequestedFor === caseNumber}
+                      onCloseRequestHandled={() =>
+                        setCloseRequestedFor(undefined)
+                      }
+                      onViewChange={changeView}
+                      onLayoutChange={changeLayout}
+                      onClose={closeDetail}
+                    />
+                  </div>
+                )}
+              </div>
+            </TabsContent>
+          </Tabs>
         </div>
       </div>
 
@@ -746,53 +753,6 @@ function queueFilterKey(state: CaseQueueState): string {
     state.field,
     state.sort,
   ].join("|");
-}
-
-const SPLIT_PANE_HEIGHT =
-  "@[80rem]:h-[calc(100svh-3.5rem-3rem)] @[80rem]:overflow-y-auto";
-
-function layoutGridClass(layout: CaseDetailLayout): string {
-  return layout === "full"
-    ? "grid gap-6"
-    : "grid gap-6 @max-[80rem]:gap-0 @[80rem]:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]";
-}
-
-function listPaneClass(
-  detailOpen: boolean,
-  layout: CaseDetailLayout,
-): string {
-  if (!detailOpen || layout === "full") {
-    return "min-w-0";
-  }
-  return `min-w-0 @max-[80rem]:hidden ${SPLIT_PANE_HEIGHT}`;
-}
-
-/** A hidden pane has width 0; Recharts must not render into that empty box. */
-function usePaneCollapsed(ref: RefObject<HTMLElement | null>): boolean {
-  const [collapsed, setCollapsed] = useState(false);
-
-  useEffect(() => {
-    const element = ref.current;
-    if (element === null) {
-      return;
-    }
-    const observer = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (entry !== undefined) {
-        setCollapsed(entry.contentRect.width === 0);
-      }
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [ref]);
-
-  return collapsed;
-}
-
-function detailPaneClass(layout: CaseDetailLayout): string {
-  return layout === "split"
-    ? `min-w-0 overflow-x-hidden ${SPLIT_PANE_HEIGHT}`
-    : "min-w-0 overflow-x-hidden";
 }
 
 function countLabel(

@@ -823,6 +823,12 @@ describe("close case dialog", () => {
       expect(api.requestsFor("/api/v1/cases/counts").length).toBeGreaterThan(
         countsBefore,
       );
+    });
+
+    // The chart is only on screen without an open case; it loads the
+    // histogram again once the analyst returns to the queue.
+    fireEvent.keyDown(heading, { key: "Escape" });
+    await waitFor(() => {
       expect(
         api.requestsFor("/api/v1/cases/histogram").length,
       ).toBeGreaterThan(histogramBefore);

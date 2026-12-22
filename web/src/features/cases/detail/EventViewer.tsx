@@ -243,22 +243,26 @@ function FieldTable({ fields, onCopy }: FieldTableProps) {
           <TableRow key={field.path}>
             <th
               scope="row"
-              className="p-2 text-left align-middle font-mono text-xs font-medium whitespace-nowrap"
+              className="w-px p-2 text-left align-middle font-mono text-xs font-medium whitespace-nowrap"
             >
               {field.path}
             </th>
             <TableCell className="whitespace-normal">
-              <span className="font-mono break-all">{field.value}</span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                className="ml-2"
-                aria-label={`Copy ${field.path}`}
-                onClick={() => onCopy(field.value)}
-              >
-                Copy
-              </Button>
+              <div className="flex items-start justify-between gap-2">
+                <span className="min-w-0 font-mono break-all">
+                  {field.value}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="shrink-0"
+                  aria-label={`Copy ${field.path}`}
+                  onClick={() => onCopy(field.value)}
+                >
+                  Copy
+                </Button>
+              </div>
             </TableCell>
           </TableRow>
         ))}

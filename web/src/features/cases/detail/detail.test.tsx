@@ -432,6 +432,9 @@ describe("case overview", () => {
       level: 2,
     });
 
+    expect(descriptionValue("Title")).toHaveTextContent(
+      "Brute force → success",
+    );
     expect(descriptionValue("Status")).toHaveTextContent("Closed");
     expect(descriptionValue("Severity")).toHaveTextContent("HIGH");
     expect(descriptionValue("Assignee")).toHaveTextContent("Unassigned");
@@ -1166,5 +1169,70 @@ describe("review fixes: row assign and palette commands", () => {
     expect(screen.queryByText("Assign to me")).not.toBeInTheDocument();
     expect(screen.queryByText("Close case…")).not.toBeInTheDocument();
     expect(input).toBeInTheDocument();
+  });
+});
+
+describe("pinned two-row header", () => {
+  function headerOf(heading: HTMLElement): HTMLElement {
+    const header = heading.closest("[data-case-header]");
+    if (!(header instanceof HTMLElement)) {
+      throw new Error("the heading is not inside the case header");
+    }
+    return header;
+  }
+
+  it("puts copy link, full page, and close in the title row as icon buttons", async () => {
+    renderDetail();
+    const heading = await screen.findByRole("heading", {
+      name: "#312 Brute force → success",
+      level: 2,
+    });
+    const header = headerOf(heading);
+    expect(header.className).toContain("sticky");
+
+    for (const name of ["Copy link", "Toggle full page", "Close case detail"]) {
+      const button = within(header).getByRole("button", { name });
+      expect(button.querySelector("svg"), `${name} has an icon`).not.toBeNull();
+      expect(button.textContent?.trim(), `${name} shows no text`).toBe("");
+    }
+    expect(
+      within(header).getByRole("button", { name: "Close case" }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows only the icon buttons for a closed case", async () => {
+    renderDetail("/cases/312?scope=all", {
+      detail: () => jsonResponse(CLOSED_DETAIL),
+    });
+    const heading = await screen.findByRole("heading", {
+      name: "#312 Brute force → success",
+      level: 2,
+    });
+    const header = headerOf(heading);
+
+    expect(within(header).queryByRole("button", { name: "Close case" })).toBeNull();
+    expect(within(header).queryByRole("button", { name: /Assign|Unassign|Start work/ })).toBeNull();
+    for (const name of ["Copy link", "Toggle full page", "Close case detail"]) {
+      expect(within(header).getByRole("button", { name })).toBeInTheDocument();
+    }
+  });
+
+  it("offers the icon buttons while the case loads", async () => {
+    let release: ((response: Response) => void) | undefined;
+    renderDetail("/cases/312?scope=all", {
+      detail: () =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+        }),
+    });
+    const heading = await screen.findByRole("heading", { name: "#312", level: 2 });
+    const header = headerOf(heading);
+    for (const name of ["Copy link", "Toggle full page", "Close case detail"]) {
+      expect(within(header).getByRole("button", { name })).toBeInTheDocument();
+    }
+
+    await act(async () => {
+      release?.(jsonResponse(makeDetail()));
+    });
   });
 });

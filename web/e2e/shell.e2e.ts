@@ -270,3 +270,55 @@ test("the palette is inset and its overlay does not blur on a phone", async ({
     "the palette overlay does not blur the page",
   ).toHaveCSS("backdrop-filter", "none");
 });
+
+test("the header and sidebar stay in view while main scrolls", async ({
+  page,
+}) => {
+  // A short window, so the seeded queue overflows whatever its size.
+  await page.setViewportSize({ width: VIEWPORTS.desktop.width, height: 480 });
+  await signIn(page);
+  await page.goto("/cases?scope=all");
+  await expect(page.locator("[data-case-id]").first()).toBeVisible();
+
+  const main = page.locator("#main");
+  const overflows = await main.evaluate(
+    (element) => element.scrollHeight > element.clientHeight,
+  );
+  expect(overflows, "the seeded queue is taller than main").toBe(true);
+  await main.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+
+  await expect(
+    page.getByRole("button", { name: /Search or run a command/ }),
+  ).toBeInViewport();
+  await expect(
+    page.getByRole("navigation", { name: "Main" }).getByRole("link", {
+      name: "Cases",
+    }),
+  ).toBeInViewport();
+  expect(
+    await page.evaluate(() => document.scrollingElement?.scrollTop ?? -1),
+    "the document itself does not scroll",
+  ).toBe(0);
+});
+
+test("a short page shows no scrollbar", async ({ page }) => {
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await signIn(page);
+  await page.goto("/nope");
+  await expect(
+    page.getByRole("heading", { name: "Page not found" }),
+  ).toBeVisible();
+
+  const sizes = await page.evaluate(() => {
+    const main = document.getElementById("main");
+    return {
+      documentHeight: document.documentElement.scrollHeight,
+      viewportHeight: window.innerHeight,
+      mainOverflow: main === null ? -1 : main.scrollHeight - main.clientHeight,
+    };
+  });
+  expect(sizes.documentHeight).toBe(sizes.viewportHeight);
+  expect(sizes.mainOverflow).toBe(0);
+});

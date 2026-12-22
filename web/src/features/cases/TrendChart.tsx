@@ -193,7 +193,7 @@ export function TrendChart({
       aria-labelledby="trend-title"
       className="rounded-xl border bg-card px-4 py-3"
     >
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <span id="trend-title" className="text-sm font-medium">
           Cases over time by severity
         </span>

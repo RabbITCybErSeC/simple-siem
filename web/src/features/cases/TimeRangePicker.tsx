@@ -188,7 +188,7 @@ export function TimeRangePicker({
 
         <PopoverContent
           align="start"
-          className="w-[26rem] max-w-[calc(100vw-2rem)] p-0"
+          className="max-h-[calc(100svh-5rem)] w-[26rem] max-w-[calc(100vw-2rem)] overflow-y-auto p-0"
         >
           <section
             role="group"
@@ -282,10 +282,12 @@ export function TimeRangePicker({
                       key={`${recent.from}-${recent.to}`}
                       variant="ghost"
                       size="sm"
-                      className="justify-start"
+                      className="max-w-full justify-start"
                       onClick={() => applyRange(recent)}
                     >
-                      {rangeLabel(recent, timeZone)}
+                      <span className="truncate">
+                        {rangeLabel(recent, timeZone)}
+                      </span>
                     </Button>
                   ))}
                 </div>

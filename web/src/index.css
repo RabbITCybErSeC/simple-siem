@@ -169,7 +169,6 @@
     }
 }
 
-/* Shared control styles; the page changes add their callers. */
 @utility segmented {
   @apply inline-flex h-8 items-center gap-0.5 rounded-lg bg-muted p-0.5;
 }
