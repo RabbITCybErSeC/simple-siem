@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { RefreshCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { Button } from "../../components/ui/button";
 import { Label } from "../../components/ui/label";
 import {
@@ -34,6 +34,7 @@ import type {
 import { BulkCloseDialog } from "./detail/BulkCloseDialog";
 import { caseQueryKey, useAssignCase } from "./detail/queries";
 import { TimeRangePicker } from "./TimeRangePicker";
+import { rangeLabel, timeFieldLabel } from "./timeRange";
 import { TrendChart } from "./TrendChart";
 import {
   countNewOrUpdated,
@@ -53,14 +54,16 @@ import type {
   CaseTab,
   CaseTableHandle,
   RefreshInterval,
+  TimeRange,
 } from "./types";
 import {
   caseDetailPath,
   caseDetailSearch,
   caseQueuePath,
   caseQueueSearch,
+  countsParams,
   defaultCaseDetailState,
-  listParams,
+  histogramParams,
   parseCaseDetailState,
   parseCaseNumber,
   parseCaseQueueState,
@@ -119,6 +122,24 @@ interface CaseQueuePageProps {
   caseNumber: number | undefined;
 }
 
+interface RefreshStatus {
+  viewKey: string;
+  checkedAt: number;
+  failed: boolean;
+}
+
+interface PendingChangesState {
+  viewKey: string;
+  count: number;
+  failed: boolean;
+}
+
+interface ZoomOrigin {
+  range: TimeRange;
+}
+
+const SLOW_FEEDBACK_MILLISECONDS = 200;
+
 /**
  * The route wrapper: an invalid case number is a page that does not exist,
  * before the queue starts loading anything.
@@ -136,6 +157,7 @@ export function CasesPage() {
 
 function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
   const state = parseCaseQueueState(searchParams);
   const detailState = parseCaseDetailState(searchParams);
   const listQuery = useCaseList(state);
@@ -145,10 +167,32 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const timeZone = useTimeZone();
   const { data: currentUser } = useCurrentUser();
   const assignRowMutation = useAssignCase();
-  const [pendingChanges, setPendingChanges] = useState(0);
+  const filterKey = queueFilterKey(state);
+  const [pendingState, setPendingState] = useState<PendingChangesState>({
+    viewKey: filterKey,
+    count: 0,
+    failed: false,
+  });
+  const [isShowingPending, setIsShowingPending] = useState(false);
   const [rowAssignFailure, setRowAssignFailure] =
     useState<CaseActionFailure | null>(null);
-  const filterKey = queueFilterKey(state);
+  const [refreshStatus, setRefreshStatus] = useState<
+    RefreshStatus | undefined
+  >();
+  const [slowCheckView, setSlowCheckView] = useState<string | undefined>();
+  const [zoomOrigin, setZoomOrigin] = useState<ZoomOrigin | undefined>();
+  const refreshSequence = useRef(0);
+  const showRequest = useRef(0);
+  const showingPending = useRef(false);
+  const zoomNavigation = useRef(false);
+  const previousFilterKey = useRef(filterKey);
+  // A background refresh error keeps the loaded rows visible. Only a failed
+  // first load or a failed next-page fetch replaces the table with an error.
+  const listError =
+    listQuery.isError &&
+    (listQuery.data === undefined || listQuery.isFetchNextPageError)
+      ? listQuery.error
+      : null;
   const [selection, setSelection] = useState<CaseSelection>({
     filterKey,
     ids: new Set(),
@@ -156,13 +200,19 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   });
 
   // The selection belongs to one set of filters, however the URL changed
-  // (tabs, links, Back/Forward, the palette). An error hides the rows, so a
-  // selection would act on cases the analyst cannot see.
+  // (tabs, links, Back/Forward, the palette). An initial error hides the rows,
+  // so a selection would act on cases the analyst cannot see.
   if (
     selection.filterKey !== filterKey ||
-    (listQuery.isError && selection.ids.size > 0)
+    (listError !== null && selection.ids.size > 0)
   ) {
     setSelection({ filterKey, ids: new Set(), bulkCloseOpen: false });
+  }
+  if (pendingState.viewKey !== filterKey) {
+    setPendingState({ viewKey: filterKey, count: 0, failed: false });
+  }
+  if (refreshStatus !== undefined && refreshStatus.viewKey !== filterKey) {
+    setRefreshStatus(undefined);
   }
   const [closeRequestedFor, setCloseRequestedFor] = useState<
     number | undefined
@@ -175,6 +225,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const pendingRowFocus = useRef<string | undefined>(undefined);
   const pendingAssignments = useRef<Set<string>>(new Set());
   const detailOpen = caseNumber !== undefined;
+  const detailOpenRef = useRef(detailOpen);
   const listHidden = detailOpen && detailState.layout === "full";
   const splitLayoutClass = !detailOpen
     ? undefined
@@ -185,12 +236,28 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
 
   useEffect(() => {
     stateRef.current = state;
+    detailOpenRef.current = detailOpen;
     const rows = listQuery.data?.pages[0]?.data;
     snapshotRef.current =
       rows === undefined
         ? undefined
         : { rows, loadedAt: listQuery.dataUpdatedAt };
   });
+
+  // Invalidate in-flight checks and Show requests when navigation (including
+  // browser Back/Forward) switches views, even across a Back+Forward round trip.
+  useEffect(() => {
+    if (previousFilterKey.current === filterKey) {
+      return;
+    }
+    previousFilterKey.current = filterKey;
+    refreshSequence.current += 1;
+    showRequest.current += 1;
+    showingPending.current = false;
+    restoreFocus.current = false;
+    setIsShowingPending(false);
+    setSlowCheckView(undefined);
+  }, [filterKey]);
 
   const updateState = (
     changes: Partial<CaseQueueState>,
@@ -207,11 +274,19 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
     // one history entry per view is what Back steps through. window.location
     // is already updated by the first push, unlike the rendered router state.
     if (sameSearch(search, window.location.search)) {
-      return;
+      return false;
     }
-    setPendingChanges(0);
+    refreshSequence.current += 1;
+    setSlowCheckView(undefined);
+    setRefreshStatus(undefined);
+    showRequest.current += 1;
+    showingPending.current = false;
+    setIsShowingPending(false);
+    restoreFocus.current = false;
+    setPendingState({ viewKey: queueFilterKey(next), count: 0, failed: false });
     setRowAssignFailure(null);
     setSearchParams(new URLSearchParams(search), { replace });
+    return true;
   };
 
   // One tick for the interval and Refresh now: fetch the latest first page,
@@ -223,28 +298,95 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
       }
 
       const current = stateRef.current;
-      const parameters = listParams(current).toString();
-      // Without a loaded first page there is no snapshot to compare against.
       const snapshot = snapshotRef.current;
       if (snapshot === undefined) {
         return;
       }
 
+      const viewKey = queueFilterKey(current);
+      const request = refreshSequence.current + 1;
+      refreshSequence.current = request;
+      const slowTimer = window.setTimeout(() => {
+        if (refreshSequence.current === request) {
+          setSlowCheckView(viewKey);
+        }
+      }, SLOW_FEEDBACK_MILLISECONDS);
+
       try {
         const latest = await fetchLatestFirstPage(queryClient, current);
-        // The analyst may have changed the view while the page was in flight.
-        if (listParams(stateRef.current).toString() !== parameters) {
+        // The analyst may have changed the view while the check was in flight.
+        if (
+          refreshSequence.current !== request ||
+          queueFilterKey(stateRef.current) !== viewKey
+        ) {
           return;
         }
-        setPendingChanges(
-          countNewOrUpdated(snapshot.rows, latest.data, snapshot.loadedAt),
+        const nextCount = countNewOrUpdated(
+          snapshot.rows,
+          latest.data,
+          snapshot.loadedAt,
         );
+        setPendingState((currentPending) => ({
+          viewKey,
+          count: nextCount,
+          failed:
+            nextCount > 0 &&
+            currentPending.viewKey === viewKey &&
+            currentPending.failed,
+        }));
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["cases", "counts"] }),
           queryClient.invalidateQueries({ queryKey: ["cases", "histogram"] }),
         ]);
+        if (
+          refreshSequence.current !== request ||
+          queueFilterKey(stateRef.current) !== viewKey
+        ) {
+          return;
+        }
+        const countsState = queryClient.getQueryState([
+          "cases",
+          "counts",
+          countsParams(current).toString(),
+        ]);
+        const histogramState = detailOpenRef.current
+          ? undefined
+          : queryClient.getQueryState([
+              "cases",
+              "histogram",
+              histogramParams(current).toString(),
+            ]);
+        const hasRefreshError =
+          countsState?.status === "error" ||
+          histogramState?.status === "error";
+        setRefreshStatus((currentStatus) => {
+          const previousCheckedAt =
+            currentStatus?.viewKey === viewKey
+              ? currentStatus.checkedAt
+              : snapshot.loadedAt;
+          return {
+            viewKey,
+            checkedAt: hasRefreshError ? previousCheckedAt : Date.now(),
+            failed: false,
+          };
+        });
       } catch {
-        // The visible rows stay; the next tick tries again.
+        if (
+          refreshSequence.current !== request ||
+          queueFilterKey(stateRef.current) !== viewKey
+        ) {
+          return;
+        }
+        setRefreshStatus((currentStatus) =>
+          currentStatus?.viewKey === viewKey
+            ? { ...currentStatus, failed: true }
+            : { viewKey, checkedAt: snapshot.loadedAt, failed: true },
+        );
+      } finally {
+        window.clearTimeout(slowTimer);
+        if (refreshSequence.current === request) {
+          setSlowCheckView(undefined);
+        }
       }
     },
     [queryClient],
@@ -260,6 +402,16 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
     );
     return () => window.clearInterval(timer);
   }, [refreshTick, state.refresh]);
+
+  // Browser history changes do not pass through updateState. Zoom navigation
+  // is the only history move that keeps the pre-zoom range for Reset.
+  useEffect(() => {
+    if (zoomNavigation.current) {
+      zoomNavigation.current = false;
+      return;
+    }
+    setZoomOrigin(undefined);
+  }, [location.key]);
 
   useEffect(() => {
     if (!restoreFocus.current) {
@@ -286,16 +438,68 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   }, [caseNumber]);
 
   const showPendingChanges = async () => {
+    if (showingPending.current) {
+      return;
+    }
+    const viewKey = queueFilterKey(stateRef.current);
+    const request = showRequest.current + 1;
+    showRequest.current = request;
+    showingPending.current = true;
+    setIsShowingPending(true);
+    setPendingState((currentPending) => ({
+      ...currentPending,
+      viewKey,
+      failed: false,
+    }));
     // Refetching the infinite query keeps every loaded page; replacing it
     // with the latest first page would drop the pages Load more added.
     restoreFocus.current = true;
-    const result = await listQuery.refetch();
-    if (result.isError) {
-      // Keep the banner so the analyst can try again.
-      restoreFocus.current = false;
+    try {
+      const result = await listQuery.refetch();
+      if (
+        showRequest.current !== request ||
+        queueFilterKey(stateRef.current) !== viewKey
+      ) {
+        restoreFocus.current = false;
+        return;
+      }
+      if (result.isError) {
+        // Keep the banner so the analyst can try again.
+        restoreFocus.current = false;
+        setPendingState((currentPending) => ({
+          ...currentPending,
+          viewKey,
+          failed: true,
+        }));
+        return;
+      }
+      setPendingState({ viewKey, count: 0, failed: false });
+      setRefreshStatus({ viewKey, checkedAt: Date.now(), failed: false });
+    } finally {
+      if (showRequest.current === request) {
+        showingPending.current = false;
+        setIsShowingPending(false);
+      }
+    }
+  };
+
+  const handleZoom = (range: TimeRange) => {
+    const origin = zoomOrigin ?? { range: state.range };
+    zoomNavigation.current = true;
+    if (!updateState({ range }, false)) {
+      zoomNavigation.current = false;
       return;
     }
-    setPendingChanges(0);
+    setZoomOrigin(origin);
+  };
+
+  const resetZoom = () => {
+    if (zoomOrigin === undefined) {
+      return;
+    }
+    const range = zoomOrigin.range;
+    setZoomOrigin(undefined);
+    updateState({ range }, false);
   };
 
   const openCase = (item: CaseSummary) => {
@@ -304,7 +508,18 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   };
 
   const cases = listQuery.data?.pages.flatMap((page) => page.data) ?? [];
-  const listError = listQuery.isError ? listQuery.error : null;
+  const hasListData = listQuery.data !== undefined;
+  const pendingChanges =
+    pendingState.viewKey === filterKey ? pendingState.count : 0;
+  const showPendingFailure =
+    pendingState.viewKey === filterKey && pendingState.failed;
+  const currentRefreshStatus =
+    refreshStatus?.viewKey === filterKey ? refreshStatus : undefined;
+  const checkedAt =
+    currentRefreshStatus?.checkedAt ??
+    (hasListData ? listQuery.dataUpdatedAt : undefined);
+  const checkFailed = currentRefreshStatus?.failed ?? false;
+  const isSlowChecking = slowCheckView === filterKey;
   const listedIds = new Set(cases.map((item) => item.id));
   const selectedIds = new Set(
     [...selection.ids].filter((id) => listedIds.has(id)),
@@ -445,7 +660,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
               : undefined
           }
         >
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
             <h1
               tabIndex={-1}
               className="text-xl leading-8 font-semibold tracking-tight outline-none"
@@ -455,25 +670,62 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
             <div className="flex min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:justify-end">
               {usesTimeRange(state.tab) ? null : (
                 <span className="text-xs text-muted-foreground max-lg:sr-only">
-                  Open work ignores the time range.
+                  Open work shows all dates.
                 </span>
               )}
               <TimeRangePicker
                 range={state.range}
                 field={state.field}
                 timeZone={timeZone}
+                isDisabled={!usesTimeRange(state.tab)}
                 onRangeChange={(range) => updateState({ range }, false)}
                 onFieldChange={(field) => updateState({ field }, false)}
               />
+              {checkFailed ? (
+                <span
+                  role="alert"
+                  className="flex w-36 items-center justify-end gap-1 text-xs text-destructive max-sm:w-auto"
+                >
+                  Check failed
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    aria-label="Retry check"
+                    onClick={() => void refreshTick(true)}
+                  >
+                    Retry
+                  </Button>
+                </span>
+              ) : (
+                <span
+                  aria-live="polite"
+                  className="w-36 text-right text-xs whitespace-nowrap text-muted-foreground tabular-nums max-sm:sr-only"
+                >
+                  {isSlowChecking
+                    ? "Checking…"
+                    : checkedAt === undefined
+                      ? ""
+                      : `Checked ${formatCheckTime(checkedAt, timeZone)}`}
+                </span>
+              )}
               <div className="control-group">
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon"
                   aria-label="Refresh now"
+                  aria-busy={isSlowChecking || undefined}
                   onClick={() => void refreshTick(true)}
                 >
-                  <RefreshCwIcon aria-hidden="true" />
+                  <RefreshCwIcon
+                    aria-hidden="true"
+                    className={
+                      isSlowChecking
+                        ? "animate-spin motion-reduce:animate-none"
+                        : undefined
+                    }
+                  />
                 </Button>
                 <Select
                   value={state.refresh}
@@ -498,6 +750,27 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
               </div>
             </div>
           </div>
+
+          {countsQuery.isError && (
+            <div
+              role="alert"
+              className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-1.5 text-xs"
+            >
+              <span>
+                {counts === undefined
+                  ? "Case counts could not be loaded."
+                  : "Case counts could not be refreshed."}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => void countsQuery.refetch()}
+              >
+                Retry counts
+              </Button>
+            </div>
+          )}
 
           <Tabs
             value={state.tab}
@@ -638,12 +911,18 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
             {pendingChanges > 0 && (
               <div
                 role="status"
-                className="flex items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
+                className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
               >
                 <span>{pendingLabel(pendingChanges)}</span>
+                {showPendingFailure && (
+                  <span role="alert" className="text-xs text-destructive">
+                    Could not update the list.
+                  </span>
+                )}
                 <Button
                   type="button"
                   variant="outline"
+                  disabled={isShowingPending}
                   onClick={() => void showPendingChanges()}
                 >
                   Show
@@ -657,8 +936,11 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
                 timeZone={timeZone}
                 loading={histogramQuery.isPending}
                 error={histogramQuery.isError}
+                canZoom={usesTimeRange(state.tab)}
+                timeWindowLabel={`${rangeLabel(state.range, timeZone)} · ${timeFieldLabel(state.field)}`}
                 onRetry={() => void histogramQuery.refetch()}
-                onZoom={(range) => updateState({ range }, false)}
+                onZoom={handleZoom}
+                onReset={zoomOrigin === undefined ? undefined : resetZoom}
               />
             )}
 
@@ -770,6 +1052,21 @@ function countLabel(
 
 function pendingLabel(count: number): string {
   return `${count} new or updated case${count === 1 ? "" : "s"}`;
+}
+
+function formatCheckTime(
+  timestamp: number,
+  timeZone: "utc" | "local",
+): string {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+    timeZone: timeZone === "utc" ? "UTC" : undefined,
+  });
+  const clock = formatter.format(new Date(timestamp));
+  return timeZone === "utc" ? `${clock} UTC` : clock;
 }
 
 function refreshPaused(): boolean {

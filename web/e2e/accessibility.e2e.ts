@@ -12,7 +12,6 @@ import {
   injectFault,
   openCaseRows,
   openCases,
-  openCasesTable,
   settleTheme,
   signIn,
   test,
@@ -86,12 +85,22 @@ test("the cases page is accessible empty and with the picker open", async ({
   ).toBeVisible();
   await expectAccessibleInBothThemes(page);
 
-  await page.goto("/cases");
-  await expect(openCasesTable(page)).toBeVisible();
-  await page.getByRole("button", { name: "Last 24 hours" }).click();
+  await page.goto("/cases?tab=closed&scope=all");
+  await expect(
+    page.getByRole("table", { name: "Cases: Closed, All" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Quick time ranges" }).click();
   await expect(
     page.getByRole("group", { name: "Quick select" }),
   ).toBeVisible();
+  await expectAccessibleInBothThemes(page);
+
+  await page.keyboard.press("Escape");
+  await expect(
+    page.getByRole("group", { name: "Quick select" }),
+  ).toBeHidden();
+  await page.getByRole("button", { name: "Last 24 hours" }).click();
+  await expect(page.getByRole("group", { name: "Endpoints" })).toBeVisible();
   await expectAccessibleInBothThemes(page);
 });
 

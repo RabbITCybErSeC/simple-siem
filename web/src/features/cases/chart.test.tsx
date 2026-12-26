@@ -89,7 +89,14 @@ async function flushFrame(): Promise<void> {
   });
 }
 
-function renderChart(histogram: CaseHistogram | undefined) {
+function renderChart(
+  histogram: CaseHistogram | undefined,
+  props: {
+    canZoom?: boolean;
+    timeWindowLabel?: string;
+    onReset?: () => void;
+  } = {},
+) {
   const onZoom = vi.fn();
 
   const view = render(
@@ -100,6 +107,7 @@ function renderChart(histogram: CaseHistogram | undefined) {
       error={false}
       onRetry={vi.fn()}
       onZoom={onZoom}
+      {...props}
     />,
   );
 
@@ -215,7 +223,7 @@ describe("TrendChart", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("zooms to the dragged buckets", async () => {
+  it("zooms to the dragged buckets and previews the bounds while dragging", async () => {
     const { container, onZoom } = renderChart(HISTOGRAM);
     const wrapper = container.querySelector(".recharts-wrapper");
     expect(wrapper).not.toBeNull();
@@ -228,6 +236,13 @@ describe("TrendChart", () => {
     fireEvent.mouseDown(wrapper!, { clientX: 157, clientY: 100 });
     fireEvent.mouseMove(wrapper!, { clientX: 253, clientY: 100 });
     await flushFrame();
+
+    expect(
+      screen.getByText(
+        "Nov 9, 2026, 10:00:00 UTC → Nov 9, 2026, 13:00:00 UTC",
+      ),
+    ).toBeInTheDocument();
+
     fireEvent.mouseUp(wrapper!, { clientX: 253, clientY: 100 });
 
     expect(onZoom).toHaveBeenCalledWith({
@@ -249,5 +264,111 @@ describe("TrendChart", () => {
     fireEvent.mouseUp(wrapper!, { clientX: 157, clientY: 100 });
 
     expect(onZoom).not.toHaveBeenCalled();
+  });
+
+  it("shows the chart window and reset action, and calls reset", () => {
+    const onReset = vi.fn();
+    renderChart(HISTOGRAM, {
+      timeWindowLabel: "Last 4 hours · Created",
+      onReset,
+    });
+
+    expect(screen.getByText("Chart window: Last 4 hours · Created")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset zoom" }));
+    expect(onReset).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores zoom gestures and hides reset when zoom is unavailable", async () => {
+    const { container, onZoom } = renderChart(HISTOGRAM, {
+      canZoom: false,
+      onReset: vi.fn(),
+    });
+    const wrapper = container.querySelector(".recharts-wrapper");
+    expect(wrapper).not.toBeNull();
+    vi.spyOn(wrapper as HTMLElement, "getBoundingClientRect").mockReturnValue(
+      BOUNDING_RECT,
+    );
+
+    fireEvent.mouseMove(wrapper!, { clientX: 157, clientY: 100 });
+    await flushFrame();
+    fireEvent.mouseDown(wrapper!, { clientX: 157, clientY: 100 });
+    fireEvent.mouseMove(wrapper!, { clientX: 253, clientY: 100 });
+    await flushFrame();
+    fireEvent.mouseUp(wrapper!, { clientX: 253, clientY: 100 });
+
+    expect(onZoom).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: "Reset zoom" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("formats the tooltip bucket time and lists severity values", async () => {
+    const { container } = renderChart(HISTOGRAM);
+    const wrapper = container.querySelector(".recharts-wrapper");
+    expect(wrapper).not.toBeNull();
+    vi.spyOn(wrapper as HTMLElement, "getBoundingClientRect").mockReturnValue(
+      BOUNDING_RECT,
+    );
+
+    fireEvent.mouseMove(wrapper!, { clientX: 157, clientY: 100 });
+    await flushFrame();
+
+    const tooltip = container.querySelector(".recharts-tooltip-wrapper");
+    expect(tooltip).not.toBeNull();
+    const content = within(tooltip as HTMLElement);
+    expect(
+      content.getByText("Nov 9, 2026, 10:00:00 UTC"),
+    ).toBeInTheDocument();
+    expect(content.getByText("High")).toBeInTheDocument();
+    expect(content.getByText("Medium")).toBeInTheDocument();
+    expect(content.getByText("Low")).toBeInTheDocument();
+  });
+
+  it("keeps the chart and shows retry feedback when a refresh fails", () => {
+    const onRetry = vi.fn();
+    render(
+      <TrendChart
+        histogram={HISTOGRAM}
+        timeZone="utc"
+        loading={false}
+        error={true}
+        onRetry={onRetry}
+        onZoom={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByRole("table", { name: "Cases over time by severity" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Could not refresh the trend.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows empty state and refresh retry feedback for an all-zero cached histogram", () => {
+    const onRetry = vi.fn();
+    const emptyHistogram: CaseHistogram = {
+      interval: "1h",
+      buckets: BUCKET_STARTS.map((start) => ({
+        start,
+        counts: { HIGH: 0, MEDIUM: 0, LOW: 0 },
+      })),
+    };
+
+    render(
+      <TrendChart
+        histogram={emptyHistogram}
+        timeZone="utc"
+        loading={false}
+        error={true}
+        onRetry={onRetry}
+        onZoom={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("No cases in this range.")).toBeInTheDocument();
+    expect(screen.getByText("Could not refresh the trend.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 });

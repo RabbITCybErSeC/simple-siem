@@ -414,7 +414,7 @@ describe("Cases page", () => {
       "/api/v1/cases/histogram?status=OPEN&scope=mine&from=now-24h&to=now&timeField=lastEventAt&interval=auto&splitBy=severity",
     );
     expect(
-      screen.getByText("Open work ignores the time range."),
+      screen.getByText("Open work shows all dates."),
     ).toBeInTheDocument();
   });
 
@@ -612,11 +612,116 @@ describe("Cases page", () => {
     await screen.findByRole("table", { name: "Cases: Open, Mine" });
 
     expect(
-      screen.getByText("Open work ignores the time range."),
+      screen.getByText("Open work shows all dates."),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("combobox", { name: "Refresh interval" }),
     ).toHaveTextContent("Auto-refresh off");
+  });
+
+  it("keeps the saved range visible but inactive on all-dates tabs", async () => {
+    renderCases("/cases?tab=closed&from=now-4h&to=now&field=createdAt");
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+
+    expect(screen.getByRole("button", { name: "Last 4 hours" })).toBeEnabled();
+    expect(
+      screen.getByRole("combobox", { name: "Time field" }),
+    ).toBeEnabled();
+    expect(
+      screen.getByText("Chart window: Last 4 hours · Created"),
+    ).toBeInTheDocument();
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /^Open/ }));
+    await screen.findByRole("table", { name: "Cases: Open, Mine" });
+
+    expect(screen.getByText("Open work shows all dates.")).toBeInTheDocument();
+    for (const name of [
+      "Step back",
+      "Quick time ranges",
+      "Last 4 hours",
+      "Step forward",
+    ]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    expect(
+      screen.getByRole("combobox", { name: "Time field" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByText("Chart window: Last 4 hours · Created"),
+    ).toBeInTheDocument();
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /^Closed/ }));
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+    expect(screen.getByRole("button", { name: "Last 4 hours" })).toBeEnabled();
+    expect(
+      screen.getByRole("combobox", { name: "Time field" }),
+    ).toHaveTextContent("Created");
+  });
+
+  it("commits a custom range once and restores it with history", async () => {
+    writeTimeZone("utc");
+    const { requests, router } = renderCases(
+      "/cases?tab=closed&from=now-4h&to=now",
+    );
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+    await screen.findByText("Brute force → success");
+    await act(async () => {});
+    const requestCount = requests.length;
+
+    fireEvent.click(screen.getByRole("button", { name: "Last 4 hours" }));
+    const endpoints = screen.getByRole("group", { name: "Endpoints" });
+
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Start" })).getByRole(
+        "radio",
+        { name: "Absolute" },
+      ),
+    );
+    fireEvent.change(
+      within(screen.getByRole("group", { name: "Start" })).getByLabelText(
+        "Start time",
+      ),
+      { target: { value: "2026-11-08T10:00:00" } },
+    );
+    fireEvent.click(
+      within(endpoints).getByRole("button", { name: /^End/ }),
+    );
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "End" })).getByRole("radio", {
+        name: "Absolute",
+      }),
+    );
+    fireEvent.change(
+      within(screen.getByRole("group", { name: "End" })).getByLabelText(
+        "End time",
+      ),
+      { target: { value: "2026-11-08T12:00:00" } },
+    );
+
+    expect(requests).toHaveLength(requestCount);
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => {
+      const parameters = new URLSearchParams(router.state.location.search);
+      expect(parameters.get("from")).toBe("2026-11-08T10:00:00Z");
+      expect(parameters.get("to")).toBe("2026-11-08T12:00:00Z");
+    });
+    expect(
+      screen.queryByRole("group", { name: "Endpoints" }),
+    ).not.toBeInTheDocument();
+    await waitFor(() => expect(requests.length).toBeGreaterThan(requestCount));
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await waitFor(() => {
+      const parameters = new URLSearchParams(router.state.location.search);
+      expect(parameters.get("from")).toBe("now-4h");
+      expect(parameters.get("to")).toBe("now");
+    });
+    expect(
+      screen.getByRole("button", { name: "Last 4 hours" }),
+    ).toBeInTheDocument();
   });
 
   it("says the queue is empty for the tab and scope", async () => {
@@ -810,14 +915,17 @@ describe("Cases page", () => {
     ).toBeInTheDocument();
   });
 
-  it("keeps the chart when a histogram refetch fails", async () => {
+  it("keeps the chart when a histogram refetch fails and retries", async () => {
     let histogramCalls = 0;
+    let failHistogram = false;
     renderCases("/cases", {
       histogram: () => {
         histogramCalls += 1;
-        return histogramCalls === 1
-          ? jsonResponse(HISTOGRAM)
-          : jsonResponse(
+        if (!failHistogram && histogramCalls === 1) {
+          return jsonResponse(HISTOGRAM);
+        }
+        return failHistogram
+          ? jsonResponse(
               {
                 error: {
                   code: "INTERNAL_ERROR",
@@ -826,7 +934,8 @@ describe("Cases page", () => {
                 },
               },
               500,
-            );
+            )
+          : jsonResponse(HISTOGRAM);
       },
     });
 
@@ -836,6 +945,7 @@ describe("Cases page", () => {
       }),
     ).toBeInTheDocument();
 
+    failHistogram = true;
     fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
 
     await waitFor(() => {
@@ -848,6 +958,17 @@ describe("Cases page", () => {
     expect(
       screen.getByRole("table", { name: "Cases over time by severity" }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByText("Could not refresh the trend."),
+    ).toBeInTheDocument();
+
+    failHistogram = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByText("Could not refresh the trend."),
+      ).not.toBeInTheDocument();
+    });
   });
 
   it("appends the next page with Load more", async () => {
@@ -1044,16 +1165,16 @@ describe("keyboard row navigation", () => {
   });
 
   it("ignores j and k while focus is in a text field", async () => {
-    renderCases("/cases", {
+    renderCases("/cases?tab=closed", {
       list: () => jsonResponse(listResponse(KEYBOARD_CASES)),
     });
     const table = await screen.findByRole("table", {
-      name: "Cases: Open, Mine",
+      name: "Cases: Closed, Mine",
     });
     await within(table).findByText("First case");
     const rows = dataRows(table);
 
-    fireEvent.click(screen.getByRole("button", { name: "Last 24 hours" }));
+    fireEvent.click(screen.getByRole("button", { name: "Quick time ranges" }));
     const input = screen.getByLabelText("Last");
     input.focus();
 
@@ -1208,13 +1329,13 @@ describe("auto-refresh", () => {
   });
 
   it("pauses while a text field has focus", async () => {
-    const { listRequests } = renderCases(REFRESH_PATH);
+    const { listRequests } = renderCases("/cases?tab=closed&refresh=30s");
     const table = await screen.findByRole("table", {
-      name: "Cases: Open, Mine",
+      name: "Cases: Closed, Mine",
     });
     await within(table).findByText("Brute force → success");
 
-    fireEvent.click(screen.getByRole("button", { name: "Last 24 hours" }));
+    fireEvent.click(screen.getByRole("button", { name: "Quick time ranges" }));
     screen.getByLabelText("Last").focus();
     const before = listRequests().length;
 
@@ -1264,13 +1385,13 @@ describe("auto-refresh", () => {
   });
 
   it("refreshes now even while paused", async () => {
-    const { listRequests } = renderCases(REFRESH_PATH);
+    const { listRequests } = renderCases("/cases?tab=closed&refresh=30s");
     const table = await screen.findByRole("table", {
-      name: "Cases: Open, Mine",
+      name: "Cases: Closed, Mine",
     });
     await within(table).findByText("Brute force → success");
 
-    fireEvent.click(screen.getByRole("button", { name: "Last 24 hours" }));
+    fireEvent.click(screen.getByRole("button", { name: "Quick time ranges" }));
     screen.getByLabelText("Last").focus();
     const before = listRequests().length;
 
@@ -1428,6 +1549,538 @@ describe("auto-refresh", () => {
     await vi.advanceTimersByTimeAsync(5 * 60_000);
 
     expect(listRequests()).toHaveLength(before);
+  });
+
+  it("shows checking feedback only after a short delay and clears it", async () => {
+    let releaseLatest: ((response: Response) => void) | undefined;
+    let listCalls = 0;
+    renderCases(REFRESH_PATH, {
+      list: () => {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return jsonResponse(listResponse(OPEN_CASES));
+        }
+        return new Promise<Response>((resolve) => {
+          releaseLatest = resolve;
+        });
+      },
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+    vi.useFakeTimers({ now: new Date("2026-11-09T12:00:00Z") });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    await act(async () => {});
+    expect(releaseLatest).toBeDefined();
+    expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(199);
+    });
+    expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByText("Checking…")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Refresh now" }),
+    ).toHaveAttribute("aria-busy", "true");
+    expect(
+      within(table).getByText("Brute force → success"),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      releaseLatest?.(jsonResponse(listResponse(OPEN_CASES)));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+  });
+
+  it("does not flash checking feedback for a fast check", async () => {
+    const { listRequests } = renderCases(REFRESH_PATH);
+    await screen.findByRole("table", { name: "Cases: Open, Mine" });
+    const before = listRequests().length;
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    await waitFor(() => {
+      expect(listRequests().length).toBeGreaterThan(before);
+    });
+
+    expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+  });
+});
+
+describe("refresh failure recovery", () => {
+  it("keeps rows, selection and chart when a check fails and recovers on retry", async () => {
+    let failCheck = false;
+    let listCalls = 0;
+    renderCases("/cases?tab=closed", {
+      list: () => {
+        listCalls += 1;
+        if (failCheck) {
+          return errorResponse(503, "INTERNAL_ERROR", "boom");
+        }
+        return jsonResponse(listResponse(OPEN_CASES));
+      },
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Closed, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+    fireEvent.click(rowCheckbox(table, 312));
+    expect(selectionToolbar()).toHaveTextContent("1 selected");
+
+    failCheck = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Check failed");
+    expect(within(table).getByText("Brute force → success")).toBeInTheDocument();
+    expect(selectionToolbar()).toHaveTextContent("1 selected");
+    expect(
+      screen.getByRole("table", { name: "Cases over time by severity" }),
+    ).toBeInTheDocument();
+
+    failCheck = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry check" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Check failed")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText(/^Checked /)).toBeInTheDocument();
+    expect(listCalls).toBeGreaterThan(2);
+  });
+
+  it("keeps cached counts when their refresh fails and clears the alert on retry", async () => {
+    let failCounts = false;
+    let countCalls = 0;
+    renderCases("/cases?tab=closed", {
+      counts: () => {
+        countCalls += 1;
+        return failCounts
+          ? errorResponse(503, "INTERNAL_ERROR", "boom")
+          : jsonResponse(COUNTS);
+      },
+    });
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+    await screen.findByRole("tab", { name: /^Closed 1,000\+/ });
+    expect(screen.getByRole("tab", { name: /^Closed/ })).toHaveTextContent(
+      "1,000+",
+    );
+
+    failCounts = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+
+    expect(
+      await screen.findByText("Case counts could not be refreshed."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /^Closed/ })).toHaveTextContent(
+      "1,000+",
+    );
+    expect(
+      screen.getByRole("table", { name: "Cases over time by severity" }),
+    ).toBeInTheDocument();
+
+    const callsBeforeRetry = countCalls;
+    failCounts = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry counts" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByText("Case counts could not be refreshed."),
+      ).not.toBeInTheDocument();
+    });
+    expect(countCalls).toBeGreaterThan(callsBeforeRetry);
+  });
+
+  it("keeps pending updates and selection when Show fails, then succeeds on retry", async () => {
+    let latest = OPEN_CASES;
+    let failShow = false;
+    renderCases("/cases?tab=closed", {
+      list: () => {
+        if (failShow) {
+          return errorResponse(503, "INTERNAL_ERROR", "boom");
+        }
+        return jsonResponse(listResponse(latest));
+      },
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Closed, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+    fireEvent.click(rowCheckbox(table, 312));
+    expect(selectionToolbar()).toHaveTextContent("1 selected");
+
+    latest = [
+      caseSummary({
+        id: "case_330",
+        caseNumber: 330,
+        title: "New arrival",
+        lastActivityAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+      ...OPEN_CASES,
+    ];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    const banner = await screen.findByRole("status");
+    expect(banner).toHaveTextContent("1 new or updated case");
+
+    failShow = true;
+    fireEvent.click(within(banner).getByRole("button", { name: "Show" }));
+    expect(
+      await within(banner).findByText(
+        "Could not update the list.",
+        {},
+        { timeout: 3000 },
+      ),
+    ).toBeInTheDocument();
+    expect(banner).toHaveTextContent("1 new or updated case");
+    expect(screen.queryByText("New arrival")).not.toBeInTheDocument();
+    expect(selectionToolbar()).toHaveTextContent("1 selected");
+    expect(within(table).getAllByRole("row")).toHaveLength(3);
+
+    failShow = false;
+    await waitFor(
+      () => {
+        expect(
+          within(banner).getByRole("button", { name: "Show" }),
+        ).toBeEnabled();
+      },
+      { timeout: 3000 },
+    );
+    fireEvent.click(within(banner).getByRole("button", { name: "Show" }));
+    expect(await within(table).findByText("New arrival")).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(within(table).getAllByRole("row")).toHaveLength(4);
+  });
+
+  it("preserves the previous Checked time when counts or histogram refresh fails", async () => {
+    writeTimeZone("utc");
+    let currentNow = Date.parse("2026-11-09T12:00:00Z");
+    vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    let failCounts = false;
+    let failHistogram = false;
+
+    renderCases("/cases?tab=closed", {
+      counts: () =>
+        failCounts
+          ? errorResponse(503, "INTERNAL_ERROR", "boom")
+          : jsonResponse(COUNTS),
+      histogram: () =>
+        failHistogram
+          ? errorResponse(503, "INTERNAL_ERROR", "boom")
+          : jsonResponse(HISTOGRAM),
+    });
+
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+    await screen.findByRole("tab", { name: /^Closed 1,000\+/ });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    expect(await screen.findByText("Checked 12:00:00 UTC")).toBeInTheDocument();
+
+    currentNow = Date.parse("2026-11-09T12:01:00Z");
+    failCounts = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    expect(
+      await screen.findByText("Case counts could not be refreshed."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Checked 12:00:00 UTC")).toBeInTheDocument();
+    expect(screen.queryByText("Check failed")).not.toBeInTheDocument();
+
+    currentNow = Date.parse("2026-11-09T12:02:00Z");
+    failCounts = false;
+    failHistogram = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    expect(
+      await screen.findByText("Could not refresh the trend."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Checked 12:00:00 UTC")).toBeInTheDocument();
+    expect(screen.queryByText("Check failed")).not.toBeInTheDocument();
+
+    currentNow = Date.parse("2026-11-09T12:03:00Z");
+    failHistogram = false;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    expect(await screen.findByText("Checked 12:03:00 UTC")).toBeInTheDocument();
+  });
+
+  it("ignores an obsolete refresh response after a Back and Forward round trip", async () => {
+    writeTimeZone("utc");
+    let currentNow = Date.parse("2026-11-09T12:00:00Z");
+    vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+    let resolveStaleRefresh: ((response: Response) => void) | undefined;
+    let closedListCalls = 0;
+
+    const { router } = renderCases("/cases?tab=closed", {
+      list: (url) => {
+        if (url.searchParams.get("status") === "CLOSED") {
+          closedListCalls += 1;
+          if (closedListCalls === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveStaleRefresh = resolve;
+            });
+          }
+        }
+        return jsonResponse(listResponse(OPEN_CASES));
+      },
+    });
+
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+    await screen.findByText("Brute force → success");
+    expect(await screen.findByText("Checked 12:00:00 UTC")).toBeInTheDocument();
+
+    currentNow = Date.parse("2026-11-09T12:05:00Z");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    await waitFor(() => {
+      expect(resolveStaleRefresh).toBeDefined();
+    });
+
+    await act(async () => {
+      await router.navigate("/cases?tab=all");
+    });
+    await screen.findByRole("table", { name: "Cases: All, Mine" });
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const checkedBefore = screen.getByText(/^Checked /).textContent;
+
+    currentNow = Date.parse("2026-11-09T12:09:00Z");
+    const newCase = caseSummary({
+      id: "case_999",
+      caseNumber: 999,
+      title: "Stale refresh arrival",
+      lastActivityAt: "2026-11-09T12:10:00Z",
+    });
+    await act(async () => {
+      resolveStaleRefresh?.(jsonResponse(listResponse([newCase, ...OPEN_CASES])));
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByText(/new or updated case/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Check failed")).not.toBeInTheDocument();
+    expect(screen.getByText(/^Checked /)).toHaveTextContent(checkedBefore ?? "");
+  });
+
+  it("clears pending changes and closes an open picker on browser Back to an inactive tab", async () => {
+    let latest = OPEN_CASES;
+    const { router } = renderCases("/cases", {
+      list: () => jsonResponse(listResponse(latest)),
+    });
+
+    await screen.findByRole("table", { name: "Cases: Open, Mine" });
+    await act(async () => {
+      await router.navigate("/cases?tab=closed");
+    });
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+    await screen.findByText("Brute force → success");
+
+    latest = [
+      caseSummary({
+        id: "case_400",
+        caseNumber: 400,
+        title: "New closed arrival",
+        lastActivityAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+      ...OPEN_CASES,
+    ];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    expect(await screen.findByText("1 new or updated case")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Last 24 hours" }));
+    expect(
+      screen.getByRole("group", { name: "Endpoints" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await screen.findByRole("table", { name: "Cases: Open, Mine" });
+
+    expect(
+      screen.queryByRole("group", { name: "Endpoints" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/new or updated case/),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("chart zoom reset", () => {
+  class MeasuringResizeObserver {
+    private readonly callback: ResizeObserverCallback;
+
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+    }
+
+    observe(target: Element) {
+      this.callback(
+        [
+          {
+            target,
+            contentRect: {
+              x: 0,
+              y: 0,
+              width: 320,
+              height: 200,
+              top: 0,
+              left: 0,
+              right: 320,
+              bottom: 200,
+              toJSON: () => ({}),
+            },
+          } as ResizeObserverEntry,
+        ],
+        this as unknown as ResizeObserver,
+      );
+    }
+
+    unobserve() {}
+    disconnect() {}
+  }
+
+  const sixBucketHistogram: CaseHistogram = {
+    interval: "1h",
+    buckets: [
+      "2026-11-09T08:00:00Z",
+      "2026-11-09T09:00:00Z",
+      "2026-11-09T10:00:00Z",
+      "2026-11-09T11:00:00Z",
+      "2026-11-09T12:00:00Z",
+      "2026-11-09T13:00:00Z",
+    ].map((start, index) => ({
+      start,
+      counts: { HIGH: index + 1, MEDIUM: 1, LOW: 1 },
+    })),
+  };
+
+  const boundingRect = {
+    x: 0,
+    y: 0,
+    width: 320,
+    height: 200,
+    top: 0,
+    left: 0,
+    right: 320,
+    bottom: 200,
+    toJSON: () => ({}),
+  };
+
+  async function flushFrame() {
+    await act(async () => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => resolve()),
+      );
+    });
+  }
+
+  function installChartStubs() {
+    vi.stubGlobal("ResizeObserver", MeasuringResizeObserver);
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      (callback: FrameRequestCallback) =>
+        window.setTimeout(() => callback(performance.now()), 0),
+    );
+    vi.stubGlobal("cancelAnimationFrame", (id: number) =>
+      window.clearTimeout(id),
+    );
+  }
+
+  async function dragAcrossBuckets(startX: number, endX: number) {
+    await waitFor(() => {
+      expect(document.querySelector(".recharts-wrapper")).not.toBeNull();
+    });
+    const wrapper = document.querySelector(".recharts-wrapper") as HTMLElement;
+    vi.spyOn(wrapper, "getBoundingClientRect").mockReturnValue(boundingRect);
+    fireEvent.mouseMove(wrapper, { clientX: startX, clientY: 100 });
+    await flushFrame();
+    fireEvent.mouseDown(wrapper, { clientX: startX, clientY: 100 });
+    fireEvent.mouseMove(wrapper, { clientX: endX, clientY: 100 });
+    await flushFrame();
+    fireEvent.mouseUp(wrapper, { clientX: endX, clientY: 100 });
+  }
+
+  it("restores the pre-zoom range after repeated drags", async () => {
+    installChartStubs();
+
+    const { router } = renderCases("/cases?tab=closed", {
+      histogram: () => jsonResponse(sixBucketHistogram),
+    });
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+
+    await dragAcrossBuckets(100, 253);
+    expect(
+      await screen.findByRole("button", { name: "Reset zoom" }),
+    ).toBeInTheDocument();
+    const firstZoom = new URLSearchParams(router.state.location.search);
+    expect(firstZoom.get("from")).toBe("2026-11-09T09:00:00Z");
+    expect(firstZoom.get("to")).toBe("2026-11-09T13:00:00Z");
+
+    await dragAcrossBuckets(157, 205);
+    await waitFor(() => {
+      const secondZoom = new URLSearchParams(router.state.location.search);
+      expect(secondZoom.get("from")).toBe("2026-11-09T10:00:00Z");
+      expect(secondZoom.get("to")).toBe("2026-11-09T12:00:00Z");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset zoom" }));
+    await waitFor(() => {
+      const restored = new URLSearchParams(router.state.location.search);
+      expect(restored.get("from")).toBeNull();
+      expect(restored.get("to")).toBeNull();
+    });
+    expect(
+      screen.queryByRole("button", { name: "Reset zoom" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears reset zoom on explicit field change, range change, or browser Back", async () => {
+    installChartStubs();
+
+    const { router } = renderCases("/cases?tab=closed", {
+      histogram: () => jsonResponse(sixBucketHistogram),
+    });
+    await screen.findByRole("table", { name: "Cases: Closed, Mine" });
+
+    await dragAcrossBuckets(100, 253);
+    expect(
+      await screen.findByRole("button", { name: "Reset zoom" }),
+    ).toBeInTheDocument();
+    await chooseOption(
+      screen.getByRole("combobox", { name: "Time field" }),
+      "Created",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Reset zoom" }),
+    ).not.toBeInTheDocument();
+
+    await dragAcrossBuckets(100, 253);
+    expect(
+      await screen.findByRole("button", { name: "Reset zoom" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Step forward" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Reset zoom" }),
+      ).not.toBeInTheDocument();
+    });
+
+    await dragAcrossBuckets(100, 253);
+    expect(
+      await screen.findByRole("button", { name: "Reset zoom" }),
+    ).toBeInTheDocument();
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Reset zoom" }),
+      ).not.toBeInTheDocument();
+    });
   });
 });
 

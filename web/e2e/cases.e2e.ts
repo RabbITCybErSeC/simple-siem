@@ -232,7 +232,7 @@ test("shows my open cases, counts, and the trend chart", async ({
   await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
   await expect(table).toBeVisible();
   await expect(
-    page.getByText("Open work ignores the time range."),
+    page.getByText("Open work shows all dates."),
   ).toBeVisible();
   await expect(page.locator(".recharts-wrapper")).toBeVisible();
 
@@ -398,9 +398,11 @@ test("changes tabs, scopes, and rows with the keyboard", async ({ page }) => {
 test("applies a time range from the picker with the keyboard", async ({
   page,
 }) => {
-  await openCases(page);
+  await signIn(page);
+  await page.goto("/cases?tab=all&scope=all");
+  await expect(page.getByRole("table", { name: "Cases: All, All" })).toBeVisible();
 
-  const trigger = page.getByRole("button", { name: "Last 24 hours" });
+  const trigger = page.getByRole("button", { name: "Quick time ranges" });
   await trigger.focus();
   await page.keyboard.press("Enter");
   await expect(
@@ -424,12 +426,121 @@ test("applies a time range from the picker with the keyboard", async ({
   ).toBeVisible();
 });
 
-test("drags across the chart to set an absolute range", async ({ page }) => {
+test("opens and dismisses the custom range editor with the keyboard", async ({
+  page,
+}) => {
+  await signIn(page);
+  await page.goto("/cases?tab=closed&scope=all");
+  await expect(
+    page.getByRole("table", { name: "Cases: Closed, All" }),
+  ).toBeVisible();
+  const trigger = page.getByRole("button", { name: "Last 24 hours" });
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+
+  await expect(page.getByRole("group", { name: "Endpoints" })).toBeVisible();
+  await expect(
+    page.getByRole("group", { name: "Start" }).getByRole("radio", {
+      name: "Absolute",
+    }),
+  ).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("group", { name: "Endpoints" })).toBeHidden();
+  await expect(trigger).toBeFocused();
+});
+
+test("fits the time menus in desktop, laptop, phone and split views", async ({
+  page,
+}) => {
+  const viewports = [
+    { width: 1280, height: 720 },
+    VIEWPORTS.desktop,
+    VIEWPORTS.phone,
+  ];
+  await signIn(page);
+
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+    await page.goto("/cases?tab=closed&scope=all");
+    await expect(
+      page.getByRole("table", { name: "Cases: Closed, All" }),
+    ).toBeVisible();
+    await expectNoSideScroll(page);
+
+    await page.getByRole("button", { name: "Quick time ranges" }).click();
+    const quick = page.getByRole("dialog");
+    await expect(quick).toBeVisible();
+    await expectInsideViewport(quick, viewport);
+    await expect(quick.getByRole("button", { name: "Apply" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(
+      page.getByRole("group", { name: "Quick select" }),
+    ).toBeHidden();
+
+    await page.getByRole("button", { name: "Last 24 hours" }).click();
+    const custom = page.getByRole("dialog");
+    await expect(custom).toBeVisible();
+    await expectInsideViewport(custom, viewport);
+    await expect(custom.getByRole("button", { name: "Apply" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expectNoSideScroll(page);
+  }
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/cases?tab=all&scope=all");
+  const table = page.getByRole("table", { name: "Cases: All, All" });
+  await expect(table.locator("tbody tr").first()).toBeVisible();
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+
+  await page.getByRole("button", { name: "Last 24 hours" }).click();
+  const customBesideCase = page.getByRole("dialog");
+  await expect(customBesideCase).toBeVisible();
+  await expectInsideViewport(customBesideCase, { width: 1280, height: 720 });
+  await expect(
+    customBesideCase.getByRole("button", { name: "Apply" }),
+  ).toBeVisible();
+  await expectNoSideScroll(page);
+});
+
+async function expectInsideViewport(
+  locator: Locator,
+  viewport: { width: number; height: number },
+): Promise<void> {
+  const box = await locator.boundingBox();
+  if (box === null) {
+    throw new Error("the popover has no bounding box");
+  }
+  expect(box.x, "the popover starts inside the viewport").toBeGreaterThanOrEqual(
+    -1,
+  );
+  expect(box.y, "the popover starts below the top edge").toBeGreaterThanOrEqual(
+    -1,
+  );
+  expect(
+    box.x + box.width,
+    "the popover ends inside the right edge",
+  ).toBeLessThanOrEqual(viewport.width + 1);
+  expect(
+    box.y + box.height,
+    "the popover ends inside the bottom edge",
+  ).toBeLessThanOrEqual(viewport.height + 1);
+}
+
+test("drags across the chart to set and reset an absolute range", async ({
+  page,
+}) => {
+  await signIn(page);
   const histogramResponse = page.waitForResponse(
     (response) =>
       new URL(response.url()).pathname === "/api/v1/cases/histogram",
   );
-  await openCases(page);
+  await page.goto("/cases?tab=all&scope=all");
+  await expect(
+    page.getByRole("table", { name: "Cases: All, All" }),
+  ).toBeVisible();
   const chart = page.locator(".recharts-wrapper");
   await expect(chart).toBeVisible();
 
@@ -465,41 +576,117 @@ test("drags across the chart to set an absolute range", async ({ page }) => {
   const y = chartBox.y + chartBox.height / 2;
   const tooltip = page.locator(".recharts-tooltip-wrapper");
 
-  async function bucketStartAt(x: number): Promise<string> {
+  async function bucketStartAt(
+    x: number,
+  ): Promise<{ start: string; label: string }> {
     await page.mouse.move(x, y);
     await expect(tooltip).toContainText(
-      /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/,
+      /[A-Z][a-z]{2} \d{1,2}, \d{4}, \d{2}:\d{2}:\d{2}/,
     );
     const text = (await tooltip.textContent()) ?? "";
-    const match = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/.exec(text);
+    const match =
+      /([A-Z][a-z]{2} \d{1,2}, \d{4}, \d{2}:\d{2}:\d{2}(?: UTC)?)/.exec(text);
     if (match === null) {
       throw new Error(`tooltip has no bucket start: ${text}`);
     }
-    return match[1];
+    const label = match[1];
+    const start = await page.evaluate((displayed) => {
+      const date = new Date(displayed);
+      if (Number.isNaN(date.getTime())) {
+        throw new Error(`the tooltip time did not parse: ${displayed}`);
+      }
+      return date.toISOString().replace(/\.\d{3}Z$/, "Z");
+    }, label);
+    return { start, label };
   }
 
   const firstBucket = await bucketStartAt(firstTick.x);
   const lastBucket = await bucketStartAt(lastTick.x);
   expect(
-    Date.parse(lastBucket),
+    Date.parse(lastBucket.start),
     `the ${lastTick.label} tick is after the ${firstTick.label} tick`,
-  ).toBeGreaterThan(Date.parse(firstBucket));
+  ).toBeGreaterThan(Date.parse(firstBucket.start));
 
   await page.mouse.move(firstTick.x, y);
   await page.mouse.down();
   await page.mouse.move(lastTick.x, y, { steps: 5 });
-  await expect(tooltip).toContainText(lastBucket);
+  await expect(tooltip).toContainText(lastBucket.label);
   await page.mouse.up();
 
   const expectedTo = toSecondIso(
-    new Date(Date.parse(lastBucket) + tickMilliseconds),
+    new Date(Date.parse(lastBucket.start) + tickMilliseconds),
   );
   await expect
     .poll(() => new URL(page.url()).searchParams.get("from"))
-    .toBe(firstBucket);
+    .toBe(firstBucket.start);
   await expect
     .poll(() => new URL(page.url()).searchParams.get("to"))
     .toBe(expectedTo);
+
+  const reset = page.getByRole("button", { name: "Reset zoom" });
+  await expect(reset).toBeVisible();
+  await reset.click();
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get("from"))
+    .toBeNull();
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get("to"))
+    .toBeNull();
+  await expect(reset).toBeHidden();
+});
+
+test("keeps visible rows selected while a slow manual check is running", async ({
+  page,
+}) => {
+  const table = await openCases(page);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const firstRow = table.locator("tbody tr").first();
+  const checkbox = firstRow.getByRole("checkbox", { name: /^Select case/ });
+  await checkbox.click();
+  await expect(
+    page.getByRole("toolbar", { name: "Selected cases" }),
+  ).toContainText("1 selected");
+  const rowCount = await table.locator("tbody tr").count();
+
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let delayed = false;
+  await page.route("**/api/v1/cases?*", async (route) => {
+    if (delayed || route.request().method() !== "GET") {
+      await route.fallback();
+      return;
+    }
+    delayed = true;
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  });
+
+  await page.getByRole("button", { name: "Refresh now" }).click();
+  await expect(page.getByText("Checking…")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Refresh now" }),
+  ).toHaveAttribute("aria-busy", "true");
+  await expect(table.locator("tbody tr")).toHaveCount(rowCount);
+  await expect(
+    page.getByRole("toolbar", { name: "Selected cases" }),
+  ).toContainText("1 selected");
+  await expect(page.locator(".recharts-wrapper")).toBeVisible();
+  const spin = await page
+    .getByRole("button", { name: "Refresh now" })
+    .locator("svg")
+    .evaluate((element) => getComputedStyle(element).animationName);
+  expect(spin, "reduced motion disables the spinner").toBe("none");
+
+  release?.();
+  await expect(page.getByText("Checking…")).toBeHidden();
+  await expect(page.getByText(/^Checked /)).toBeVisible();
+  await expect(page.getByRole("toolbar", { name: "Selected cases" })).toContainText(
+    "1 selected",
+  );
+  await page.unroute("**/api/v1/cases?*");
 });
 
 test("announces a new case without moving the visible rows", async ({
