@@ -14,16 +14,18 @@ import {
   UNIT_MILLISECONDS,
   type TimeUnit,
 } from "./timeRange";
-import type { TimeRange } from "./types";
-import type { CaseHistogram } from "./types";
+import type { CaseHistogram, TimeRange } from "./types";
 
 export interface TrendChartProps {
   histogram: CaseHistogram | undefined;
   timeZone: TimeZoneSetting;
   loading: boolean;
   error: boolean;
+  canZoom?: boolean;
+  timeWindowLabel?: string;
   onRetry: () => void;
   onZoom: (range: TimeRange) => void;
+  onReset?: () => void;
 }
 
 interface BucketSeries {
@@ -125,8 +127,11 @@ export function TrendChart({
   timeZone,
   loading,
   error,
+  canZoom = true,
+  timeWindowLabel,
   onRetry,
   onZoom,
+  onReset,
 }: TrendChartProps) {
   const [drag, setDrag] = useState<DragSelection | undefined>();
 
@@ -141,6 +146,10 @@ export function TrendChart({
   const hasCases = data.some(
     (bucket) => bucket.HIGH + bucket.MEDIUM + bucket.LOW > 0,
   );
+  const dragRange =
+    drag === undefined
+      ? undefined
+      : zoomRange(histogram, drag.startIndex, drag.endIndex);
 
   function bucketIndex(label: string | undefined): number | undefined {
     if (label === undefined) {
@@ -151,6 +160,9 @@ export function TrendChart({
   }
 
   function handleMouseDown(state: unknown) {
+    if (!canZoom) {
+      return;
+    }
     const index = bucketIndex(activeLabel(state));
     if (index !== undefined) {
       setDrag({ startIndex: index, endIndex: index });
@@ -158,7 +170,7 @@ export function TrendChart({
   }
 
   function handleMouseMove(state: unknown) {
-    if (drag === undefined) {
+    if (drag === undefined || !canZoom) {
       return;
     }
     const index = bucketIndex(activeLabel(state));
@@ -168,7 +180,7 @@ export function TrendChart({
   }
 
   function handleMouseUp(state: unknown) {
-    if (drag === undefined) {
+    if (drag === undefined || !canZoom) {
       return;
     }
     const index = bucketIndex(activeLabel(state)) ?? drag.endIndex;
@@ -193,28 +205,52 @@ export function TrendChart({
       aria-labelledby="trend-title"
       className="rounded-xl border bg-card px-4 py-3"
     >
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <span id="trend-title" className="text-sm font-medium">
           Cases over time by severity
         </span>
-        <div
-          aria-hidden="true"
-          data-slot="trend-legend"
-          className="ml-auto flex items-center gap-3 text-xs text-muted-foreground"
-        >
-          {severityOrder.map((severity) => (
-            <span key={severity} className="flex items-center gap-1.5">
-              <span
-                className={`size-2 rounded-[2px] ${SEVERITY_SWATCHES[severity]}`}
-              />
-              {chartConfig[severity].label}
-            </span>
-          ))}
+        {timeWindowLabel === undefined ? null : (
+          <span
+            data-slot="trend-window"
+            className="text-xs text-muted-foreground"
+          >
+            Chart window: {timeWindowLabel}
+          </span>
+        )}
+        <div className="ml-auto flex items-center gap-2">
+          {canZoom && onReset !== undefined && (
+            <Button type="button" variant="outline" size="xs" onClick={onReset}>
+              Reset zoom
+            </Button>
+          )}
+          <div
+            aria-hidden="true"
+            data-slot="trend-legend"
+            className="flex items-center gap-3 text-xs text-muted-foreground"
+          >
+            {severityOrder.map((severity) => (
+              <span key={severity} className="flex items-center gap-1.5">
+                <span
+                  className={`size-2 rounded-[2px] ${SEVERITY_SWATCHES[severity]}`}
+                />
+                {chartConfig[severity].label}
+              </span>
+            ))}
+          </div>
         </div>
       </div>
       <p className="sr-only">{TREND_HINT}</p>
+      {dragRange === undefined ? null : (
+        <p
+          aria-live="polite"
+          className="mt-1 text-xs text-muted-foreground tabular-nums"
+        >
+          {formatExact(dragRange.from, timeZone, "timestamp")} →{" "}
+          {formatExact(dragRange.to, timeZone, "timestamp")}
+        </p>
+      )}
 
-      {loading ? (
+      {loading && histogram === undefined ? (
         <div
           aria-busy="true"
           className="skeleton mt-2 h-24 rounded-lg sm:h-28"
@@ -259,7 +295,16 @@ export function TrendChart({
                   }
                 />
                 <YAxis hide />
-                <ChartTooltip content={<ChartTooltipContent />} />
+                <ChartTooltip
+                  cursor={{ fill: "var(--color-muted)", fillOpacity: 0.25 }}
+                  content={
+                    <ChartTooltipContent
+                      labelFormatter={(_, payload) =>
+                        tooltipStartLabel(payload, timeZone)
+                      }
+                    />
+                  }
+                />
                 <Bar
                   dataKey="HIGH"
                   stackId="severity"
@@ -278,9 +323,9 @@ export function TrendChart({
                   fill="var(--color-severity-low)"
                   isAnimationActive={false}
                 />
-                {selectedFrom !== undefined &&
-                  selectedTo !== undefined &&
-                  selectedFrom !== selectedTo && (
+                {dragRange !== undefined &&
+                  selectedFrom !== undefined &&
+                  selectedTo !== undefined && (
                     <ReferenceArea
                       x1={selectedFrom}
                       x2={selectedTo}
@@ -315,8 +360,38 @@ export function TrendChart({
           </table>
         </>
       )}
+
+      {error && histogram !== undefined && (
+        <div
+          role="alert"
+          className="mt-2 flex flex-wrap items-center gap-2 text-xs text-destructive"
+        >
+          <span>Could not refresh the trend.</span>
+          <Button type="button" variant="outline" size="xs" onClick={onRetry}>
+            Retry
+          </Button>
+        </div>
+      )}
     </section>
   );
+}
+
+function tooltipStartLabel(
+  payload: readonly { payload?: unknown }[] | undefined,
+  timeZone: TimeZoneSetting,
+): string {
+  const first = payload?.[0]?.payload;
+  if (
+    typeof first !== "object" ||
+    first === null ||
+    !("start" in first)
+  ) {
+    return "";
+  }
+  const start = (first as { start?: unknown }).start;
+  return typeof start === "string"
+    ? formatExact(start, timeZone, "timestamp")
+    : "";
 }
 
 function activeLabel(state: unknown): string | undefined {

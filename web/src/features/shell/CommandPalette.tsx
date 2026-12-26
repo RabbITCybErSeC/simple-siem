@@ -105,7 +105,7 @@ export function CommandPalette({
         </DialogHeader>
         <Command>
           <CommandInput placeholder="Type a command…" />
-          <CommandList className="max-h-80">
+          <CommandList className="max-h-[min(20rem,calc(80svh-4rem))]">
             <CommandEmpty>No results.</CommandEmpty>
             {GROUP_ORDER.map((group) => {
               const groupCommands = commands.filter(

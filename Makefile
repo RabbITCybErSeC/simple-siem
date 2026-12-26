@@ -44,6 +44,11 @@ ELASTICSEARCH_8_PORT ?= 9201
 # URL from them instead of duplicating the defaults.
 include $(POSTGRES_ENV_FILE)
 
+# Development-only admin account defaults (overridable via .env or Make vars).
+DEV_ADMIN_EMAIL ?= admin@simple-siem.local
+DEV_ADMIN_PASSWORD ?= simple_siem_dev
+DEV_ADMIN_DISPLAY_NAME ?= Dev Admin
+
 # Apple container has no name resolution on user networks, so PostgreSQL and
 # the API are published and reached through the gateway. Docker keeps using
 # container names.
@@ -113,7 +118,7 @@ RUN = $(COMMON_RUN) -v $(CURDIR):/src -w /src -v $(GO_MOD_CACHE_VOLUME):/go/pkg/
 PNPM_ENV = --env PNPM_CONFIG_STORE_DIR=/pnpm-store --env PNPM_CONFIG_PACKAGE_IMPORT_METHOD=copy
 WEB_RUN = $(COMMON_RUN) -v $(CURDIR):/src -w /src/web -v $(PNPM_STORE_VOLUME):/pnpm-store -v $(NODE_MODULES_VOLUME):/src/web/node_modules $(PNPM_ENV)
 
-.PHONY: toolchain network postgres test lint build e2e e2e-image run dev db-shell image debug down clean pnpm shadcn-mcp es es8 test-es test-es-run test-es8 seed-auth-logs volume
+.PHONY: toolchain network postgres test lint build e2e e2e-image run dev dev-seed-admin db-shell image debug down clean pnpm shadcn-mcp es es8 test-es test-es-run test-es8 seed-auth-logs volume
 
 # The stamp alone misses an image deleted outside make, so check the image first.
 toolchain:
@@ -286,7 +291,10 @@ pnpm: network toolchain web/node_modules
 shadcn-mcp: network toolchain web/node_modules
 	@$(WEB_RUN) -i $(TOOLCHAIN_IMAGE) pnpm --silent dlx shadcn@$(SHADCN_VERSION) mcp
 
-dev: postgres toolchain web/node_modules
+dev-seed-admin: postgres toolchain
+	$(RUN) --env DEV_ADMIN_EMAIL="$(DEV_ADMIN_EMAIL)" --env DEV_ADMIN_PASSWORD="$(DEV_ADMIN_PASSWORD)" --env DEV_ADMIN_DISPLAY_NAME="$(DEV_ADMIN_DISPLAY_NAME)" --env WEB_PORT="$(WEB_PORT)" $(TOOLCHAIN_IMAGE) go run ./cmd/seed-dev
+
+dev: postgres toolchain dev-seed-admin web/node_modules
 	@$(CONTAINER) rm -f $(WEB_CONTAINER) $(DEV_CONTAINER) >/dev/null 2>&1 || true
 	$(COMMON_RUN) -d --name $(WEB_CONTAINER) -v $(CURDIR):/src -w /src/web -v $(DEV_NODE_MODULES_VOLUME):/src/web/node_modules -v $(DEV_PNPM_STORE_VOLUME):/pnpm-store $(PNPM_ENV) -p 127.0.0.1:$(WEB_PORT):$(WEB_PORT) --env API_HOST=$(API_HOST) --env API_PORT=$(API_PORT) --env WEB_PORT=$(WEB_PORT) $(TOOLCHAIN_IMAGE) sh -c 'pnpm install --frozen-lockfile && pnpm dev'
 	$(COMMON_RUN) -v $(CURDIR):/src -w /src -v $(DEV_GO_MOD_CACHE_VOLUME):/go/pkg/mod -v $(DEV_GO_BUILD_CACHE_VOLUME):/root/.cache/go-build $(API_PUBLISH) --name $(DEV_CONTAINER) $(TOOLCHAIN_IMAGE) air -c .air.toml

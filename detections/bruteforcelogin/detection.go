@@ -33,6 +33,13 @@ var Registration = detection.Registration{Manifest: manifest, Logic: Detection{}
 // Detection holds the logic of the example detection.
 type Detection struct{}
 
+// attemptKey groups logons by target account, target host, and origin IP.
+type attemptKey struct {
+	userID      string
+	hostname    string
+	principalIP string
+}
+
 // attempts accumulates the failures of one account, host, and origin until a
 // success consumes them. Only the latest maxEvidence-1 failures are kept as
 // evidence: the count supplies the summary, so an arbitrarily long burst costs
@@ -69,7 +76,7 @@ func (current *attempts) evidenceOf(success dataset.Record) []detection.Evidence
 // followed by an ALLOW logon from the same origin. Any other action is
 // neither a failure nor a success.
 func (Detection) Evaluate(ctx context.Context, window detection.Window) ([]detection.Proposal, error) {
-	attemptsByKey := map[string]*attempts{}
+	attemptsByKey := map[attemptKey]*attempts{}
 	var proposals []detection.Proposal
 
 	for record, err := range window.Events(ctx, "auth_events") {
@@ -77,7 +84,11 @@ func (Detection) Evaluate(ctx context.Context, window detection.Window) ([]detec
 			return nil, err
 		}
 		event := record.Event
-		key := event.Target.User.UserID + "|" + event.Target.Hostname + "|" + firstIP(event.Principal)
+		key := attemptKey{
+			userID:      event.Target.User.UserID,
+			hostname:    event.Target.Hostname,
+			principalIP: firstIP(event.Principal),
+		}
 		current := attemptsByKey[key]
 		if current == nil {
 			current = &attempts{}

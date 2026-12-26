@@ -36,9 +36,10 @@ cd simple-siem
 make dev
 ```
 
-`make dev` starts PostgreSQL, the API, and the Vite dev server. It runs in the
-foreground, and the first run builds the toolchain image, so give it a few
-minutes. Wait until the server answers:
+`make dev` starts PostgreSQL, seeds or verifies the development admin account,
+and starts the API and Vite dev server. It runs in the foreground, and the
+first run builds the toolchain image, so give it a few minutes. Wait until the
+server answers:
 
 ```bash
 curl http://127.0.0.1:5173/healthz
@@ -46,9 +47,15 @@ curl http://127.0.0.1:5173/healthz
 
 It prints `{"status":"ok"}`.
 
-In a second terminal, create the first admin. The password is read from the
-first line of a file, so type it once to a git-ignored path, create the admin,
-then delete the file:
+Open <http://127.0.0.1:5173> and sign in with the development admin account
+(`admin@simple-siem.local` / `simple_siem_dev`, printed by `make dev`). To use
+different development credentials, copy `.env.example` to `.env` and override
+`DEV_ADMIN_EMAIL`, `DEV_ADMIN_PASSWORD` (12 to 128 characters), and
+`DEV_ADMIN_DISPLAY_NAME`.
+
+To create a custom or production admin account manually, read the password from
+the first line of a file (for example, to a git-ignored path, then delete the
+file):
 
 ```bash
 cd simple-siem
@@ -61,8 +68,6 @@ rm -f .make/admin-password
 Replace `<your-email>` with your own email address. At the `Password:` prompt,
 type a password of 12 to 128 characters and press Enter (nothing is shown while
 you type). The command prints `created admin <id>`.
-
-Open <http://127.0.0.1:5173> and sign in with that email address and password.
 
 ## Development
 

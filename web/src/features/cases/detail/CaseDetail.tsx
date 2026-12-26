@@ -1,4 +1,5 @@
 import {
+  LinkIcon,
   Maximize2Icon,
   Minimize2Icon,
   TriangleAlertIcon,
@@ -11,7 +12,6 @@ import { useCurrentUser } from "../../auth/session";
 import { Badge } from "../../../components/ui/badge";
 import { Button } from "../../../components/ui/button";
 import { Input } from "../../../components/ui/input";
-import { Separator } from "../../../components/ui/separator";
 import {
   Tabs,
   TabsContent,
@@ -24,6 +24,7 @@ import type {
   TimeZoneSetting,
 } from "../../shell/types";
 import { setCaseCommands } from "../../shell/commands";
+import { hasOpenOverlay } from "../../shell/shortcuts";
 import { SEVERITY_STYLES } from "../CaseTable";
 import type {
   CaseDetailLayout,
@@ -113,7 +114,7 @@ export function CaseDetail({
 }: CaseDetailProps) {
   const detailQuery = useCaseDetail(caseNumber);
   const detail = detailQuery.data;
-  const { data: me } = useCurrentUser();
+  const { data: currentUser } = useCurrentUser();
   const {
     mutate: assignCaseMutation,
     isPending: assignPending,
@@ -212,14 +213,15 @@ export function CaseDetail({
     [assignCaseMutation, caseNumber, detail],
   );
 
-  const assignedToMe = me !== undefined && detail?.assignee?.id === me.id;
+  const assignedToMe =
+    currentUser !== undefined && detail?.assignee?.id === currentUser.id;
 
   const assignCase = useCallback(() => {
-    if (me === undefined) {
+    if (currentUser === undefined) {
       return;
     }
-    assign(assignedToMe ? null : me.id);
-  }, [assign, assignedToMe, me]);
+    assign(assignedToMe ? null : currentUser.id);
+  }, [assign, assignedToMe, currentUser]);
 
   const canStartWork = assignedToMe && detail?.status === "OPEN";
 
@@ -248,13 +250,12 @@ export function CaseDetail({
     copyLink,
     detail,
     layout,
-    me,
     onClose,
     onLayoutChange,
   ]);
 
   function handleKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
-    if (event.key !== "Escape" || overlayOpen()) {
+    if (event.key !== "Escape" || hasOpenOverlay()) {
       return;
     }
     event.preventDefault();
@@ -272,58 +273,37 @@ export function CaseDetail({
       onKeyDown={handleKeyDown}
       className="min-w-0"
     >
-      <div className="space-y-3 border-b pb-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+      <div
+        data-case-header
+        className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background pb-3"
+      >
+        <div className="flex items-start gap-2">
           <h2
             ref={headingRef}
             tabIndex={-1}
-            className="min-w-0 text-lg font-semibold tracking-tight outline-none"
+            title={detail?.title}
+            className="min-w-0 flex-1 truncate text-lg leading-8 font-semibold tracking-tight outline-none"
           >
             #{caseNumber}
             {detail === undefined ? "" : ` ${detail.title}`}
           </h2>
-          <div className="flex flex-wrap items-center gap-2">
-            {detail === undefined || detail.status === "CLOSED" ? null : (
-              <>
-                {me !== undefined && canStartWork ? (
-                  <Button
-                    type="button"
-                    disabled={assignPending}
-                    onClick={() => assign(me.id)}
-                  >
-                    Start work
-                  </Button>
-                ) : null}
-                <Button
-                  type="button"
-                  variant={canStartWork ? "outline" : undefined}
-                  disabled={assignPending || me === undefined}
-                  onClick={assignCase}
-                >
-                  {assignedToMe ? "Unassign" : "Assign to me"}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => setCloseOpen(true)}
-                >
-                  Close case
-                </Button>
-              </>
-            )}
+          <div className="flex shrink-0 items-center">
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
+              size="icon"
+              aria-label="Copy link"
+              title="Copy link"
               onClick={() => void copyLink()}
             >
-              Copy link
+              <LinkIcon aria-hidden="true" />
             </Button>
-            <Separator orientation="vertical" className="h-5" />
             <Button
               type="button"
               variant="ghost"
               size="icon"
               aria-label="Toggle full page"
+              title={layout === "full" ? "Show the queue" : "Full page"}
               aria-pressed={layout === "full"}
               onClick={() =>
                 onLayoutChange(layout === "full" ? "split" : "full")
@@ -340,6 +320,7 @@ export function CaseDetail({
               variant="ghost"
               size="icon"
               aria-label="Close case detail"
+              title="Close (Esc)"
               onClick={onClose}
             >
               <XIcon aria-hidden="true" />
@@ -347,15 +328,47 @@ export function CaseDetail({
           </div>
         </div>
         {detail === undefined ? null : (
-          <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-            <Badge className={SEVERITY_STYLES[detail.severity].className}>
-              {SEVERITY_STYLES[detail.severity].label}
-            </Badge>
-            <Badge variant="outline" className="rounded-md">
-              {STATUS_LABELS[detail.status]}
-            </Badge>
-            <span aria-hidden="true">·</span>
-            <span>{detail.assignee?.displayName ?? "Unassigned"}</span>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted-foreground">
+              <Badge className={SEVERITY_STYLES[detail.severity].className}>
+                {SEVERITY_STYLES[detail.severity].label}
+              </Badge>
+              <Badge variant="outline" className="rounded-md">
+                {STATUS_LABELS[detail.status]}
+              </Badge>
+              <span aria-hidden="true">·</span>
+              <span className="min-w-0 truncate">
+                {detail.assignee?.displayName ?? "Unassigned"}
+              </span>
+            </div>
+            {detail.status === "CLOSED" ? null : (
+              <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                {currentUser !== undefined && canStartWork ? (
+                  <Button
+                    type="button"
+                    disabled={assignPending}
+                    onClick={() => assign(currentUser.id)}
+                  >
+                    Start work
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  variant={canStartWork ? "outline" : undefined}
+                  disabled={assignPending || currentUser === undefined}
+                  onClick={assignCase}
+                >
+                  {assignedToMe ? "Unassign" : "Assign to me"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setCloseOpen(true)}
+                >
+                  Close case
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -431,14 +444,16 @@ export function CaseDetail({
           onValueChange={(value) => onViewChange(value as CaseDetailView)}
           className="mt-4"
         >
-          <TabsList aria-label="Case sections">
-            <TabsTrigger value="overview">Overview</TabsTrigger>
-            <TabsTrigger value="alerts">
-              {`Alerts ${detail.alertCount}`}
-            </TabsTrigger>
-            <TabsTrigger value="timeline">Timeline</TabsTrigger>
-            <TabsTrigger value="activity">Activity</TabsTrigger>
-          </TabsList>
+          <div className="max-w-full overflow-x-auto">
+            <TabsList aria-label="Case sections">
+              <TabsTrigger value="overview">Overview</TabsTrigger>
+              <TabsTrigger value="alerts">
+                {`Alerts ${detail.alertCount}`}
+              </TabsTrigger>
+              <TabsTrigger value="timeline">Timeline</TabsTrigger>
+              <TabsTrigger value="activity">Activity</TabsTrigger>
+            </TabsList>
+          </div>
           <TabsContent value="overview">
             <Overview
               detail={detail}
@@ -498,12 +513,4 @@ function describeDetailFailure(
     }
   }
   return { message: "Something went wrong. Try again.", retry: true };
-}
-
-function overlayOpen(): boolean {
-  return (
-    document.querySelector(
-      '[role="dialog"], [data-radix-popper-content-wrapper]',
-    ) !== null
-  );
 }

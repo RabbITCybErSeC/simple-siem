@@ -8,9 +8,11 @@ import {
 } from "react";
 import type {
   KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
   ReactNode,
 } from "react";
 import { InboxIcon, TriangleAlertIcon } from "lucide-react";
+import { Link } from "react-router";
 import { ApiError } from "../../api/client";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
@@ -26,20 +28,25 @@ import {
 } from "../../components/ui/table";
 import type { TimeZoneSetting } from "../shell/types";
 import { EmptyState } from "../shell/EmptyState";
+import { hasOpenDialog, isTextEntryTarget } from "../shell/shortcuts";
 import { cn } from "@/lib/utils";
 import { formatExact, relativeTime } from "./timeRange";
 import type {
   CaseOutcome,
+  CaseQueueState,
   CaseScope,
   CaseSeverity,
   CaseSummary,
   CaseTab,
+  CaseTableHandle,
 } from "./types";
+import { caseDetailPath, defaultCaseDetailState } from "./urlState";
 
 export interface CaseTableProps {
   cases: CaseSummary[];
-  tab: CaseTab;
-  scope: CaseScope;
+  queueState: CaseQueueState;
+  /** The case open in the detail pane; its row is marked as current. */
+  openCaseNumber?: number;
   timeZone: TimeZoneSetting;
   loading: boolean;
   error: Error | null;
@@ -55,9 +62,27 @@ export interface CaseTableProps {
   onClose?: (item: CaseSummary) => void;
 }
 
-export interface CaseTableHandle {
-  /** Focus a row by case id; used when the detail closes back to the list. */
-  focusCase: (caseId: string) => void;
+interface StateRowProps {
+  children: ReactNode;
+}
+
+interface CaseRowProps {
+  item: CaseSummary;
+  queueState: CaseQueueState;
+  timeZone: TimeZoneSetting;
+  now: Date;
+  active: boolean;
+  isOpen: boolean;
+  selected: boolean;
+  onFocus: () => void;
+  onSelect: (item: CaseSummary, selected: boolean) => void;
+  onOpen: ((item: CaseSummary) => void) | undefined;
+}
+
+interface TimeCellProps {
+  value: string;
+  timeZone: TimeZoneSetting;
+  now: Date;
 }
 
 export interface SeverityStyle {
@@ -108,8 +133,8 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
   function CaseTable(
     {
       cases,
-      tab,
-      scope,
+      queueState,
+      openCaseNumber,
       timeZone,
       loading,
       error,
@@ -126,6 +151,7 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
     },
     ref,
   ) {
+    const { tab, scope } = queueState;
     const now = useMinuteNow();
     const containerRef = useRef<HTMLDivElement>(null);
     const [activeId, setActiveId] = useState<string | undefined>(undefined);
@@ -168,7 +194,7 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
       if (
         cases.length === 0 ||
         isTextEntryTarget(event.target) ||
-        dialogOpen() ||
+        hasOpenDialog() ||
         event.metaKey ||
         event.ctrlKey ||
         event.altKey
@@ -237,11 +263,11 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
       <div
         ref={containerRef}
         data-slot="case-table-frame"
-        className="overflow-hidden rounded-xl border"
+        className="@container/table overflow-hidden rounded-xl border"
       >
         <Table
           aria-busy={loading}
-          className="[&_td]:px-3 [&_th]:h-9 [&_th]:px-3"
+          className="[&_td]:px-2 [&_th]:h-9 [&_th]:px-2 @[40rem]/table:[&_td]:px-3 @[40rem]/table:[&_th]:px-3"
         >
           <TableCaption className="sr-only">
             {caption(tab, scope)}
@@ -268,16 +294,16 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
               <TableHead className="w-px text-muted-foreground">
                 Number
               </TableHead>
-              <TableHead className="w-full max-w-0 min-w-40 truncate text-muted-foreground">
+              <TableHead className="w-full max-w-0 min-w-16 truncate text-muted-foreground @[40rem]/table:min-w-40">
                 Title
               </TableHead>
               <TableHead className="w-px text-muted-foreground">
                 Severity
               </TableHead>
-              <TableHead className="w-px text-muted-foreground">
+              <TableHead className="w-px text-muted-foreground @max-[40rem]/table:hidden">
                 Assignee
               </TableHead>
-              <TableHead className="w-px text-right text-muted-foreground">
+              <TableHead className="w-px text-right text-muted-foreground @max-[40rem]/table:hidden">
                 Last event
               </TableHead>
               <TableHead className="w-px text-right text-muted-foreground">
@@ -325,9 +351,11 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
                 <CaseRow
                   key={item.id}
                   item={item}
+                  queueState={queueState}
                   timeZone={timeZone}
                   now={now}
                   active={index === currentIndex}
+                  isOpen={item.caseNumber === openCaseNumber}
                   selected={selectedIds.has(item.id)}
                   onFocus={() => setActiveId(item.id)}
                   onSelect={onSelectCase}
@@ -354,36 +382,23 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
   },
 );
 
-interface StateRowProps {
-  children: ReactNode;
-}
-
 function StateRow({ children }: StateRowProps) {
   return (
     <TableRow>
-      <TableCell colSpan={7} className="p-0">
+      <TableCell colSpan={7} className="p-0 whitespace-normal">
         {children}
       </TableCell>
     </TableRow>
   );
 }
 
-interface CaseRowProps {
-  item: CaseSummary;
-  timeZone: TimeZoneSetting;
-  now: Date;
-  active: boolean;
-  selected: boolean;
-  onFocus: () => void;
-  onSelect: (item: CaseSummary, selected: boolean) => void;
-  onOpen: ((item: CaseSummary) => void) | undefined;
-}
-
 function CaseRow({
   item,
+  queueState,
   timeZone,
   now,
   active,
+  isOpen,
   selected,
   onFocus,
   onSelect,
@@ -395,10 +410,33 @@ function CaseRow({
     <TableRow
       data-case-id={item.id}
       tabIndex={active ? 0 : -1}
+      aria-current={isOpen ? "true" : undefined}
       onFocus={onFocus}
-      className="h-9 focus:bg-muted focus:ring-2 focus:ring-ring focus:ring-inset"
+      onClick={
+        onOpen === undefined
+          ? undefined
+          : (event) => {
+              // The checkbox selects and the title link opens on its own; a
+              // modified click, a drag that selects text, or a click bubbling
+              // from a portal is not a request to open.
+              if (
+                isModifiedClick(event) ||
+                !(event.target instanceof Element) ||
+                !event.currentTarget.contains(event.target) ||
+                event.target.closest("a, button, [data-select-cell]") !== null ||
+                (window.getSelection()?.toString() ?? "") !== ""
+              ) {
+                return;
+              }
+              onOpen(item);
+            }
+      }
+      className={cn(
+        "h-9 focus:bg-muted focus:ring-2 focus:ring-ring focus:ring-inset aria-[current=true]:bg-muted/60 aria-[current=true]:shadow-[inset_3px_0_0_var(--color-primary)]",
+        onOpen !== undefined && "cursor-pointer",
+      )}
     >
-      <TableCell className="w-10">
+      <TableCell data-select-cell className="w-10">
         <Checkbox
           aria-label={`Select case #${item.caseNumber}`}
           checked={selected}
@@ -408,23 +446,34 @@ function CaseRow({
       <TableCell className="w-px font-mono text-[13px]">
         #{item.caseNumber}
       </TableCell>
-      <TableCell
-        className={cn(
-          "w-full max-w-0 min-w-40 truncate font-medium",
-          onOpen !== undefined &&
-            "cursor-pointer underline-offset-4 hover:underline",
+      <TableCell className="w-full max-w-0 min-w-16 truncate font-medium @[40rem]/table:min-w-40">
+        {onOpen === undefined ? (
+          item.title
+        ) : (
+          // The row is the single tab stop; Enter on it opens the case.
+          <Link
+            to={caseDetailPath(item.caseNumber, queueState, defaultCaseDetailState)}
+            tabIndex={-1}
+            className="text-inherit no-underline underline-offset-4 hover:underline"
+            onClick={(event) => {
+              if (isModifiedClick(event)) {
+                return;
+              }
+              event.preventDefault();
+              onOpen(item);
+            }}
+          >
+            {item.title}
+          </Link>
         )}
-        onClick={onOpen === undefined ? undefined : () => onOpen(item)}
-      >
-        {item.title}
       </TableCell>
       <TableCell className="w-px">
         <Badge className={severity.className}>{severity.label}</Badge>
       </TableCell>
-      <TableCell className="w-px">
+      <TableCell className="w-px @max-[40rem]/table:hidden">
         {item.assignee?.displayName ?? "Unassigned"}
       </TableCell>
-      <TableCell className="w-px text-right tabular-nums">
+      <TableCell className="w-px text-right tabular-nums @max-[40rem]/table:hidden">
         <TimeCell value={item.lastEventAt} timeZone={timeZone} now={now} />
       </TableCell>
       <TableCell className="w-px text-right tabular-nums">
@@ -438,10 +487,15 @@ function CaseRow({
   );
 }
 
-interface TimeCellProps {
-  value: string;
-  timeZone: TimeZoneSetting;
-  now: Date;
+/** Ctrl, Cmd, Shift, Alt, or a non-primary button: the browser opens the link. */
+function isModifiedClick(event: ReactMouseEvent): boolean {
+  return (
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  );
 }
 
 export function TimeCell({ value, timeZone, now }: TimeCellProps) {
@@ -466,20 +520,20 @@ function SkeletonRows() {
           <TableCell className="w-px">
             <div className="skeleton h-4 w-9" />
           </TableCell>
-          <TableCell className="w-full max-w-0 min-w-40">
+          <TableCell className="w-full max-w-0 min-w-16 @[40rem]/table:min-w-40">
             <div className="skeleton h-4 w-3/5" />
           </TableCell>
           <TableCell className="w-px">
             <div className="skeleton h-5 w-14" />
           </TableCell>
-          <TableCell className="w-px">
+          <TableCell className="w-px @max-[40rem]/table:hidden">
             <div className="skeleton h-4 w-20" />
           </TableCell>
-          <TableCell className="w-px">
-            <div className="skeleton h-4 w-12" />
+          <TableCell className="w-px @max-[40rem]/table:hidden">
+            <div className="skeleton ml-auto h-4 w-12" />
           </TableCell>
           <TableCell className="w-px">
-            <div className="skeleton h-4 w-12" />
+            <div className="skeleton ml-auto h-4 w-12" />
           </TableCell>
         </TableRow>
       ))}
@@ -527,23 +581,6 @@ function emptyMessage(tab: CaseTab, scope: CaseScope): string {
 
 function outcomeLabel(outcome: CaseOutcome | null): string {
   return outcome === null ? "—" : OUTCOME_LABELS[outcome];
-}
-
-export function isTextEntryTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
-    return false;
-  }
-  const tagName = target.tagName.toLowerCase();
-  return (
-    tagName === "input" ||
-    tagName === "textarea" ||
-    tagName === "select" ||
-    target.isContentEditable
-  );
-}
-
-function dialogOpen(): boolean {
-  return document.querySelector('[role="dialog"]') !== null;
 }
 
 function caseErrorMessage(error: Error): string {

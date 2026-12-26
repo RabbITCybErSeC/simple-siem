@@ -142,20 +142,20 @@ export function AppShell() {
   };
 
   return (
-    <div className="min-h-svh bg-background text-foreground">
+    <div className="h-svh overflow-hidden bg-background text-foreground">
       <a
         href="#main"
         className="sr-only focus:not-sr-only focus:absolute focus:top-4 focus:left-4 focus:z-50 focus:rounded-lg focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:ring-2 focus:ring-ring"
       >
         Skip to content
       </a>
-      <div className="flex min-h-svh">
+      <div className="flex h-full">
         <nav
           aria-label="Main"
           className={
             collapsed
-              ? "flex w-14 shrink-0 flex-col border-r border-border bg-sidebar"
-              : "flex w-56 max-md:w-14 shrink-0 flex-col border-r border-border bg-sidebar"
+              ? "flex w-14 shrink-0 flex-col overflow-y-auto border-r border-border bg-sidebar"
+              : "flex w-56 max-md:w-14 shrink-0 flex-col overflow-y-auto border-r border-border bg-sidebar"
           }
         >
           <div className="flex h-14 items-center justify-between gap-2 px-3">
@@ -211,7 +211,7 @@ export function AppShell() {
           </ul>
         </nav>
         <div className="flex min-w-0 flex-1 flex-col">
-          <header className="flex h-14 items-center gap-2 border-b border-border px-3 sm:gap-4 sm:px-4">
+          <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-3 sm:gap-4 sm:px-4">
             <Button
               type="button"
               variant="outline"
@@ -299,7 +299,7 @@ export function AppShell() {
             id="main"
             ref={mainRef}
             tabIndex={-1}
-            className="flex-1 p-4 outline-none sm:p-6"
+            className="min-h-0 flex-1 overflow-y-auto p-4 outline-none sm:p-6"
           >
             <Outlet />
           </main>
@@ -324,7 +324,7 @@ export function NotFoundPage() {
       <title>Page not found · Simple SIEM</title>
       <h1
         tabIndex={-1}
-        className="text-2xl font-semibold tracking-tight outline-none"
+        className="text-xl leading-8 font-semibold tracking-tight outline-none"
       >
         Page not found
       </h1>

@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,13 +16,13 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/pipeline"
 )
 
-// Retry delays after the 1st, 2nd, and 3rd real failure, so a transient outage
-// is not skipped after 45 seconds. The replica-lock release is bounded so a
-// wedged database socket cannot hang process exit.
+// Retry delays after the 1st and 2nd real failure, so a transient outage is
+// not skipped after 45 seconds. The 3rd failure hits maxFailedAttempts and is
+// skipped on the next tick. The replica-lock release is bounded so a wedged
+// database socket cannot hang process exit.
 const (
 	firstRetryDelay  = time.Minute
 	secondRetryDelay = 5 * time.Minute
-	thirdRetryDelay  = 15 * time.Minute
 
 	replicaLockReleaseTimeout = 5 * time.Second
 )
@@ -253,25 +254,24 @@ func (loop *Loop) detectionDue(manifest config.DetectionManifest, progress detec
 }
 
 // inRetryBackoff reports whether the newest failure of the pending window is
-// still inside the wait before the next attempt.
+// still inside the wait before the next attempt. Once a window has reached
+// maxFailedAttempts there is no further attempt, so it is due to be skipped.
 func inRetryBackoff(progress detection.Progress, now time.Time) bool {
-	if progress.Failures == 0 {
+	if progress.Failures <= 0 || progress.Failures >= maxFailedAttempts {
 		return false
 	}
 	return now.Before(progress.LastFailedAt.Add(retryBackoff(progress.Failures)))
 }
 
-// retryBackoff is the wait after the given number of real failed attempts.
+// retryBackoff is the wait after the 1st and 2nd real failed attempts.
 func retryBackoff(failures int) time.Duration {
-	switch {
-	case failures <= 0:
-		return 0
-	case failures == 1:
+	switch failures {
+	case 1:
 		return firstRetryDelay
-	case failures == 2:
+	case 2:
 		return secondRetryDelay
 	default:
-		return thirdRetryDelay
+		return 0
 	}
 }
 
@@ -530,6 +530,9 @@ func (loop *Loop) releaseReplicaLock() {
 		"SELECT pg_advisory_unlock(hashtextextended($1, 0))", replicaLockKey)
 	if err != nil {
 		loop.logger().Warn("release the scheduler replica lock", "error", err)
+		// Drop the physical connection rather than returning a still-locked
+		// session to the pool.
+		_ = loop.lockConnection.Raw(func(any) error { return driver.ErrBadConn })
 	}
 	_ = loop.lockConnection.Close()
 	loop.lockConnection = nil

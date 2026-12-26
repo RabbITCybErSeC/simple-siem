@@ -1636,6 +1636,25 @@ func TestServeHTTPShutsDownServicesWhenListenFails(t *testing.T) {
 	}
 }
 
+func TestStartAuthRowPurgeStopsOnShutdown(t *testing.T) {
+	db, _ := newAdminTestDatabase(t)
+	settings := config.Config{
+		SessionIdleTimeout:      time.Hour,
+		SessionAbsoluteLifetime: 24 * time.Hour,
+	}
+	authService, err := newAuthService(context.Background(), db, settings, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("newAuthService: %v", err)
+	}
+
+	service := startAuthRowPurge(context.Background(), authService, slog.New(slog.DiscardHandler))
+	shutdownContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := service.shutdown(shutdownContext); err != nil {
+		t.Fatalf("auth row purge shutdown: %v", err)
+	}
+}
+
 func TestAdminCreateFromStdin(t *testing.T) {
 	database, getenv := newAdminTestDatabase(t)
 

@@ -23,13 +23,14 @@ import (
 )
 
 const (
-	failureWindowDuration = 15 * time.Minute
-	emailFailureLimit     = 10
-	addressFailureLimit   = 30
-	maxLoginPasswordRunes = 128
-	maxUserAgentBytes     = 512
-	maxDisplayNameRunes   = 200
-	maxListedSessions     = 100
+	failureWindowDuration   = 15 * time.Minute
+	emailFailureLimit       = 10
+	addressFailureLimit     = 30
+	maxLoginPasswordRunes   = 128
+	maxUserAgentBytes       = 512
+	maxDisplayNameRunes     = 200
+	maxListedSessions       = 100
+	failedLoginAuditTimeout = 5 * time.Second
 )
 
 type failureWindow struct {
@@ -894,23 +895,36 @@ func (provider *LocalProvider) verifyReloadedIdentity(ctx context.Context, ident
 	return reloaded.Version, nil
 }
 
+// recordFailedLogin writes the failed-login audit row and always returns the
+// credential error. The audit must survive a canceled request, and its failure
+// must not turn a credential failure into an infrastructure error that discards
+// the attempt row.
 func (service *Service) recordFailedLogin(ctx context.Context, email string, client ClientInfo, reason string) error {
+	auditContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedLoginAuditTimeout)
+	defer cancel()
+
 	targetID := "unknown"
 	if email != "" {
 		var user User
-		err := service.database.WithContext(ctx).Select("id").Where("email = ?", email).First(&user).Error
+		err := service.database.WithContext(auditContext).Select("id").Where("email = ?", email).First(&user).Error
 		if err == nil {
 			targetID = user.ID
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("find failed login target: %w", err)
+			service.logger.Error("find failed login target",
+				"request_id", client.RequestID,
+				"error", err,
+			)
 		}
 	}
 
-	err := service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := service.database.WithContext(auditContext).Transaction(func(tx *gorm.DB) error {
 		return recordFailedLoginEvent(tx, targetID, client, reason)
 	})
 	if err != nil {
-		return fmt.Errorf("record failed login: %w", err)
+		service.logger.Error("record failed login",
+			"request_id", client.RequestID,
+			"error", err,
+		)
 	}
 	return ErrInvalidCredentials
 }
@@ -957,21 +971,21 @@ func (service *Service) startSession(ctx context.Context, user User, identity Ex
 		}
 		user = lockedUser
 
-		var lockedIdentity struct {
+		var identityRow struct {
 			Version *int `gorm:"column:version"`
 		}
 		err = tx.Raw(
 			"SELECT version FROM user_identities WHERE provider = ? AND subject = ? FOR UPDATE",
 			identity.Provider, identity.Subject,
-		).Scan(&lockedIdentity).Error
+		).Scan(&identityRow).Error
 		if err != nil {
 			return fmt.Errorf("lock login identity: %w", err)
 		}
-		if lockedIdentity.Version == nil {
+		if identityRow.Version == nil {
 			credentialRejected = true
 			return recordFailedLoginEvent(tx, user.ID, client, "identity_missing")
 		}
-		if *lockedIdentity.Version != identity.CredentialVersion {
+		if *identityRow.Version != identity.CredentialVersion {
 			credentialRejected = true
 			return recordFailedLoginEvent(tx, user.ID, client, "credential_changed")
 		}

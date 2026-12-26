@@ -14,6 +14,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
+	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
@@ -339,7 +340,7 @@ func newVolumeFilter(t *testing.T, now time.Time, query volumeQuery) ListFilter 
 	}
 	if query.from != "" {
 		filter.FromExpression = query.from
-		from, err := ParseTime(query.from, now)
+		from, err := paging.ParseTime(query.from, now)
 		if err != nil {
 			t.Fatalf("parse from %q: %v", query.from, err)
 		}
@@ -347,7 +348,7 @@ func newVolumeFilter(t *testing.T, now time.Time, query volumeQuery) ListFilter 
 	}
 	if query.to != "" {
 		filter.ToExpression = query.to
-		to, err := ParseTime(query.to, now)
+		to, err := paging.ParseTime(query.to, now)
 		if err != nil {
 			t.Fatalf("parse to %q: %v", query.to, err)
 		}

@@ -1,5 +1,5 @@
 import type { TimeZoneSetting } from "../shell/types";
-import type { TimeRange } from "./types";
+import type { TimeField, TimeRange } from "./types";
 
 export interface OffsetExpression {
   count: number;
@@ -23,6 +23,34 @@ const UNIT_NAMES: Record<TimeUnit, { singular: string; plural: string }> = {
   d: { singular: "day", plural: "days" },
   w: { singular: "week", plural: "weeks" },
 };
+
+export const timeFieldOptions: { value: TimeField; label: string }[] = [
+  { value: "lastEventAt", label: "Last event" },
+  { value: "firstEventAt", label: "First event" },
+  { value: "createdAt", label: "Created" },
+  { value: "closedAt", label: "Closed" },
+];
+
+export const timeUnitOptions: { value: TimeUnit; label: string }[] = [
+  { value: "m", label: "minutes" },
+  { value: "h", label: "hours" },
+  { value: "d", label: "days" },
+  { value: "w", label: "weeks" },
+];
+
+export function timeFieldLabel(field: TimeField): string {
+  return (
+    timeFieldOptions.find((option) => option.value === field)?.label ?? field
+  );
+}
+
+export function timeUnitLabel(unit: TimeUnit, count: number): string {
+  return count === 1 ? UNIT_NAMES[unit].singular : UNIT_NAMES[unit].plural;
+}
+
+export function zoneLabel(timeZone: TimeZoneSetting): string {
+  return timeZone === "utc" ? "UTC" : "Local time";
+}
 
 const OFFSET_PATTERN = /^now-([1-9]\d*)([mhdw])$/;
 const ISO_UTC_PATTERN =
@@ -117,7 +145,7 @@ export function rangeLabel(
 ): string {
   const offset = range.to === "now" ? parseOffset(range.from) : undefined;
   if (offset) {
-    return `Last ${offset.count} ${unitName(offset.unit, offset.count)}`;
+    return `Last ${offset.count} ${timeUnitLabel(offset.unit, offset.count)}`;
   }
   if (range.from === "now/d" && range.to === "now") {
     // now/d is anchored in UTC, so local labels say so.
@@ -259,16 +287,10 @@ function labelEnd(value: string, timeZone: TimeZoneSetting): string {
 
   const offset = parseOffset(value);
   if (offset) {
-    return `${offset.count} ${unitName(offset.unit, offset.count)} ago`;
+    return `${offset.count} ${timeUnitLabel(offset.unit, offset.count)} ago`;
   }
 
   return formatDate(labelFormats[timeZone], value) ?? value;
-}
-
-function unitName(unit: TimeUnit, count: number): string {
-  return count === 1
-    ? UNIT_NAMES[unit].singular
-    : UNIT_NAMES[unit].plural;
 }
 
 function formatDate(

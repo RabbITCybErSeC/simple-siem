@@ -1,0 +1,43 @@
+{
+  "data": [
+    {
+      "assignee": null,
+      "caseNumber": 2,
+      "closedAt": null,
+      "closureReason": null,
+      "createdAt": "2026-01-01T00:00:00Z",
+      "firstEventAt": "2026-01-01T00:00:00Z",
+      "id": "user_id",
+      "lastActivityAt": "2026-01-01T00:00:00Z",
+      "lastEventAt": "2026-01-01T00:00:00Z",
+      "outcome": null,
+      "severity": "MEDIUM",
+      "status": "OPEN",
+      "title": "Unusual SSH login",
+      "version": 1
+    },
+    {
+      "assignee": {
+        "displayName": "User Name",
+        "id": "user_id"
+      },
+      "caseNumber": 1,
+      "closedAt": "2026-01-01T00:00:00Z",
+      "closureReason": "CONFIRMED_THREAT",
+      "createdAt": "2026-01-01T00:00:00Z",
+      "firstEventAt": "2026-01-01T00:00:00Z",
+      "id": "user_id",
+      "lastActivityAt": "2026-01-01T00:00:00Z",
+      "lastEventAt": "2026-01-01T00:00:00Z",
+      "outcome": "MALICIOUS",
+      "severity": "HIGH",
+      "status": "CLOSED",
+      "title": "Brute force -\u003e success",
+      "version": 3
+    }
+  ],
+  "pagination": {
+    "limit": 50,
+    "nextCursor": null
+  }
+}

@@ -86,7 +86,8 @@ export function parseCaseNumber(value: string | undefined): number | undefined {
   if (value === undefined || !/^[1-9]\d*$/.test(value)) {
     return undefined;
   }
-  return Number(value);
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 export function caseQueuePath(queue: CaseQueueState): string {

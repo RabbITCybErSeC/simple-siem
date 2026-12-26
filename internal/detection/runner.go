@@ -49,14 +49,6 @@ type inactiveError struct {
 	warning string
 }
 
-func (failure inactiveError) Error() string {
-	return failure.warning
-}
-
-func (failure inactiveError) Is(target error) bool {
-	return target == ErrDetectionInactive
-}
-
 // appliedProposals is the outcome of applying one run's proposals.
 type appliedProposals struct {
 	stored       []Proposal
@@ -79,6 +71,14 @@ type Runner struct {
 	Registry Registry
 	Logger   *slog.Logger
 	Alerts   *alerts.Service
+}
+
+func (failure inactiveError) Error() string {
+	return failure.warning
+}
+
+func (failure inactiveError) Is(target error) bool {
+	return target == ErrDetectionInactive
 }
 
 // RunWindow evaluates and records one window ending at windowEnd. The

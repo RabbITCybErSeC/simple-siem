@@ -66,6 +66,11 @@ export interface CaseCounts {
   cap: number;
 }
 
+export interface CaseTableHandle {
+  /** Focus a row by case id; used when the detail closes back to the list. */
+  focusCase: (caseId: string) => void;
+}
+
 export interface CaseHistogram {
   interval: string;
   buckets: {

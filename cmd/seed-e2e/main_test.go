@@ -21,6 +21,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
+	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
 	"gorm.io/gorm"
 )
 
@@ -479,7 +480,7 @@ func assertRangeEdges(t *testing.T, fixture *seedFixture, now time.Time) {
 
 	edges := make(map[string]time.Time)
 	for _, expression := range rangeEdgeExpressions {
-		edge, err := cases.ParseTime(expression, now)
+		edge, err := paging.ParseTime(expression, now)
 		if err != nil {
 			t.Fatalf("parse range edge %q: %v", expression, err)
 		}
@@ -559,20 +560,20 @@ func assertLongEvidenceValue(t *testing.T, manifest Manifest, timeline *cases.Se
 	longValue := strings.Repeat("a", longEvidenceRunes)
 	for _, item := range page.Items {
 		var event struct {
-			Principal struct {
+			Target struct {
 				User struct {
 					UserID string `json:"userid"`
 				} `json:"user"`
-			} `json:"principal"`
+			} `json:"target"`
 		}
 		if err := json.Unmarshal(item.UDM, &event); err != nil {
 			t.Fatalf("decode manyEvidence UDM: %v", err)
 		}
-		if event.Principal.User.UserID == longValue {
+		if event.Target.User.UserID == longValue {
 			return
 		}
 	}
-	t.Fatalf("manyEvidence timeline has no %d-character principal user id", longEvidenceRunes)
+	t.Fatalf("manyEvidence timeline has no %d-character target user id", longEvidenceRunes)
 }
 
 // normalizedCase is one case reduced to what must be equal across runs.

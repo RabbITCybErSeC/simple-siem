@@ -1,0 +1,21 @@
+{
+  "buckets": [
+    {
+      "counts": {
+        "HIGH": 1,
+        "LOW": 0,
+        "MEDIUM": 1
+      },
+      "start": "2026-01-01T00:00:00Z"
+    },
+    {
+      "counts": {
+        "HIGH": 0,
+        "LOW": 0,
+        "MEDIUM": 0
+      },
+      "start": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "interval": "1m"
+}

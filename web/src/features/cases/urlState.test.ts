@@ -345,12 +345,20 @@ describe("parseCaseNumber", () => {
     expect(parseCaseNumber(value)).toBe(number);
   });
 
-  it.each([undefined, "", "0", "007", "-1", "12a", "1.5", " 12 "])(
-    "rejects %s",
-    (value) => {
-      expect(parseCaseNumber(value)).toBeUndefined();
-    },
-  );
+  it.each([
+    undefined,
+    "",
+    "0",
+    "007",
+    "-1",
+    "12a",
+    "1.5",
+    " 12 ",
+    "9007199254740992",
+    "999999999999999999999999",
+  ])("rejects %s", (value) => {
+    expect(parseCaseNumber(value)).toBeUndefined();
+  });
 });
 
 describe("caseQueuePath", () => {

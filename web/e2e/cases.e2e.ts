@@ -232,7 +232,7 @@ test("shows my open cases, counts, and the trend chart", async ({
   await expect(page.getByRole("heading", { name: "Cases" })).toBeVisible();
   await expect(table).toBeVisible();
   await expect(
-    page.getByText("Open work ignores the time range."),
+    page.getByText("Open work shows all dates."),
   ).toBeVisible();
   await expect(page.locator(".recharts-wrapper")).toBeVisible();
 
@@ -398,9 +398,11 @@ test("changes tabs, scopes, and rows with the keyboard", async ({ page }) => {
 test("applies a time range from the picker with the keyboard", async ({
   page,
 }) => {
-  await openCases(page);
+  await signIn(page);
+  await page.goto("/cases?tab=all&scope=all");
+  await expect(page.getByRole("table", { name: "Cases: All, All" })).toBeVisible();
 
-  const trigger = page.getByRole("button", { name: "Last 24 hours" });
+  const trigger = page.getByRole("button", { name: "Quick time ranges" });
   await trigger.focus();
   await page.keyboard.press("Enter");
   await expect(
@@ -424,12 +426,121 @@ test("applies a time range from the picker with the keyboard", async ({
   ).toBeVisible();
 });
 
-test("drags across the chart to set an absolute range", async ({ page }) => {
+test("opens and dismisses the custom range editor with the keyboard", async ({
+  page,
+}) => {
+  await signIn(page);
+  await page.goto("/cases?tab=closed&scope=all");
+  await expect(
+    page.getByRole("table", { name: "Cases: Closed, All" }),
+  ).toBeVisible();
+  const trigger = page.getByRole("button", { name: "Last 24 hours" });
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+
+  await expect(page.getByRole("group", { name: "Endpoints" })).toBeVisible();
+  await expect(
+    page.getByRole("group", { name: "Start" }).getByRole("radio", {
+      name: "Absolute",
+    }),
+  ).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("group", { name: "Endpoints" })).toBeHidden();
+  await expect(trigger).toBeFocused();
+});
+
+test("fits the time menus in desktop, laptop, phone and split views", async ({
+  page,
+}) => {
+  const viewports = [
+    { width: 1280, height: 720 },
+    VIEWPORTS.desktop,
+    VIEWPORTS.phone,
+  ];
+  await signIn(page);
+
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+    await page.goto("/cases?tab=closed&scope=all");
+    await expect(
+      page.getByRole("table", { name: "Cases: Closed, All" }),
+    ).toBeVisible();
+    await expectNoSideScroll(page);
+
+    await page.getByRole("button", { name: "Quick time ranges" }).click();
+    const quick = page.getByRole("dialog");
+    await expect(quick).toBeVisible();
+    await expectInsideViewport(quick, viewport);
+    await expect(quick.getByRole("button", { name: "Apply" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(
+      page.getByRole("group", { name: "Quick select" }),
+    ).toBeHidden();
+
+    await page.getByRole("button", { name: "Last 24 hours" }).click();
+    const custom = page.getByRole("dialog");
+    await expect(custom).toBeVisible();
+    await expectInsideViewport(custom, viewport);
+    await expect(custom.getByRole("button", { name: "Apply" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expectNoSideScroll(page);
+  }
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/cases?tab=all&scope=all");
+  const table = page.getByRole("table", { name: "Cases: All, All" });
+  await expect(table.locator("tbody tr").first()).toBeVisible();
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+
+  await page.getByRole("button", { name: "Last 24 hours" }).click();
+  const customBesideCase = page.getByRole("dialog");
+  await expect(customBesideCase).toBeVisible();
+  await expectInsideViewport(customBesideCase, { width: 1280, height: 720 });
+  await expect(
+    customBesideCase.getByRole("button", { name: "Apply" }),
+  ).toBeVisible();
+  await expectNoSideScroll(page);
+});
+
+async function expectInsideViewport(
+  locator: Locator,
+  viewport: { width: number; height: number },
+): Promise<void> {
+  const box = await locator.boundingBox();
+  if (box === null) {
+    throw new Error("the popover has no bounding box");
+  }
+  expect(box.x, "the popover starts inside the viewport").toBeGreaterThanOrEqual(
+    -1,
+  );
+  expect(box.y, "the popover starts below the top edge").toBeGreaterThanOrEqual(
+    -1,
+  );
+  expect(
+    box.x + box.width,
+    "the popover ends inside the right edge",
+  ).toBeLessThanOrEqual(viewport.width + 1);
+  expect(
+    box.y + box.height,
+    "the popover ends inside the bottom edge",
+  ).toBeLessThanOrEqual(viewport.height + 1);
+}
+
+test("drags across the chart to set and reset an absolute range", async ({
+  page,
+}) => {
+  await signIn(page);
   const histogramResponse = page.waitForResponse(
     (response) =>
       new URL(response.url()).pathname === "/api/v1/cases/histogram",
   );
-  await openCases(page);
+  await page.goto("/cases?tab=all&scope=all");
+  await expect(
+    page.getByRole("table", { name: "Cases: All, All" }),
+  ).toBeVisible();
   const chart = page.locator(".recharts-wrapper");
   await expect(chart).toBeVisible();
 
@@ -465,41 +576,117 @@ test("drags across the chart to set an absolute range", async ({ page }) => {
   const y = chartBox.y + chartBox.height / 2;
   const tooltip = page.locator(".recharts-tooltip-wrapper");
 
-  async function bucketStartAt(x: number): Promise<string> {
+  async function bucketStartAt(
+    x: number,
+  ): Promise<{ start: string; label: string }> {
     await page.mouse.move(x, y);
     await expect(tooltip).toContainText(
-      /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/,
+      /[A-Z][a-z]{2} \d{1,2}, \d{4}, \d{2}:\d{2}:\d{2}/,
     );
     const text = (await tooltip.textContent()) ?? "";
-    const match = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)/.exec(text);
+    const match =
+      /([A-Z][a-z]{2} \d{1,2}, \d{4}, \d{2}:\d{2}:\d{2}(?: UTC)?)/.exec(text);
     if (match === null) {
       throw new Error(`tooltip has no bucket start: ${text}`);
     }
-    return match[1];
+    const label = match[1];
+    const start = await page.evaluate((displayed) => {
+      const date = new Date(displayed);
+      if (Number.isNaN(date.getTime())) {
+        throw new Error(`the tooltip time did not parse: ${displayed}`);
+      }
+      return date.toISOString().replace(/\.\d{3}Z$/, "Z");
+    }, label);
+    return { start, label };
   }
 
   const firstBucket = await bucketStartAt(firstTick.x);
   const lastBucket = await bucketStartAt(lastTick.x);
   expect(
-    Date.parse(lastBucket),
+    Date.parse(lastBucket.start),
     `the ${lastTick.label} tick is after the ${firstTick.label} tick`,
-  ).toBeGreaterThan(Date.parse(firstBucket));
+  ).toBeGreaterThan(Date.parse(firstBucket.start));
 
   await page.mouse.move(firstTick.x, y);
   await page.mouse.down();
   await page.mouse.move(lastTick.x, y, { steps: 5 });
-  await expect(tooltip).toContainText(lastBucket);
+  await expect(tooltip).toContainText(lastBucket.label);
   await page.mouse.up();
 
   const expectedTo = toSecondIso(
-    new Date(Date.parse(lastBucket) + tickMilliseconds),
+    new Date(Date.parse(lastBucket.start) + tickMilliseconds),
   );
   await expect
     .poll(() => new URL(page.url()).searchParams.get("from"))
-    .toBe(firstBucket);
+    .toBe(firstBucket.start);
   await expect
     .poll(() => new URL(page.url()).searchParams.get("to"))
     .toBe(expectedTo);
+
+  const reset = page.getByRole("button", { name: "Reset zoom" });
+  await expect(reset).toBeVisible();
+  await reset.click();
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get("from"))
+    .toBeNull();
+  await expect
+    .poll(() => new URL(page.url()).searchParams.get("to"))
+    .toBeNull();
+  await expect(reset).toBeHidden();
+});
+
+test("keeps visible rows selected while a slow manual check is running", async ({
+  page,
+}) => {
+  const table = await openCases(page);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const firstRow = table.locator("tbody tr").first();
+  const checkbox = firstRow.getByRole("checkbox", { name: /^Select case/ });
+  await checkbox.click();
+  await expect(
+    page.getByRole("toolbar", { name: "Selected cases" }),
+  ).toContainText("1 selected");
+  const rowCount = await table.locator("tbody tr").count();
+
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let delayed = false;
+  await page.route("**/api/v1/cases?*", async (route) => {
+    if (delayed || route.request().method() !== "GET") {
+      await route.fallback();
+      return;
+    }
+    delayed = true;
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  });
+
+  await page.getByRole("button", { name: "Refresh now" }).click();
+  await expect(page.getByText("Checking…")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Refresh now" }),
+  ).toHaveAttribute("aria-busy", "true");
+  await expect(table.locator("tbody tr")).toHaveCount(rowCount);
+  await expect(
+    page.getByRole("toolbar", { name: "Selected cases" }),
+  ).toContainText("1 selected");
+  await expect(page.locator(".recharts-wrapper")).toBeVisible();
+  const spin = await page
+    .getByRole("button", { name: "Refresh now" })
+    .locator("svg")
+    .evaluate((element) => getComputedStyle(element).animationName);
+  expect(spin, "reduced motion disables the spinner").toBe("none");
+
+  release?.();
+  await expect(page.getByText("Checking…")).toBeHidden();
+  await expect(page.getByText(/^Checked /)).toBeVisible();
+  await expect(page.getByRole("toolbar", { name: "Selected cases" })).toContainText(
+    "1 selected",
+  );
+  await page.unroute("**/api/v1/cases?*");
 });
 
 test("announces a new case without moving the visible rows", async ({
@@ -656,7 +843,7 @@ test("the queue does not scroll sideways at 390", async ({ page }) => {
 
 test("the split keeps the timeline inside the detail pane", async ({ page }) => {
   const evidenceCase = seedCases("manyEvidence")[0];
-  await storeSidebar(page, true);
+  await storeSidebar(page, false);
   await page.setViewportSize(VIEWPORTS.desktop);
   await signIn(page);
   await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
@@ -681,8 +868,8 @@ test("the split keeps the timeline inside the detail pane", async ({ page }) => 
 
 test("the split panes scroll on their own", async ({ page }) => {
   const evidenceCase = seedCases("manyEvidence")[0];
-  await storeSidebar(page, true);
-  await page.setViewportSize(VIEWPORTS.wide);
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
   await signIn(page);
   await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
   await expect(page.getByRole("list", { name: "Timeline" })).toBeVisible();
@@ -707,52 +894,144 @@ test("the split panes scroll on their own", async ({ page }) => {
     await queuePane.evaluate((element) => element.scrollTop),
     "scrolling the detail leaves the queue where it was",
   ).toBe(queueScroll);
+  await expect(page.getByRole("heading", { name: "Cases" })).toBeInViewport();
+  expect(
+    await page.locator("#main").evaluate((element) => element.scrollTop),
+    "main does not scroll under the split",
+  ).toBe(0);
+});
+
+test("the split shows on a laptop with the sidebar expanded", async ({
+  page,
+}) => {
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
+  const table = await openCases(page);
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+
+  await expect(page.locator("[data-case-list]")).toBeVisible();
+  await expect(page.locator("[data-case-list] + div")).toBeVisible();
+  await expect(page.locator(".recharts-wrapper")).toHaveCount(0);
+});
+
+test("the split shows at 1280 with the sidebar collapsed", async ({ page }) => {
+  await storeSidebar(page, true);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const table = await openCases(page);
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+
+  await expect(page.locator("[data-case-list]")).toBeVisible();
+});
+
+test("the toolbar spans both panes and the panes end at the viewport", async ({
+  page,
+}) => {
+  const evidenceCase = seedCases("manyEvidence")[0];
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await signIn(page);
+  await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
+  await expect(page.getByRole("list", { name: "Timeline" })).toBeVisible();
+
+  const heading = await page.getByRole("heading", { name: "Cases" }).boundingBox();
+  const sort = await page.getByRole("combobox", { name: "Sort" }).boundingBox();
+  const queue = await page.locator("[data-case-list]").boundingBox();
+  const detail = await page.locator("[data-case-list] + div").boundingBox();
+  const main = await page.locator("#main").boundingBox();
+  if (heading === null || sort === null || queue === null || detail === null || main === null) {
+    throw new Error("a toolbar or pane element has no box");
+  }
+  expect(heading.y + heading.height, "the heading is above the queue").toBeLessThan(queue.y);
+  expect(sort.y + sort.height, "the sort is above the detail").toBeLessThan(detail.y);
+  expect(
+    Math.abs(sort.x + sort.width - (detail.x + detail.width)),
+    "the toolbar ends with the detail pane",
+  ).toBeLessThanOrEqual(1);
+
+  const mainPaddingBottom = 24;
+  for (const [name, pane] of [["queue", queue], ["detail", detail]] as const) {
+    expect(
+      Math.abs(pane.y + pane.height - (main.y + main.height - mainPaddingBottom)),
+      `the ${name} pane ends at the bottom of main`,
+    ).toBeLessThanOrEqual(1);
+  }
+  const mainOverflow = await page
+    .locator("#main")
+    .evaluate((element) => element.scrollHeight - element.clientHeight);
+  expect(mainOverflow, "main has no scrollbar of its own").toBeLessThanOrEqual(0);
+});
+
+test("the selection bar stays above the split while the queue scrolls", async ({
+  page,
+}) => {
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
+  const table = await openCases(page);
+  for (let index = 0; index < 3; index += 1) {
+    await table
+      .locator("tbody tr")
+      .nth(index)
+      .getByRole("checkbox", { name: /^Select case/ })
+      .click();
+  }
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+
+  await page.locator("[data-case-list]").evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  await expect(
+    page.getByRole("toolbar", { name: "Selected cases" }),
+  ).toBeInViewport();
 });
 
 test("an open case fills the main area below the split width", async ({
   page,
 }) => {
   const table = await openCases(page);
+  const viewport = VIEWPORTS.tablet;
+  await page.setViewportSize(viewport);
 
-  for (const viewport of [VIEWPORTS.tablet, VIEWPORTS.desktop]) {
-    await page.setViewportSize(viewport);
-
-    const row = table.locator("tbody tr").first();
-    await row.focus();
-    const number = (await row.locator("td").nth(1).textContent())?.trim();
-    if (number === undefined) {
-      throw new Error("the first row has no case number");
-    }
-    await page.keyboard.press("Enter");
-    await expect(
-      page.getByRole("region", { name: `Case ${number}` }),
-    ).toBeVisible();
-    await expect(
-      page.locator("[data-case-list]"),
-      `at ${viewport.width}px the queue makes room for the case`,
-    ).toBeHidden();
-
-    const main = await page.locator("main").boundingBox();
-    const pane = await page.locator("[data-case-list] + div").boundingBox();
-    if (main === null || pane === null) {
-      throw new Error("the main area or detail pane has no box");
-    }
-    expect(
-      Math.abs(pane.width - (main.width - 48)),
-      `at ${viewport.width}px the detail pane fills the main content width`,
-    ).toBeLessThanOrEqual(2);
-
-    await page.keyboard.press("Escape");
-    await expect(page.locator("[data-case-list]")).toBeVisible();
-    const focused = page.locator("tbody tr:focus");
-    await expect(focused).toHaveCount(1);
-    expect((await focused.locator("td").nth(1).textContent())?.trim()).toBe(
-      number,
-    );
+  const row = table.locator("tbody tr").first();
+  await row.focus();
+  const number = (await row.locator("td").nth(1).textContent())?.trim();
+  if (number === undefined) {
+    throw new Error("the first row has no case number");
   }
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("region", { name: `Case ${number}` }),
+  ).toBeVisible();
+  await expect(
+    page.locator("[data-case-list]"),
+    `at ${viewport.width}px the queue makes room for the case`,
+  ).toBeHidden();
+
+  const main = await page.locator("main").boundingBox();
+  const pane = await page.locator("[data-case-list] + div").boundingBox();
+  if (main === null || pane === null) {
+    throw new Error("the main area or detail pane has no box");
+  }
+  expect(
+    Math.abs(pane.width - (main.width - 48)),
+    `at ${viewport.width}px the detail pane fills the main content width`,
+  ).toBeLessThanOrEqual(2);
+
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-case-list]")).toBeVisible();
+  const focused = page.locator("tbody tr:focus");
+  await expect(focused).toHaveCount(1);
+  expect((await focused.locator("td").nth(1).textContent())?.trim()).toBe(
+    number,
+  );
 });
 
-test("a case opened by URL hides the queue without a Recharts warning", async ({
+test("a case opened by URL hides the queue and the chart without a warning", async ({
   page,
 }) => {
   const target = seedCases("queue")[0];
@@ -766,6 +1045,7 @@ test("a case opened by URL hides the queue without a Recharts warning", async ({
     page.locator("[data-case-list]"),
     "at the tablet width the queue makes room for the case",
   ).toBeHidden();
+  await expect(page.locator(".recharts-wrapper")).toHaveCount(0);
 
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-case-list]")).toBeVisible();
@@ -798,4 +1078,37 @@ test("the select-all checkbox shows a minus for a partial selection", async ({
     Number.parseFloat(minusWidth),
     "the select-all minus has a width",
   ).toBeGreaterThan(0);
+});
+
+test("the queue shows compact columns in the split and on a phone", async ({
+  page,
+}) => {
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
+  const table = await openCases(page);
+  const header = (name: string) =>
+    table.getByRole("columnheader", { name, exact: true });
+
+  for (const name of ["Number", "Title", "Severity", "Assignee", "Last event", "Age"]) {
+    await expect(header(name), `${name} without an open case`).toBeVisible();
+  }
+
+  await table.locator("tbody tr").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("region", { name: /^Case #/ })).toBeVisible();
+  for (const name of ["Assignee", "Last event"]) {
+    await expect(header(name), `${name} in the split`).toBeHidden();
+  }
+  for (const name of ["Number", "Title", "Severity", "Age"]) {
+    await expect(header(name), `${name} in the split`).toBeVisible();
+  }
+  const row = table.locator("tbody tr").first();
+  await expect(row).toHaveAttribute("aria-current", "true");
+
+  await page.keyboard.press("Escape");
+  await page.setViewportSize(VIEWPORTS.phone);
+  for (const name of ["Assignee", "Last event"]) {
+    await expect(header(name), `${name} on a phone`).toBeHidden();
+  }
+  await expectNoSideScroll(page);
 });

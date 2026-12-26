@@ -16,9 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/api"
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
+	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
+	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
+	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"gorm.io/gorm"
 )
 
 const (
@@ -32,14 +37,15 @@ const (
 
 var update = flag.Bool("update", false, "rewrite the API contract golden files")
 
-// TestAPIContract records the browser login, /me, and error responses from the
-// real handlers and compares their shape with the files the frontend types are
+// TestAPIContract records the browser auth and case responses from the real
+// handlers and compares their shape with the files the frontend types are
 // checked against.
 func TestAPIContract(t *testing.T) {
-	router, service := newContractRouter(t)
-	if _, err := service.CreateAdmin(
+	router, authService, casesService, db := newContractRouter(t)
+	admin, err := authService.CreateAdmin(
 		context.Background(), contractEmail, contractDisplayName, contractPassword,
-	); err != nil {
+	)
+	if err != nil {
 		t.Fatalf("CreateAdmin: %v", err)
 	}
 
@@ -62,27 +68,232 @@ func TestAPIContract(t *testing.T) {
 		t.Fatalf("POST /api/v1/auth/login with a wrong password = %d, want 401: %s", errorResponse.Code, errorResponse.Body)
 	}
 	checkContract(t, "error", errorResponse.Body.Bytes())
+
+	eventTime := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
+	firstCase, secondCase := seedContractCases(t, db, casesService, eventTime)
+
+	assignResponse := sendAuthed(
+		router, sessionCookie, http.MethodPatch,
+		"/api/v1/cases/"+firstCase.ID,
+		fmt.Sprintf(`{"assigneeId":%q,"version":%d}`, admin.ID, firstCase.Version),
+	)
+	if assignResponse.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/cases/%s = %d, want 200: %s", firstCase.ID, assignResponse.Code, assignResponse.Body)
+	}
+
+	closeResponse := sendAuthed(
+		router, sessionCookie, http.MethodPost,
+		"/api/v1/cases/"+firstCase.ID+"/close",
+		fmt.Sprintf(`{"outcome":"MALICIOUS","closureReason":"CONFIRMED_THREAT","conclusion":"Confirmed brute force.","version":%d}`, firstCase.Version+1),
+	)
+	if closeResponse.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/cases/%s/close = %d, want 200: %s", firstCase.ID, closeResponse.Code, closeResponse.Body)
+	}
+
+	listResponse := sendAuthed(router, sessionCookie, http.MethodGet, "/api/v1/cases", "")
+	if listResponse.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/cases = %d, want 200: %s", listResponse.Code, listResponse.Body)
+	}
+	checkContract(t, "cases-list", listResponse.Body.Bytes())
+
+	countsResponse := sendAuthed(router, sessionCookie, http.MethodGet, "/api/v1/cases/counts", "")
+	if countsResponse.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/cases/counts = %d, want 200: %s", countsResponse.Code, countsResponse.Body)
+	}
+	checkContract(t, "cases-counts", countsResponse.Body.Bytes())
+
+	histogramTarget := fmt.Sprintf(
+		"/api/v1/cases/histogram?from=%s&to=%s",
+		eventTime.Format(time.RFC3339),
+		eventTime.Add(2*time.Minute).Format(time.RFC3339),
+	)
+	histogramResponse := sendAuthed(router, sessionCookie, http.MethodGet, histogramTarget, "")
+	if histogramResponse.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200: %s", histogramTarget, histogramResponse.Code, histogramResponse.Body)
+	}
+	checkContract(t, "cases-histogram", histogramResponse.Body.Bytes())
+
+	detailResponse := sendAuthed(router, sessionCookie, http.MethodGet, fmt.Sprintf("/api/v1/cases/%d", firstCase.CaseNumber), "")
+	if detailResponse.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/cases/%d = %d, want 200: %s", firstCase.CaseNumber, detailResponse.Code, detailResponse.Body)
+	}
+	checkContract(t, "case-detail", detailResponse.Body.Bytes())
+
+	alertsResponse := sendAuthed(router, sessionCookie, http.MethodGet, "/api/v1/cases/"+firstCase.ID+"/alerts", "")
+	if alertsResponse.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/cases/%s/alerts = %d, want 200: %s", firstCase.ID, alertsResponse.Code, alertsResponse.Body)
+	}
+	checkContract(t, "case-alerts", alertsResponse.Body.Bytes())
+
+	timelineResponse := sendAuthed(router, sessionCookie, http.MethodGet, "/api/v1/cases/"+firstCase.ID+"/timeline", "")
+	if timelineResponse.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/cases/%s/timeline = %d, want 200: %s", firstCase.ID, timelineResponse.Code, timelineResponse.Body)
+	}
+	checkContract(t, "case-timeline", timelineResponse.Body.Bytes())
+
+	bulkCloseBody := fmt.Sprintf(
+		`{"cases":[{"id":%q,"version":%d}],"outcome":"ACCEPTED","closureReason":"FALSE_POSITIVE","conclusion":"Expected test activity."}`,
+		secondCase.ID, secondCase.Version,
+	)
+	bulkCloseResponse := sendAuthed(router, sessionCookie, http.MethodPost, "/api/v1/cases/bulk-close", bulkCloseBody)
+	if bulkCloseResponse.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/cases/bulk-close = %d, want 200: %s", bulkCloseResponse.Code, bulkCloseResponse.Body)
+	}
+	checkContract(t, "cases-bulk-close", bulkCloseResponse.Body.Bytes())
 }
 
-func newContractRouter(t *testing.T) (http.Handler, *auth.Service) {
+func newContractRouter(t *testing.T) (http.Handler, *auth.Service, *cases.Service, *gorm.DB) {
 	t.Helper()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	service, err := auth.NewService(
+	db := databasetest.New(t)
+	authService, err := auth.NewService(
 		context.Background(),
-		databasetest.New(t),
+		db,
 		auth.Settings{IdleTimeout: 30 * time.Minute, AbsoluteLifetime: 12 * time.Hour},
 		logger,
 	)
 	if err != nil {
 		t.Fatalf("auth.NewService: %v", err)
 	}
+	casesService := cases.NewService(db, contractPublicURL, 100)
 	router := api.NewRouter(api.Dependencies{
 		Logger:      logger,
-		Auth:        service,
+		Auth:        authService,
+		Cases:       casesService,
 		PublicURL:   contractPublicURL,
 		Development: true,
 	})
-	return router, service
+	return router, authService, casesService, db
+}
+
+func seedContractCases(t *testing.T, db *gorm.DB, casesService *cases.Service, eventTime time.Time) (cases.CaseDetail, cases.CaseDetail) {
+	t.Helper()
+	ctx := context.Background()
+	store := dataset.NewPostgresStore(db)
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return store.RegisterDataset(ctx, tx, dataset.Dataset{
+			Name:            "contract_events",
+			PipelineID:      "contract-pipeline",
+			Retention:       30 * 24 * time.Hour,
+			AllowedLateness: 0,
+		})
+	})
+	if err != nil {
+		t.Fatalf("RegisterDataset: %v", err)
+	}
+
+	firstKey := dataset.SourceKey{FetcherInstanceID: "contract", Index: "auth-2026", DocumentID: "doc-1"}
+	secondKey := dataset.SourceKey{FetcherInstanceID: "contract", Index: "auth-2026", DocumentID: "doc-2"}
+	firstEvent := udm.Event{
+		Metadata: udm.Metadata{
+			EventTimestamp: eventTime,
+			EventType:      udm.EventTypeUserLogin,
+		},
+		Principal:      udm.Noun{IP: []string{"198.51.100.42"}},
+		Target:         udm.Noun{Hostname: "bastion-01", User: udm.User{UserID: "alice"}},
+		SecurityResult: udm.SecurityResult{Action: udm.ActionBlock},
+	}
+	secondEvent := udm.Event{
+		Metadata: udm.Metadata{
+			EventTimestamp: eventTime.Add(30 * time.Second),
+			EventType:      udm.EventTypeUserLogin,
+		},
+		Principal:      udm.Noun{IP: []string{"198.51.100.43"}},
+		Target:         udm.Noun{Hostname: "bastion-02", User: udm.User{UserID: "bob"}},
+		SecurityResult: udm.SecurityResult{Action: udm.ActionAllow},
+	}
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return store.WriteBatch(ctx, tx, "contract_events", dataset.Batch{
+			RunID: "contract-run-1",
+			Records: []dataset.Record{
+				{Key: firstKey, EventTime: eventTime, Event: firstEvent, RunID: "contract-run-1"},
+				{Key: secondKey, EventTime: eventTime.Add(30 * time.Second), Event: secondEvent, RunID: "contract-run-1"},
+			},
+			FetchWatermark: eventTime.Add(time.Minute),
+		})
+	})
+	if err != nil {
+		t.Fatalf("WriteBatch: %v", err)
+	}
+
+	var runID string
+	err = db.WithContext(ctx).Raw(`
+		INSERT INTO detection_runs (detection_id, detection_version, status, window_start, window_end, revision, started_at)
+		VALUES ('contract-brute-force', '1.0.0', 'OK', ?, ?, 1, ?)
+		RETURNING id::text`, eventTime.Add(-15*time.Minute), eventTime.Add(time.Minute), eventTime,
+	).Scan(&runID).Error
+	if err != nil {
+		t.Fatalf("insert detection_runs: %v", err)
+	}
+
+	alertService := alerts.Service{Hooks: casesService}
+	policy := alerts.Policy{Mode: alerts.ModeAlwaysNew, MaxAlertSpan: 24 * time.Hour}
+	proposals := []alerts.Proposal{
+		{
+			DetectionID:           "contract-brute-force",
+			DetectionVersion:      "1.0.0",
+			DetectionRunID:        runID,
+			IdentityHash:          "contract-identity-1",
+			IdentitySchemaVersion: 1,
+			Identity:              map[string]*string{"target.user.userid": new("alice")},
+			Subject:               firstEvent,
+			Summary:               "Brute force -> success",
+			Details:               map[string]string{"failed_attempts": "10"},
+			Severity:              alerts.SeverityHigh,
+			Evidence:              []alerts.Evidence{{SourceKey: firstKey, EventTime: eventTime}},
+		},
+		{
+			DetectionID:           "contract-ssh-login",
+			DetectionVersion:      "1.0.0",
+			DetectionRunID:        runID,
+			IdentityHash:          "contract-identity-2",
+			IdentitySchemaVersion: 1,
+			Identity:              map[string]*string{"target.user.userid": new("bob")},
+			Subject:               secondEvent,
+			Summary:               "Unusual SSH login",
+			Details:               map[string]string{},
+			Severity:              alerts.SeverityMedium,
+			Evidence:              []alerts.Evidence{{SourceKey: secondKey, EventTime: eventTime.Add(30 * time.Second)}},
+		},
+	}
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, proposal := range proposals {
+			if _, applyErr := alertService.Apply(ctx, tx, policy, proposal); applyErr != nil {
+				return applyErr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("alerts.Apply: %v", err)
+	}
+
+	first, err := casesService.Get(ctx, "1")
+	if err != nil {
+		t.Fatalf("casesService.Get(1): %v", err)
+	}
+	second, err := casesService.Get(ctx, "2")
+	if err != nil {
+		t.Fatalf("casesService.Get(2): %v", err)
+	}
+	return first, second
+}
+
+func sendAuthed(router http.Handler, cookie *http.Cookie, method, target, body string) *httptest.ResponseRecorder {
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	request := httptest.NewRequest(method, target, reader)
+	request.AddCookie(cookie)
+	if method != http.MethodGet {
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Requested-With", "simple-siem")
+		request.Header.Set("Origin", contractPublicURL)
+	}
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	return response
 }
 
 func postLogin(router http.Handler, password string) *httptest.ResponseRecorder {
@@ -176,11 +387,34 @@ func normalize(value any) any {
 		for key, item := range typed {
 			switch key {
 			case "id":
-				typed[key] = "user_id"
+				if raw, ok := item.(string); ok {
+					switch {
+					case strings.HasPrefix(raw, "ev_"):
+						typed[key] = "ev_id"
+					case strings.HasPrefix(raw, "ac_"):
+						typed[key] = "ac_id"
+					default:
+						typed[key] = "user_id"
+					}
+				}
+			case "alertId":
+				if _, ok := item.(string); ok {
+					typed[key] = "alert_id"
+				}
+			case "caseId":
+				if _, ok := item.(string); ok {
+					typed[key] = "case_id"
+				}
 			case "displayName":
-				typed[key] = "User Name"
-			case "expiresAt", "createdAt", "updatedAt":
-				typed[key] = "2026-01-01T00:00:00Z"
+				if _, ok := item.(string); ok {
+					typed[key] = "User Name"
+				}
+			case "expiresAt", "createdAt", "updatedAt",
+				"firstEventAt", "lastEventAt", "lastActivityAt", "closedAt",
+				"at", "start", "event_timestamp":
+				if _, ok := item.(string); ok {
+					typed[key] = "2026-01-01T00:00:00Z"
+				}
 			default:
 				typed[key] = normalize(item)
 			}

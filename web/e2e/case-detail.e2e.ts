@@ -755,3 +755,78 @@ test("keeps the close dialog open on an internal error", async ({ page }) => {
     dialog.getByRole("radio", { name: "Accepted" }),
   ).toHaveAttribute("aria-checked", "true");
 });
+
+test("the case header stays pinned while the detail scrolls", async ({
+  page,
+}) => {
+  const evidenceCase = seedCases("manyEvidence")[0];
+  await storeSidebar(page, false);
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await signIn(page);
+  await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
+  await expect(page.getByRole("list", { name: "Timeline" })).toBeVisible();
+
+  const pane = page.locator("[data-case-list] + div");
+  await pane.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  await expect
+    .poll(() => pane.evaluate((element) => element.scrollTop))
+    .toBeGreaterThan(0);
+
+  const region = page.getByRole("region", {
+    name: `Case #${evidenceCase.number}`,
+  });
+  await expect(region.getByRole("heading", { level: 2 })).toBeInViewport();
+  await expect(
+    region.getByRole("button", { name: "Close case", exact: true }),
+  ).toBeInViewport();
+});
+
+test("the case header buttons fit on a phone", async ({ page }) => {
+  const target = aliceQueueCase();
+  await page.setViewportSize(VIEWPORTS.phone);
+  await signIn(page);
+  await page.goto(`/cases/${target.number}`);
+  const region = page.getByRole("region", { name: `Case #${target.number}` });
+  await expect(region).toBeVisible();
+
+  for (const name of ["Copy link", "Toggle full page", "Close case detail"]) {
+    const box = await region.getByRole("button", { name }).boundingBox();
+    if (box === null) {
+      throw new Error(`${name} has no box`);
+    }
+    expect(box.x, `${name} starts inside the viewport`).toBeGreaterThanOrEqual(0);
+    expect(
+      box.x + box.width,
+      `${name} ends inside the viewport`,
+    ).toBeLessThanOrEqual(VIEWPORTS.phone.width);
+  }
+  await expectNoSideScroll(page);
+});
+
+test("an open case on a phone flows with the page instead of a scroll box", async ({
+  page,
+}) => {
+  const evidenceCase = seedCases("manyEvidence")[0];
+  await page.setViewportSize(VIEWPORTS.phone);
+  await signIn(page);
+  await page.goto(`/cases/${evidenceCase.number}?scope=all&view=timeline`);
+  await expect(page.getByRole("list", { name: "Timeline" })).toBeVisible();
+
+  const paneOverflow = await page
+    .locator("[data-case-list] + div")
+    .evaluate((element) => getComputedStyle(element).overflowY);
+  expect(paneOverflow, "the detail pane is not its own scroller").toBe("visible");
+
+  await page.locator("#main").evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  const region = page.getByRole("region", {
+    name: `Case #${evidenceCase.number}`,
+  });
+  await expect(
+    region.getByRole("heading", { level: 2 }),
+    "the case header stays pinned while main scrolls",
+  ).toBeInViewport();
+});

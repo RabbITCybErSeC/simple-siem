@@ -54,9 +54,11 @@ test("the queue and detail tab lists sit above their panels", async ({
 }) => {
   await openCases(page);
 
+  // Each tab list's own Tabs root; the case detail's tabs sit inside the
+  // queue's status panel, so a `has` filter would match both roots.
   const queueTabs = page
-    .locator('[data-slot="tabs"]')
-    .filter({ has: page.getByRole("tablist", { name: "Status" }) });
+    .getByRole("tablist", { name: "Status" })
+    .locator('xpath=ancestor::*[@data-slot="tabs"][1]');
   await expect(queueTabs, "the queue has one Tabs root").toHaveCount(1);
   await expect(
     queueTabs,
@@ -70,8 +72,8 @@ test("the queue and detail tab lists sit above their panels", async ({
     "the case detail renders its section tabs",
   ).toBeVisible();
   const sectionTabs = page
-    .locator('[data-slot="tabs"]')
-    .filter({ has: page.getByRole("tablist", { name: "Case sections" }) });
+    .getByRole("tablist", { name: "Case sections" })
+    .locator('xpath=ancestor::*[@data-slot="tabs"][1]');
   await expect(sectionTabs, "the detail has one Tabs root").toHaveCount(1);
   await expect(
     sectionTabs,

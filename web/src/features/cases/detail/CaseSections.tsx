@@ -61,6 +61,29 @@ interface DescriptionProps {
   children: ReactNode;
 }
 
+interface AlertsSectionProps {
+  caseId: string;
+  timeZone: TimeZoneSetting;
+}
+
+interface AlertRowProps {
+  alert: AlertSummary;
+  timeZone: TimeZoneSetting;
+  now: Date;
+}
+
+interface TimelineSectionProps {
+  caseId: string;
+  kind?: "ACTIVITY";
+  timeZone: TimeZoneSetting;
+}
+
+interface ActivityItemProps {
+  entry: TimelineActivityEntry;
+  timeZone: TimeZoneSetting;
+  now: Date;
+}
+
 type TimelineItem =
   | { kind: "evidence"; entries: TimelineEvidenceEntry[] }
   | { kind: "activity"; entry: TimelineActivityEntry };
@@ -70,7 +93,10 @@ export function Overview({ detail, queueState, timeZone }: OverviewProps) {
 
   return (
     <div className="rounded-xl border bg-card px-4 py-3">
-      <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+      <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-sm sm:grid-cols-[8rem_minmax(0,1fr)]">
+        <Description term="Title">
+          <span className="wrap-break-word">{detail.title}</span>
+        </Description>
         <Description term="Status">{STATUS_LABELS[detail.status]}</Description>
         <Description term="Severity">
           {SEVERITY_STYLES[detail.severity].label}
@@ -109,7 +135,9 @@ export function Overview({ detail, queueState, timeZone }: OverviewProps) {
         )}
         {detail.conclusion === null ? null : (
           <Description term="Conclusion">
-            <p className="whitespace-pre-wrap">{detail.conclusion}</p>
+            <p className="wrap-break-word whitespace-pre-wrap">
+              {detail.conclusion}
+            </p>
           </Description>
         )}
         {detail.linkedCases.length === 0 ? null : (
@@ -123,7 +151,7 @@ export function Overview({ detail, queueState, timeZone }: OverviewProps) {
                     queueState,
                     defaultCaseDetailState,
                   )}
-                  className="text-primary underline-offset-4 hover:underline"
+                  className="wrap-break-word text-primary underline-offset-4 hover:underline"
                 >
                   {`#${linked.caseNumber} ${linked.title}`}
                 </Link>
@@ -140,14 +168,9 @@ function Description({ term, children }: DescriptionProps) {
   return (
     <>
       <dt className="text-xs font-medium text-muted-foreground">{term}</dt>
-      <dd>{children}</dd>
+      <dd className="min-w-0">{children}</dd>
     </>
   );
-}
-
-interface AlertsSectionProps {
-  caseId: string;
-  timeZone: TimeZoneSetting;
 }
 
 export function AlertsSection({ caseId, timeZone }: AlertsSectionProps) {
@@ -186,7 +209,7 @@ export function AlertsSection({ caseId, timeZone }: AlertsSectionProps) {
     <div>
       <TableRegion label="Alerts">
         <Table aria-busy={alertQuery.isFetchingNextPage}>
-          <TableCaption>Alerts</TableCaption>
+          <TableCaption className="sr-only">Alerts</TableCaption>
           <TableHeader>
             <TableRow>
               <TableHead>Title</TableHead>
@@ -227,12 +250,6 @@ export function AlertsSection({ caseId, timeZone }: AlertsSectionProps) {
   );
 }
 
-interface AlertRowProps {
-  alert: AlertSummary;
-  timeZone: TimeZoneSetting;
-  now: Date;
-}
-
 function AlertRow({ alert, timeZone, now }: AlertRowProps) {
   const severity = SEVERITY_STYLES[alert.severity];
 
@@ -257,12 +274,6 @@ function AlertRow({ alert, timeZone, now }: AlertRowProps) {
       <TableCell>{alertDisposition(alert)}</TableCell>
     </TableRow>
   );
-}
-
-interface TimelineSectionProps {
-  caseId: string;
-  kind?: "ACTIVITY";
-  timeZone: TimeZoneSetting;
 }
 
 export function TimelineSection({
@@ -359,17 +370,13 @@ export function TimelineSection({
   );
 }
 
-interface ActivityItemProps {
-  entry: TimelineActivityEntry;
-  timeZone: TimeZoneSetting;
-  now: Date;
-}
-
 function ActivityItem({ entry, timeZone, now }: ActivityItemProps) {
   return (
     <li className="flex items-baseline gap-3 text-sm">
-      <TimeCell value={entry.at} timeZone={timeZone} now={now} />
-      <span>{activitySentence(entry)}</span>
+      <span className="shrink-0 whitespace-nowrap">
+        <TimeCell value={entry.at} timeZone={timeZone} now={now} />
+      </span>
+      <span className="min-w-0 wrap-break-word">{activitySentence(entry)}</span>
     </li>
   );
 }

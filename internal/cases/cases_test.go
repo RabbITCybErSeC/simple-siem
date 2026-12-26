@@ -35,6 +35,12 @@ var (
 	testLastEventAt  = testNow.Add(-5 * time.Minute)
 )
 
+type testCursorPayload struct {
+	SortValue string `json:"s"`
+	ID        string `json:"i"`
+	Filter    string `json:"f"`
+}
+
 func TestAlertCreatedOpensCase(t *testing.T) {
 	service, db := newTestService(t, 50)
 	alertID := insertAlert(t, db, "brute-force", "Brute force", alerts.SeverityHigh)
@@ -1884,52 +1890,6 @@ func TestValidateListFilter(t *testing.T) {
 	}
 }
 
-func TestParseTime(t *testing.T) {
-	monday := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
-	tests := []struct {
-		value string
-		want  time.Time
-		ok    bool
-	}{
-		{"now", testNow, true},
-		{"now-15m", testNow.Add(-15 * time.Minute), true},
-		{"now-2h", testNow.Add(-2 * time.Hour), true},
-		{"now-7d", testNow.Add(-7 * 24 * time.Hour), true},
-		{"now-3w", testNow.Add(-3 * 7 * 24 * time.Hour), true},
-		{"now/d", time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC), true},
-		{"now/w", monday, true},
-		{"2026-11-15T08:30:00Z", time.Date(2026, 11, 15, 8, 30, 0, 0, time.UTC), true},
-		{"2026-11-15T08:30:00.123Z", time.Date(2026, 11, 15, 8, 30, 0, 123000000, time.UTC), true},
-		{"2026-11-15T08:30:00+00:00", time.Date(2026, 11, 15, 8, 30, 0, 0, time.UTC), true},
-		{"2026-11-15T08:30:00-00:00", time.Date(2026, 11, 15, 8, 30, 0, 0, time.UTC), true},
-		{"now-0h", time.Time{}, false},
-		{"now+1h", time.Time{}, false},
-		{"yesterday", time.Time{}, false},
-		{"2026-11-15T08:30:00+01:00", time.Time{}, false},
-		{"2026-11-15T08:30:00+02:00", time.Time{}, false},
-		{"now-99999999999w", time.Time{}, false},
-		{"now-99999999999999999999m", time.Time{}, false},
-		{"now-10x", time.Time{}, false},
-	}
-	for _, test := range tests {
-		t.Run(test.value, func(t *testing.T) {
-			got, err := ParseTime(test.value, testNow)
-			if !test.ok {
-				if err == nil {
-					t.Fatalf("ParseTime(%q) = %v, want an error", test.value, got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ParseTime(%q): %v", test.value, err)
-			}
-			if !got.Equal(test.want) {
-				t.Errorf("ParseTime(%q) = %v, want %v", test.value, got, test.want)
-			}
-		})
-	}
-}
-
 func timePointer(value time.Time) *time.Time {
 	return &value
 }
@@ -1969,13 +1929,13 @@ func flipFirstByte(cursor string) string {
 	return string(replacement) + cursor[1:]
 }
 
-func decodeCursorPayload(t *testing.T, cursor string) cursorPayload {
+func decodeCursorPayload(t *testing.T, cursor string) testCursorPayload {
 	t.Helper()
 	decoded, err := base64.RawURLEncoding.DecodeString(cursor)
 	if err != nil {
 		t.Fatalf("decode cursor: %v", err)
 	}
-	var payload cursorPayload
+	var payload testCursorPayload
 	if err := json.Unmarshal(decoded, &payload); err != nil {
 		t.Fatalf("unmarshal cursor: %v", err)
 	}
@@ -2641,7 +2601,7 @@ func TestTimelineRejectsInvalidKind(t *testing.T) {
 	}
 }
 
-func encodeCursorPayload(t *testing.T, payload cursorPayload) string {
+func encodeCursorPayload(t *testing.T, payload testCursorPayload) string {
 	t.Helper()
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -3217,6 +3177,90 @@ func TestCountsCacheExpires(t *testing.T) {
 	}
 	if fresh.Scope.All != 2 {
 		t.Errorf("fresh all = %d, want 2", fresh.Scope.All)
+	}
+}
+
+func TestCountsCacheInvalidatesOnMutations(t *testing.T) {
+	service, db := newTestService(t, 50)
+	analystID := createUser(t, db, "analyst-cache@example.com", "ANALYST")
+	actor := Actor{
+		UserID:    analystID,
+		SessionID: testSessionID,
+		RequestID: "request-cache-1",
+		IP:        net.ParseIP("192.0.2.10"),
+	}
+	first := insertCase(t, db, caseFixture{Title: "First"})
+	second := insertCase(t, db, caseFixture{Title: "Second"})
+
+	initial, err := service.Counts(context.Background(), analystID, ListFilter{}, "")
+	if err != nil {
+		t.Fatalf("initial Counts: %v", err)
+	}
+	if initial.Status.Open != 2 || initial.Status.InProgress != 0 || initial.Status.Closed != 0 {
+		t.Fatalf("initial counts = %+v, want 2 open / 0 in_progress / 0 closed", initial.Status)
+	}
+
+	assigned, err := service.Assign(context.Background(), actor, first.ID, &analystID, first.Version)
+	if err != nil {
+		t.Fatalf("Assign: %v", err)
+	}
+	afterAssign, err := service.Counts(context.Background(), analystID, ListFilter{}, "")
+	if err != nil {
+		t.Fatalf("Counts after Assign: %v", err)
+	}
+	if afterAssign.Status.Open != 1 || afterAssign.Status.InProgress != 1 {
+		t.Errorf("after Assign counts = %+v, want 1 open / 1 in_progress", afterAssign.Status)
+	}
+
+	_, err = service.Close(context.Background(), actor, assigned.ID, CloseRequest{
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonFalsePositive,
+		Conclusion:    "Not malicious.",
+		Version:       assigned.Version,
+	})
+	if err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	afterClose, err := service.Counts(context.Background(), analystID, ListFilter{}, "")
+	if err != nil {
+		t.Fatalf("Counts after Close: %v", err)
+	}
+	if afterClose.Status.Open != 1 || afterClose.Status.InProgress != 0 || afterClose.Status.Closed != 1 {
+		t.Errorf("after Close counts = %+v, want 1 open / 0 in_progress / 1 closed", afterClose.Status)
+	}
+
+	_, err = service.BulkClose(context.Background(), actor, BulkCloseRequest{
+		Cases:         []BulkCloseCase{{ID: second.ID, Version: second.Version}},
+		Outcome:       OutcomeAccepted,
+		ClosureReason: ClosureReasonFalsePositive,
+		Conclusion:    "Bulk closed.",
+	})
+	if err != nil {
+		t.Fatalf("BulkClose: %v", err)
+	}
+	afterBulkClose, err := service.Counts(context.Background(), analystID, ListFilter{}, "")
+	if err != nil {
+		t.Fatalf("Counts after BulkClose: %v", err)
+	}
+	if afterBulkClose.Status.Open != 0 || afterBulkClose.Status.Closed != 2 {
+		t.Errorf("after BulkClose counts = %+v, want 0 open / 2 closed", afterBulkClose.Status)
+	}
+
+	alertID := insertAlert(t, db, "brute-force", "New alert", alerts.SeverityHigh)
+	runAlertCreated(t, service, db, alerts.NewAlert{
+		ID:           alertID,
+		DetectionID:  "brute-force",
+		Title:        "New alert",
+		Severity:     alerts.SeverityHigh,
+		FirstEventAt: testFirstEventAt,
+		LastEventAt:  testLastEventAt,
+	})
+	afterAlert, err := service.Counts(context.Background(), analystID, ListFilter{}, "")
+	if err != nil {
+		t.Fatalf("Counts after AlertCreated: %v", err)
+	}
+	if afterAlert.Status.Open != 1 || afterAlert.Status.Closed != 2 {
+		t.Errorf("after AlertCreated counts = %+v, want 1 open / 2 closed", afterAlert.Status)
 	}
 }
 

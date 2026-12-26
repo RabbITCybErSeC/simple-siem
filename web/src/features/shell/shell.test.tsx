@@ -147,6 +147,17 @@ describe("shortcutFor", () => {
     expect(shortcutFor(event, false)).toBe("help");
   });
 
+  it("ignores a question mark while another dialog is open in the DOM", () => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    document.body.append(dialog);
+    const event = keydown({ key: "?" });
+
+    expect(shortcutFor(event, false)).toBeUndefined();
+
+    dialog.remove();
+  });
+
   it.each(["input", "textarea", "select"])(
     "ignores a question mark inside a %s",
     (tagName) => {

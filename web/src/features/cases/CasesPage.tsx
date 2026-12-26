@@ -1,13 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { RefreshCwIcon } from "lucide-react";
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type RefObject,
-} from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { Button } from "../../components/ui/button";
 import { Label } from "../../components/ui/label";
 import {
@@ -24,10 +18,10 @@ import {
   TabsTrigger,
 } from "../../components/ui/tabs";
 import { NotFoundPage } from "../shell/AppShell";
+import { hasOpenOverlay, isTextEntryTarget } from "../shell/shortcuts";
 import { useTimeZone } from "../shell/timeZone";
 import { useCurrentUser } from "../auth/session";
-import { CaseTable, isTextEntryTarget } from "./CaseTable";
-import type { CaseTableHandle } from "./CaseTable";
+import { CaseTable } from "./CaseTable";
 import {
   CaseActionAlert,
   CaseDetail,
@@ -40,6 +34,7 @@ import type {
 import { BulkCloseDialog } from "./detail/BulkCloseDialog";
 import { caseQueryKey, useAssignCase } from "./detail/queries";
 import { TimeRangePicker } from "./TimeRangePicker";
+import { rangeLabel, timeFieldLabel } from "./timeRange";
 import { TrendChart } from "./TrendChart";
 import {
   countNewOrUpdated,
@@ -57,15 +52,18 @@ import type {
   CaseSort,
   CaseSummary,
   CaseTab,
+  CaseTableHandle,
   RefreshInterval,
+  TimeRange,
 } from "./types";
 import {
   caseDetailPath,
   caseDetailSearch,
   caseQueuePath,
   caseQueueSearch,
+  countsParams,
   defaultCaseDetailState,
-  listParams,
+  histogramParams,
   parseCaseDetailState,
   parseCaseNumber,
   parseCaseQueueState,
@@ -85,6 +83,8 @@ const SCOPE_OPTIONS: { value: CaseScope; label: string }[] = [
   { value: "unassigned", label: "Unassigned" },
   { value: "all", label: "All" },
 ];
+
+const MAX_BULK_CLOSE = 100;
 
 const STATUS_KEYS: Record<CaseTab, keyof CaseCounts["status"]> = {
   open: "OPEN",
@@ -118,6 +118,28 @@ interface QueueSnapshot {
   loadedAt: number;
 }
 
+interface CaseQueuePageProps {
+  caseNumber: number | undefined;
+}
+
+interface RefreshStatus {
+  viewKey: string;
+  checkedAt: number;
+  failed: boolean;
+}
+
+interface PendingChangesState {
+  viewKey: string;
+  count: number;
+  failed: boolean;
+}
+
+interface ZoomOrigin {
+  range: TimeRange;
+}
+
+const SLOW_FEEDBACK_MILLISECONDS = 200;
+
 /**
  * The route wrapper: an invalid case number is a page that does not exist,
  * before the queue starts loading anything.
@@ -133,12 +155,9 @@ export function CasesPage() {
   return <CaseQueuePage caseNumber={caseNumber} />;
 }
 
-interface CaseQueuePageProps {
-  caseNumber: number | undefined;
-}
-
 function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
   const state = parseCaseQueueState(searchParams);
   const detailState = parseCaseDetailState(searchParams);
   const listQuery = useCaseList(state);
@@ -146,12 +165,34 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const timeZone = useTimeZone();
-  const { data: me } = useCurrentUser();
+  const { data: currentUser } = useCurrentUser();
   const assignRowMutation = useAssignCase();
-  const [pendingChanges, setPendingChanges] = useState(0);
+  const filterKey = queueFilterKey(state);
+  const [pendingState, setPendingState] = useState<PendingChangesState>({
+    viewKey: filterKey,
+    count: 0,
+    failed: false,
+  });
+  const [isShowingPending, setIsShowingPending] = useState(false);
   const [rowAssignFailure, setRowAssignFailure] =
     useState<CaseActionFailure | null>(null);
-  const filterKey = queueFilterKey(state);
+  const [refreshStatus, setRefreshStatus] = useState<
+    RefreshStatus | undefined
+  >();
+  const [slowCheckView, setSlowCheckView] = useState<string | undefined>();
+  const [zoomOrigin, setZoomOrigin] = useState<ZoomOrigin | undefined>();
+  const refreshSequence = useRef(0);
+  const showRequest = useRef(0);
+  const showingPending = useRef(false);
+  const zoomNavigation = useRef(false);
+  const previousFilterKey = useRef(filterKey);
+  // A background refresh error keeps the loaded rows visible. Only a failed
+  // first load or a failed next-page fetch replaces the table with an error.
+  const listError =
+    listQuery.isError &&
+    (listQuery.data === undefined || listQuery.isFetchNextPageError)
+      ? listQuery.error
+      : null;
   const [selection, setSelection] = useState<CaseSelection>({
     filterKey,
     ids: new Set(),
@@ -159,13 +200,19 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   });
 
   // The selection belongs to one set of filters, however the URL changed
-  // (tabs, links, Back/Forward, the palette). An error hides the rows, so a
-  // selection would act on cases the analyst cannot see.
+  // (tabs, links, Back/Forward, the palette). An initial error hides the rows,
+  // so a selection would act on cases the analyst cannot see.
   if (
     selection.filterKey !== filterKey ||
-    (listQuery.isError && selection.ids.size > 0)
+    (listError !== null && selection.ids.size > 0)
   ) {
     setSelection({ filterKey, ids: new Set(), bulkCloseOpen: false });
+  }
+  if (pendingState.viewKey !== filterKey) {
+    setPendingState({ viewKey: filterKey, count: 0, failed: false });
+  }
+  if (refreshStatus !== undefined && refreshStatus.viewKey !== filterKey) {
+    setRefreshStatus(undefined);
   }
   const [closeRequestedFor, setCloseRequestedFor] = useState<
     number | undefined
@@ -175,23 +222,42 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const snapshotRef = useRef<QueueSnapshot | undefined>(undefined);
   const restoreFocus = useRef(false);
   const tableRef = useRef<CaseTableHandle>(null);
-  const listPaneRef = useRef<HTMLDivElement>(null);
   const pendingRowFocus = useRef<string | undefined>(undefined);
   const pendingAssignments = useRef<Set<string>>(new Set());
-  const listCollapsed = usePaneCollapsed(listPaneRef);
   const detailOpen = caseNumber !== undefined;
+  const detailOpenRef = useRef(detailOpen);
   const listHidden = detailOpen && detailState.layout === "full";
-  const chartShown = !listHidden && !(detailOpen && listCollapsed);
-  const histogramQuery = useCaseHistogram(state, chartShown);
+  const splitLayoutClass = !detailOpen
+    ? undefined
+    : detailState.layout === "full"
+      ? "grid @[64rem]:h-full @[64rem]:grid-rows-[minmax(0,1fr)]"
+      : "grid gap-6 @[64rem]:h-full @[64rem]:grid-cols-[minmax(22rem,2fr)_minmax(0,3fr)] @[64rem]:grid-rows-[minmax(0,1fr)]";
+  const histogramQuery = useCaseHistogram(state, !detailOpen);
 
   useEffect(() => {
     stateRef.current = state;
+    detailOpenRef.current = detailOpen;
     const rows = listQuery.data?.pages[0]?.data;
     snapshotRef.current =
       rows === undefined
         ? undefined
         : { rows, loadedAt: listQuery.dataUpdatedAt };
   });
+
+  // Invalidate in-flight checks and Show requests when navigation (including
+  // browser Back/Forward) switches views, even across a Back+Forward round trip.
+  useEffect(() => {
+    if (previousFilterKey.current === filterKey) {
+      return;
+    }
+    previousFilterKey.current = filterKey;
+    refreshSequence.current += 1;
+    showRequest.current += 1;
+    showingPending.current = false;
+    restoreFocus.current = false;
+    setIsShowingPending(false);
+    setSlowCheckView(undefined);
+  }, [filterKey]);
 
   const updateState = (
     changes: Partial<CaseQueueState>,
@@ -208,11 +274,19 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
     // one history entry per view is what Back steps through. window.location
     // is already updated by the first push, unlike the rendered router state.
     if (sameSearch(search, window.location.search)) {
-      return;
+      return false;
     }
-    setPendingChanges(0);
+    refreshSequence.current += 1;
+    setSlowCheckView(undefined);
+    setRefreshStatus(undefined);
+    showRequest.current += 1;
+    showingPending.current = false;
+    setIsShowingPending(false);
+    restoreFocus.current = false;
+    setPendingState({ viewKey: queueFilterKey(next), count: 0, failed: false });
     setRowAssignFailure(null);
     setSearchParams(new URLSearchParams(search), { replace });
+    return true;
   };
 
   // One tick for the interval and Refresh now: fetch the latest first page,
@@ -224,28 +298,95 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
       }
 
       const current = stateRef.current;
-      const parameters = listParams(current).toString();
-      // Without a loaded first page there is no snapshot to compare against.
       const snapshot = snapshotRef.current;
       if (snapshot === undefined) {
         return;
       }
 
+      const viewKey = queueFilterKey(current);
+      const request = refreshSequence.current + 1;
+      refreshSequence.current = request;
+      const slowTimer = window.setTimeout(() => {
+        if (refreshSequence.current === request) {
+          setSlowCheckView(viewKey);
+        }
+      }, SLOW_FEEDBACK_MILLISECONDS);
+
       try {
         const latest = await fetchLatestFirstPage(queryClient, current);
-        // The analyst may have changed the view while the page was in flight.
-        if (listParams(stateRef.current).toString() !== parameters) {
+        // The analyst may have changed the view while the check was in flight.
+        if (
+          refreshSequence.current !== request ||
+          queueFilterKey(stateRef.current) !== viewKey
+        ) {
           return;
         }
-        setPendingChanges(
-          countNewOrUpdated(snapshot.rows, latest.data, snapshot.loadedAt),
+        const nextCount = countNewOrUpdated(
+          snapshot.rows,
+          latest.data,
+          snapshot.loadedAt,
         );
+        setPendingState((currentPending) => ({
+          viewKey,
+          count: nextCount,
+          failed:
+            nextCount > 0 &&
+            currentPending.viewKey === viewKey &&
+            currentPending.failed,
+        }));
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["cases", "counts"] }),
           queryClient.invalidateQueries({ queryKey: ["cases", "histogram"] }),
         ]);
+        if (
+          refreshSequence.current !== request ||
+          queueFilterKey(stateRef.current) !== viewKey
+        ) {
+          return;
+        }
+        const countsState = queryClient.getQueryState([
+          "cases",
+          "counts",
+          countsParams(current).toString(),
+        ]);
+        const histogramState = detailOpenRef.current
+          ? undefined
+          : queryClient.getQueryState([
+              "cases",
+              "histogram",
+              histogramParams(current).toString(),
+            ]);
+        const hasRefreshError =
+          countsState?.status === "error" ||
+          histogramState?.status === "error";
+        setRefreshStatus((currentStatus) => {
+          const previousCheckedAt =
+            currentStatus?.viewKey === viewKey
+              ? currentStatus.checkedAt
+              : snapshot.loadedAt;
+          return {
+            viewKey,
+            checkedAt: hasRefreshError ? previousCheckedAt : Date.now(),
+            failed: false,
+          };
+        });
       } catch {
-        // The visible rows stay; the next tick tries again.
+        if (
+          refreshSequence.current !== request ||
+          queueFilterKey(stateRef.current) !== viewKey
+        ) {
+          return;
+        }
+        setRefreshStatus((currentStatus) =>
+          currentStatus?.viewKey === viewKey
+            ? { ...currentStatus, failed: true }
+            : { viewKey, checkedAt: snapshot.loadedAt, failed: true },
+        );
+      } finally {
+        window.clearTimeout(slowTimer);
+        if (refreshSequence.current === request) {
+          setSlowCheckView(undefined);
+        }
       }
     },
     [queryClient],
@@ -261,6 +402,16 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
     );
     return () => window.clearInterval(timer);
   }, [refreshTick, state.refresh]);
+
+  // Browser history changes do not pass through updateState. Zoom navigation
+  // is the only history move that keeps the pre-zoom range for Reset.
+  useEffect(() => {
+    if (zoomNavigation.current) {
+      zoomNavigation.current = false;
+      return;
+    }
+    setZoomOrigin(undefined);
+  }, [location.key]);
 
   useEffect(() => {
     if (!restoreFocus.current) {
@@ -287,16 +438,68 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   }, [caseNumber]);
 
   const showPendingChanges = async () => {
+    if (showingPending.current) {
+      return;
+    }
+    const viewKey = queueFilterKey(stateRef.current);
+    const request = showRequest.current + 1;
+    showRequest.current = request;
+    showingPending.current = true;
+    setIsShowingPending(true);
+    setPendingState((currentPending) => ({
+      ...currentPending,
+      viewKey,
+      failed: false,
+    }));
     // Refetching the infinite query keeps every loaded page; replacing it
     // with the latest first page would drop the pages Load more added.
     restoreFocus.current = true;
-    const result = await listQuery.refetch();
-    if (result.isError) {
-      // Keep the banner so the analyst can try again.
-      restoreFocus.current = false;
+    try {
+      const result = await listQuery.refetch();
+      if (
+        showRequest.current !== request ||
+        queueFilterKey(stateRef.current) !== viewKey
+      ) {
+        restoreFocus.current = false;
+        return;
+      }
+      if (result.isError) {
+        // Keep the banner so the analyst can try again.
+        restoreFocus.current = false;
+        setPendingState((currentPending) => ({
+          ...currentPending,
+          viewKey,
+          failed: true,
+        }));
+        return;
+      }
+      setPendingState({ viewKey, count: 0, failed: false });
+      setRefreshStatus({ viewKey, checkedAt: Date.now(), failed: false });
+    } finally {
+      if (showRequest.current === request) {
+        showingPending.current = false;
+        setIsShowingPending(false);
+      }
+    }
+  };
+
+  const handleZoom = (range: TimeRange) => {
+    const origin = zoomOrigin ?? { range: state.range };
+    zoomNavigation.current = true;
+    if (!updateState({ range }, false)) {
+      zoomNavigation.current = false;
       return;
     }
-    setPendingChanges(0);
+    setZoomOrigin(origin);
+  };
+
+  const resetZoom = () => {
+    if (zoomOrigin === undefined) {
+      return;
+    }
+    const range = zoomOrigin.range;
+    setZoomOrigin(undefined);
+    updateState({ range }, false);
   };
 
   const openCase = (item: CaseSummary) => {
@@ -305,7 +508,18 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   };
 
   const cases = listQuery.data?.pages.flatMap((page) => page.data) ?? [];
-  const listError = listQuery.isError ? listQuery.error : null;
+  const hasListData = listQuery.data !== undefined;
+  const pendingChanges =
+    pendingState.viewKey === filterKey ? pendingState.count : 0;
+  const showPendingFailure =
+    pendingState.viewKey === filterKey && pendingState.failed;
+  const currentRefreshStatus =
+    refreshStatus?.viewKey === filterKey ? refreshStatus : undefined;
+  const checkedAt =
+    currentRefreshStatus?.checkedAt ??
+    (hasListData ? listQuery.dataUpdatedAt : undefined);
+  const checkFailed = currentRefreshStatus?.failed ?? false;
+  const isSlowChecking = slowCheckView === filterKey;
   const listedIds = new Set(cases.map((item) => item.id));
   const selectedIds = new Set(
     [...selection.ids].filter((id) => listedIds.has(id)),
@@ -375,7 +589,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   };
 
   const assignRow = (item: CaseSummary) => {
-    if (me === undefined || pendingAssignments.current.has(item.id)) {
+    if (currentUser === undefined || pendingAssignments.current.has(item.id)) {
       return;
     }
     const cached = queryClient.getQueryData<CaseDetailData>(
@@ -390,7 +604,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
         caseId: item.id,
         caseNumber: item.caseNumber,
         request: {
-          assigneeId: assignee?.id === me.id ? null : me.id,
+          assigneeId: assignee?.id === currentUser.id ? null : currentUser.id,
           version,
         },
       },
@@ -436,287 +650,363 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
       <title>
         {detailOpen ? `Case #${caseNumber} · Simple SIEM` : "Cases · Simple SIEM"}
       </title>
-      <div className="@container">
+      <div className={detailOpen ? "@container h-full" : "@container"}>
+        {/* From 64rem an open case splits the height under the toolbar;
+            narrower, the page flows and main scrolls it. */}
         <div
           className={
-            detailOpen ? layoutGridClass(detailState.layout) : undefined
+            detailOpen
+              ? "@[64rem]:flex @[64rem]:h-full @[64rem]:flex-col"
+              : undefined
           }
         >
-          <div
-            ref={listPaneRef}
-            data-case-list
-            hidden={listHidden}
-            className={listPaneClass(detailOpen, detailState.layout)}
-          >
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
-              <h1
-                tabIndex={-1}
-                className="text-xl leading-8 font-semibold tracking-tight outline-none"
-              >
-                Cases
-              </h1>
-              <div className="flex min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:justify-end">
-                {usesTimeRange(state.tab) ? null : (
-                  <span className="text-xs text-muted-foreground max-lg:sr-only">
-                    Open work ignores the time range.
-                  </span>
-                )}
-                <TimeRangePicker
-                  range={state.range}
-                  field={state.field}
-                  timeZone={timeZone}
-                  onRangeChange={(range) => updateState({ range }, false)}
-                  onFieldChange={(field) => updateState({ field }, false)}
-                />
-                <div className="control-group">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+            <h1
+              tabIndex={-1}
+              className="text-xl leading-8 font-semibold tracking-tight outline-none"
+            >
+              Cases
+            </h1>
+            <div className="flex min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:justify-end">
+              {usesTimeRange(state.tab) ? null : (
+                <span className="text-xs text-muted-foreground max-lg:sr-only">
+                  Open work shows all dates.
+                </span>
+              )}
+              <TimeRangePicker
+                range={state.range}
+                field={state.field}
+                timeZone={timeZone}
+                isDisabled={!usesTimeRange(state.tab)}
+                onRangeChange={(range) => updateState({ range }, false)}
+                onFieldChange={(field) => updateState({ field }, false)}
+              />
+              {checkFailed ? (
+                <span
+                  role="alert"
+                  className="flex w-36 items-center justify-end gap-1 text-xs text-destructive max-sm:w-auto"
+                >
+                  Check failed
                   <Button
                     type="button"
                     variant="ghost"
-                    size="icon"
-                    aria-label="Refresh now"
+                    size="xs"
+                    aria-label="Retry check"
                     onClick={() => void refreshTick(true)}
                   >
-                    <RefreshCwIcon aria-hidden="true" />
+                    Retry
                   </Button>
-                  <Select
-                    value={state.refresh}
-                    onValueChange={(value) =>
-                      updateState({ refresh: value as RefreshInterval }, true)
+                </span>
+              ) : (
+                <span
+                  aria-live="polite"
+                  className="w-36 text-right text-xs whitespace-nowrap text-muted-foreground tabular-nums max-sm:sr-only"
+                >
+                  {isSlowChecking
+                    ? "Checking…"
+                    : checkedAt === undefined
+                      ? ""
+                      : `Checked ${formatCheckTime(checkedAt, timeZone)}`}
+                </span>
+              )}
+              <div className="control-group">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Refresh now"
+                  aria-busy={isSlowChecking || undefined}
+                  onClick={() => void refreshTick(true)}
+                >
+                  <RefreshCwIcon
+                    aria-hidden="true"
+                    className={
+                      isSlowChecking
+                        ? "animate-spin motion-reduce:animate-none"
+                        : undefined
                     }
+                  />
+                </Button>
+                <Select
+                  value={state.refresh}
+                  onValueChange={(value) =>
+                    updateState({ refresh: value as RefreshInterval }, true)
+                  }
+                >
+                  <SelectTrigger
+                    aria-label="Refresh interval"
+                    className="w-40 border-0 bg-transparent dark:bg-transparent"
                   >
-                    <SelectTrigger
-                      aria-label="Refresh interval"
-                      className="w-40 border-0 bg-transparent dark:bg-transparent"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent align="end">
-                      {REFRESH_OPTIONS.map((option) => (
-                        <SelectItem key={option.value} value={option.value}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    {REFRESH_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
             </div>
-
-            <Tabs
-              value={state.tab}
-              onValueChange={(value) =>
-                updateState({ tab: value as CaseTab }, false)
-              }
-              className="mt-4 gap-4"
-            >
-              <div className="-mx-4 overflow-x-auto border-b border-border px-4 sm:mx-0 sm:px-0">
-                <TabsList
-                  variant="line"
-                  aria-label="Status"
-                  className="h-10 gap-4 p-0"
-                >
-                  {TAB_OPTIONS.map((option) => {
-                    const count = countLabel(
-                      counts?.status[STATUS_KEYS[option.value]],
-                      counts?.cap,
-                    );
-                    return (
-                      <TabsTrigger
-                        key={option.value}
-                        value={option.value}
-                        className="group/status h-10 flex-none gap-2 px-0.5 after:bottom-[-1px]"
-                      >
-                        {option.label}
-                        {count === "" ? null : (
-                          <>
-                            {" "}
-                            <span className="inline-flex h-5 min-w-6 items-center justify-center rounded-md bg-muted px-1.5 text-xs font-medium tabular-nums text-muted-foreground group-data-active/status:bg-foreground group-data-active/status:text-background">
-                              {count}
-                            </span>
-                          </>
-                        )}
-                      </TabsTrigger>
-                    );
-                  })}
-                </TabsList>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                <div
-                  role="radiogroup"
-                  aria-label="Assignee scope"
-                  className="segmented"
-                >
-                  {SCOPE_OPTIONS.map((option) => {
-                    const count = countLabel(
-                      counts?.scope[option.value],
-                      counts?.cap,
-                    );
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={state.scope === option.value}
-                        className="segmented-item"
-                        onClick={() =>
-                          updateState({ scope: option.value }, false)
-                        }
-                      >
-                        {option.label}
-                        {count === "" ? null : (
-                          <>
-                            {" "}
-                            <span className="text-xs text-muted-foreground tabular-nums">
-                              {count}
-                            </span>
-                          </>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex items-center gap-2 sm:ml-auto">
-                  <Label
-                    htmlFor="case-sort"
-                    className="text-sm font-normal text-muted-foreground"
-                  >
-                    Sort
-                  </Label>
-                  <Select
-                    value={state.sort}
-                    onValueChange={(value) =>
-                      updateState({ sort: value as CaseSort }, true)
-                    }
-                  >
-                    <SelectTrigger id="case-sort" className="w-48">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent align="end">
-                      {SORT_OPTIONS.map((option) => (
-                        <SelectItem key={option.value} value={option.value}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-
-              {chartShown ? (
-                <div>
-                  <TrendChart
-                    histogram={histogramQuery.data}
-                    timeZone={timeZone}
-                    loading={histogramQuery.isPending}
-                    error={histogramQuery.isError}
-                    onRetry={() => void histogramQuery.refetch()}
-                    onZoom={(range) => updateState({ range }, false)}
-                  />
-                </div>
-              ) : null}
-
-              {caseNumber === undefined && rowAssignFailure !== null ? (
-                <CaseActionAlert
-                  failure={rowAssignFailure}
-                  onReload={reloadRow}
-                />
-              ) : null}
-
-              <TabsContent value={state.tab}>
-                {selectedIds.size > 0 ? (
-                  <div
-                    role="toolbar"
-                    aria-label="Selected cases"
-                    className="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
-                  >
-                    <span>{`${selectedIds.size} selected`}</span>
-                    <Button
-                      type="button"
-                      disabled={selectedIds.size > 100}
-                      onClick={openBulkClose}
-                    >
-                      {selectedIds.size > 100
-                        ? "Close selected (max 100)"
-                        : "Close selected"}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={clearSelection}
-                    >
-                      Clear selection
-                    </Button>
-                  </div>
-                ) : null}
-                {pendingChanges > 0 && (
-                  <div
-                    role="status"
-                    className="mb-3 flex items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
-                  >
-                    <span>{pendingLabel(pendingChanges)}</span>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={() => void showPendingChanges()}
-                    >
-                      Show
-                    </Button>
-                  </div>
-                )}
-                <CaseTable
-                  ref={tableRef}
-                  cases={cases}
-                  tab={state.tab}
-                  scope={state.scope}
-                  timeZone={timeZone}
-                  loading={listQuery.isPending}
-                  error={listError}
-                  selectedIds={selectedIds}
-                  onRetry={() => void listQuery.refetch()}
-                  onScopeChange={(next) => updateState({ scope: next }, false)}
-                  onLoadMore={
-                    listQuery.hasNextPage && listError === null
-                      ? () => void listQuery.fetchNextPage()
-                      : undefined
-                  }
-                  loadingMore={listQuery.isFetchingNextPage}
-                  onSelectCase={selectCase}
-                  onSelectAll={selectPage}
-                  onOpen={openCase}
-                  onAssign={assignRow}
-                  onClose={requestClose}
-                />
-              </TabsContent>
-            </Tabs>
           </div>
 
-          {caseNumber === undefined ? null : (
-            <div className={detailPaneClass(detailState.layout)}>
-              {rowAssignFailure === null ? null : (
-                <div className="mb-3">
-                  <CaseActionAlert
-                    failure={rowAssignFailure}
-                    onReload={reloadRow}
-                  />
-                </div>
-              )}
-              <CaseDetail
-                key={caseNumber}
-                caseNumber={caseNumber}
-                view={detailState.view}
-                layout={detailState.layout}
-                queueState={state}
-                timeZone={timeZone}
-                closeRequested={closeRequestedFor === caseNumber}
-                onCloseRequestHandled={() => setCloseRequestedFor(undefined)}
-                onViewChange={changeView}
-                onLayoutChange={changeLayout}
-                onClose={closeDetail}
-              />
+          {countsQuery.isError && (
+            <div
+              role="alert"
+              className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-1.5 text-xs"
+            >
+              <span>
+                {counts === undefined
+                  ? "Case counts could not be loaded."
+                  : "Case counts could not be refreshed."}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => void countsQuery.refetch()}
+              >
+                Retry counts
+              </Button>
             </div>
           )}
+
+          <Tabs
+            value={state.tab}
+            onValueChange={(value) =>
+              updateState({ tab: value as CaseTab }, false)
+            }
+            className={
+              detailOpen ? "mt-4 gap-4 @[64rem]:min-h-0 @[64rem]:flex-1" : "mt-4 gap-4"
+            }
+          >
+            <div className="-mx-4 overflow-x-auto border-b border-border px-4 sm:mx-0 sm:px-0">
+              <TabsList
+                variant="line"
+                aria-label="Status"
+                className="h-10 gap-4 p-0"
+              >
+                {TAB_OPTIONS.map((option) => {
+                  const count = countLabel(
+                    counts?.status[STATUS_KEYS[option.value]],
+                    counts?.cap,
+                  );
+                  return (
+                    <TabsTrigger
+                      key={option.value}
+                      value={option.value}
+                      className="group/status h-10 flex-none gap-2 px-0.5 after:bottom-0"
+                    >
+                      {option.label}
+                      {count === "" ? null : (
+                        <>
+                          {" "}
+                          <span className="inline-flex h-5 min-w-6 items-center justify-center rounded-md bg-muted px-1.5 text-xs font-medium tabular-nums text-muted-foreground group-data-active/status:bg-foreground group-data-active/status:text-background">
+                            {count}
+                          </span>
+                        </>
+                      )}
+                    </TabsTrigger>
+                  );
+                })}
+              </TabsList>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <div
+                role="radiogroup"
+                aria-label="Assignee scope"
+                className="segmented"
+              >
+                {SCOPE_OPTIONS.map((option) => {
+                  const count = countLabel(
+                    counts?.scope[option.value],
+                    counts?.cap,
+                  );
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={state.scope === option.value}
+                      className="segmented-item"
+                      onClick={() =>
+                        updateState({ scope: option.value }, false)
+                      }
+                    >
+                      {option.label}
+                      {count === "" ? null : (
+                        <>
+                          {" "}
+                          <span className="text-xs text-muted-foreground tabular-nums">
+                            {count}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2 sm:ml-auto">
+                <Label
+                  htmlFor="case-sort"
+                  className="text-sm font-normal text-muted-foreground"
+                >
+                  Sort
+                </Label>
+                <Select
+                  value={state.sort}
+                  onValueChange={(value) =>
+                    updateState({ sort: value as CaseSort }, true)
+                  }
+                >
+                  <SelectTrigger id="case-sort" className="w-48">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    {SORT_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            {rowAssignFailure === null ? null : (
+              <CaseActionAlert
+                failure={rowAssignFailure}
+                onReload={reloadRow}
+              />
+            )}
+
+            {selectedIds.size > 0 ? (
+              <div
+                role="toolbar"
+                aria-label="Selected cases"
+                className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
+              >
+                <span>{`${selectedIds.size} selected`}</span>
+                <Button
+                  type="button"
+                  disabled={selectedIds.size > MAX_BULK_CLOSE}
+                  onClick={openBulkClose}
+                >
+                  {selectedIds.size > MAX_BULK_CLOSE
+                    ? `Close selected (max ${MAX_BULK_CLOSE})`
+                    : "Close selected"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={clearSelection}
+                >
+                  Clear selection
+                </Button>
+              </div>
+            ) : null}
+            {pendingChanges > 0 && (
+              <div
+                role="status"
+                className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
+              >
+                <span>{pendingLabel(pendingChanges)}</span>
+                {showPendingFailure && (
+                  <span role="alert" className="text-xs text-destructive">
+                    Could not update the list.
+                  </span>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={isShowingPending}
+                  onClick={() => void showPendingChanges()}
+                >
+                  Show
+                </Button>
+              </div>
+            )}
+
+            {detailOpen ? null : (
+              <TrendChart
+                histogram={histogramQuery.data}
+                timeZone={timeZone}
+                loading={histogramQuery.isPending}
+                error={histogramQuery.isError}
+                canZoom={usesTimeRange(state.tab)}
+                timeWindowLabel={`${rangeLabel(state.range, timeZone)} · ${timeFieldLabel(state.field)}`}
+                onRetry={() => void histogramQuery.refetch()}
+                onZoom={handleZoom}
+                onReset={zoomOrigin === undefined ? undefined : resetZoom}
+              />
+            )}
+
+            <TabsContent
+              value={state.tab}
+              className={detailOpen ? "@[64rem]:min-h-0" : undefined}
+            >
+              <div className={splitLayoutClass}>
+                <div
+                  data-case-list
+                  hidden={listHidden}
+                  className={
+                    detailOpen
+                      ? "min-h-0 min-w-0 overflow-y-auto @max-[64rem]:hidden"
+                      : undefined
+                  }
+                >
+                  <CaseTable
+                    ref={tableRef}
+                    cases={cases}
+                    queueState={state}
+                    openCaseNumber={caseNumber}
+                    timeZone={timeZone}
+                    loading={listQuery.isPending}
+                    error={listError}
+                    selectedIds={selectedIds}
+                    onRetry={() => void listQuery.refetch()}
+                    onScopeChange={(next) =>
+                      updateState({ scope: next }, false)
+                    }
+                    onLoadMore={
+                      listQuery.hasNextPage && listError === null
+                        ? () => void listQuery.fetchNextPage()
+                        : undefined
+                    }
+                    loadingMore={listQuery.isFetchingNextPage}
+                    onSelectCase={selectCase}
+                    onSelectAll={selectPage}
+                    onOpen={openCase}
+                    onAssign={assignRow}
+                    onClose={requestClose}
+                  />
+                </div>
+
+                {caseNumber === undefined ? null : (
+                  <div className="min-w-0 overflow-x-clip @[64rem]:min-h-0 @[64rem]:overflow-x-hidden @[64rem]:overflow-y-auto">
+                    <CaseDetail
+                      key={caseNumber}
+                      caseNumber={caseNumber}
+                      view={detailState.view}
+                      layout={detailState.layout}
+                      queueState={state}
+                      timeZone={timeZone}
+                      closeRequested={closeRequestedFor === caseNumber}
+                      onCloseRequestHandled={() =>
+                        setCloseRequestedFor(undefined)
+                      }
+                      onViewChange={changeView}
+                      onLayoutChange={changeLayout}
+                      onClose={closeDetail}
+                    />
+                  </div>
+                )}
+              </div>
+            </TabsContent>
+          </Tabs>
         </div>
       </div>
 
@@ -747,53 +1037,6 @@ function queueFilterKey(state: CaseQueueState): string {
   ].join("|");
 }
 
-const SPLIT_PANE_HEIGHT =
-  "@[80rem]:h-[calc(100svh-3.5rem-3rem)] @[80rem]:overflow-y-auto";
-
-function layoutGridClass(layout: CaseDetailLayout): string {
-  return layout === "full"
-    ? "grid gap-6"
-    : "grid gap-6 @max-[80rem]:gap-0 @[80rem]:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]";
-}
-
-function listPaneClass(
-  detailOpen: boolean,
-  layout: CaseDetailLayout,
-): string {
-  if (!detailOpen || layout === "full") {
-    return "min-w-0";
-  }
-  return `min-w-0 @max-[80rem]:hidden ${SPLIT_PANE_HEIGHT}`;
-}
-
-/** A hidden pane has width 0; Recharts must not render into that empty box. */
-function usePaneCollapsed(ref: RefObject<HTMLElement | null>): boolean {
-  const [collapsed, setCollapsed] = useState(false);
-
-  useEffect(() => {
-    const element = ref.current;
-    if (element === null) {
-      return;
-    }
-    const observer = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (entry !== undefined) {
-        setCollapsed(entry.contentRect.width === 0);
-      }
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [ref]);
-
-  return collapsed;
-}
-
-function detailPaneClass(layout: CaseDetailLayout): string {
-  return layout === "split"
-    ? `min-w-0 overflow-x-hidden ${SPLIT_PANE_HEIGHT}`
-    : "min-w-0 overflow-x-hidden";
-}
-
 function countLabel(
   value: number | undefined,
   cap: number | undefined,
@@ -811,6 +1054,21 @@ function pendingLabel(count: number): string {
   return `${count} new or updated case${count === 1 ? "" : "s"}`;
 }
 
+function formatCheckTime(
+  timestamp: number,
+  timeZone: "utc" | "local",
+): string {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+    timeZone: timeZone === "utc" ? "UTC" : undefined,
+  });
+  const clock = formatter.format(new Date(timestamp));
+  return timeZone === "utc" ? `${clock} UTC` : clock;
+}
+
 function refreshPaused(): boolean {
   if (document.visibilityState === "hidden") {
     return true;
@@ -818,11 +1076,7 @@ function refreshPaused(): boolean {
   if (isTextEntryTarget(document.activeElement)) {
     return true;
   }
-  return (
-    document.querySelector(
-      '[role="dialog"], [data-radix-popper-content-wrapper]',
-    ) !== null
-  );
+  return hasOpenOverlay();
 }
 
 function sameSearch(left: string, right: string): boolean {

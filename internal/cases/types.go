@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
+	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
 	"gorm.io/gorm"
 )
 
@@ -85,11 +86,11 @@ const (
 
 // Limits of the case reads. Group 3 validates query strings against them.
 const (
-	DefaultListLimit = 50
-	MaxListLimit     = 200
-	MaxFilterValues  = 50
-	MaxQueryRunes    = 200
-	MaxCursorBytes   = 512
+	DefaultListLimit = paging.DefaultLimit
+	MaxListLimit     = paging.MaxLimit
+	MaxFilterValues  = paging.MaxFilterValues
+	MaxQueryRunes    = paging.MaxQueryRunes
+	MaxCursorBytes   = paging.MaxCursorBytes
 	CountsCap        = 1000
 
 	MaxConclusionRunes   = 10000
@@ -156,7 +157,7 @@ var (
 var (
 	// ErrInvalidCursor is returned for a cursor that is malformed or was built
 	// for other filters.
-	ErrInvalidCursor = invalid("cursor", "invalid cursor")
+	ErrInvalidCursor = paging.ErrInvalidCursor
 
 	// ErrInvalidAssignee is returned for an assignee who is missing, disabled,
 	// or cannot read cases.
@@ -164,10 +165,7 @@ var (
 )
 
 // ValidationError names the request parameter a rejected input belongs to.
-type ValidationError struct {
-	Parameter string
-	Message   string
-}
+type ValidationError = paging.ValidationError
 
 // Transition is one allowed status move.
 type Transition struct {
@@ -213,19 +211,6 @@ type ListFilter struct {
 	Sort           string
 	Limit          *int
 	Cursor         string
-}
-
-// cursorPayload is the JSON a keyset cursor carries.
-type cursorPayload struct {
-	SortValue string `json:"s"`
-	ID        string `json:"i"`
-	Filter    string `json:"f"`
-}
-
-// cursorKey is a decoded cursor with its sort value parsed.
-type cursorKey struct {
-	SortValue time.Time
-	ID        string
 }
 
 // filterHashInput is the canonical encoding a list cursor's hash covers.
@@ -582,10 +567,6 @@ func validSeverity(severity alerts.Severity) bool {
 	default:
 		return false
 	}
-}
-
-func (validation ValidationError) Error() string {
-	return validation.Parameter + ": " + validation.Message
 }
 
 // NewService builds the case service. publicURL is the externally reachable

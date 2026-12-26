@@ -3,23 +3,18 @@ package cases
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
+	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
 	"gorm.io/gorm"
 )
 
@@ -148,6 +143,7 @@ func (service *Service) AlertCreated(ctx context.Context, tx *gorm.DB, alert ale
 		}
 	}
 
+	service.clearCountsCache()
 	return alerts.CaseOutcome{GuardrailTripped: guardrailTripped}, nil
 }
 
@@ -369,16 +365,6 @@ func transitionAllowed(from, to, trigger string) bool {
 	return slices.Contains(transitions, Transition{From: from, To: to, Trigger: trigger})
 }
 
-// offsetPattern matches the relative-time grammar of the console.
-var offsetPattern = regexp.MustCompile(`^now-([1-9]\d*)([mhdw])$`)
-
-var offsetUnits = map[string]time.Duration{
-	"m": time.Minute,
-	"h": time.Hour,
-	"d": 24 * time.Hour,
-	"w": 7 * 24 * time.Hour,
-}
-
 // timeFieldColumns maps the contract's time field names to columns. Only a
 // value found here may reach a query.
 var timeFieldColumns = map[string]string{
@@ -424,50 +410,6 @@ const selectCaseSummary = `
 	FROM cases
 	LEFT JOIN users AS assignee ON assignee.id = cases.assignee_user_id`
 
-// ParseTime resolves a contract time expression against now. Accepted forms
-// are now, now-<n><m|h|d|w> with a positive count, now/d, now/w, and any RFC
-// 3339 time whose UTC offset is zero. Anything else is an error.
-func ParseTime(value string, now time.Time) (time.Time, error) {
-	now = now.UTC()
-	switch value {
-	case "now":
-		return now, nil
-	case "now/d":
-		return startOfUTCDay(now), nil
-	case "now/w":
-		daysSinceMonday := (int(now.Weekday()) + 6) % 7
-		return startOfUTCDay(now).AddDate(0, 0, -daysSinceMonday), nil
-	}
-
-	if match := offsetPattern.FindStringSubmatch(value); match != nil {
-		count, err := strconv.ParseInt(match[1], 10, 64)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("time %q is out of range", value)
-		}
-		unit := offsetUnits[match[2]]
-		// A count whose duration would overflow must be rejected, never
-		// wrapped into a time near now.
-		if count > math.MaxInt64/int64(unit) {
-			return time.Time{}, fmt.Errorf("time %q is out of range", value)
-		}
-		return now.Add(-time.Duration(count) * unit), nil
-	}
-
-	parsed, err := time.Parse(time.RFC3339, value)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("time %q is not a supported expression", value)
-	}
-	if _, offset := parsed.Zone(); offset != 0 {
-		return time.Time{}, fmt.Errorf("time %q must be UTC (Z or +00:00)", value)
-	}
-	return parsed.UTC(), nil
-}
-
-// startOfUTCDay is midnight of now's UTC day.
-func startOfUTCDay(now time.Time) time.Time {
-	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-}
-
 // invalid builds a ValidationError for a request parameter.
 func invalid(parameter, format string, args ...any) ValidationError {
 	return ValidationError{Parameter: parameter, Message: fmt.Sprintf(format, args...)}
@@ -480,8 +422,8 @@ func ValidateListFilter(filter ListFilter) error {
 	if err := validateFilterValues(filter); err != nil {
 		return err
 	}
-	if filter.Limit != nil && (*filter.Limit < 1 || *filter.Limit > MaxListLimit) {
-		return invalid("limit", "limit must be 1 to %d", MaxListLimit)
+	if _, err := paging.NormalizeLimit(filter.Limit); err != nil {
+		return err
 	}
 	return nil
 }
@@ -499,15 +441,8 @@ func validateFilterValues(filter ListFilter) error {
 		{"outcome", filter.Outcomes},
 	}
 	for _, list := range lists {
-		if len(list.values) > MaxFilterValues {
-			return invalid(list.parameter, "%s accepts at most %d values", list.parameter, MaxFilterValues)
-		}
-		seen := make(map[string]struct{}, len(list.values))
-		for _, value := range list.values {
-			if _, duplicate := seen[value]; duplicate {
-				return invalid(list.parameter, "%s lists %q twice", list.parameter, value)
-			}
-			seen[value] = struct{}{}
+		if err := paging.ValidateValues(list.parameter, list.values); err != nil {
+			return err
 		}
 	}
 
@@ -542,18 +477,11 @@ func validateFilterValues(filter ListFilter) error {
 		}
 	}
 
-	if !utf8.ValidString(filter.Query) || strings.ContainsRune(filter.Query, 0) {
-		return invalid("q", "q must be UTF-8 text without NUL characters")
+	query, err := paging.NormalizeQuery(filter.Query)
+	if err != nil {
+		return err
 	}
-
-	query := strings.TrimSpace(filter.Query)
-	if filter.Query != "" && query == "" {
-		return invalid("q", "q must be 1 to %d characters after trimming", MaxQueryRunes)
-	}
-	if utf8.RuneCountInString(query) > MaxQueryRunes {
-		return invalid("q", "q must be 1 to %d characters after trimming", MaxQueryRunes)
-	}
-	if allDigits(query) {
+	if paging.AllDigits(query) {
 		if _, err := strconv.ParseInt(query, 10, 64); err != nil {
 			return invalid("q", "the case number is too large")
 		}
@@ -606,9 +534,9 @@ func (service *Service) List(ctx context.Context, actorUserID string, filter Lis
 	filterHash := listFilterHash(filter, actorUserID)
 	limit := *filter.Limit
 
-	var key *cursorKey
+	var key *paging.CursorKey
 	if filter.Cursor != "" {
-		decoded, err := parseCursor(filter.Cursor, filterHash, audit.ValidID)
+		decoded, err := paging.ParseCursor(filter.Cursor, filterHash, audit.ValidID)
 		if err != nil {
 			return CasePage{}, err
 		}
@@ -625,7 +553,7 @@ func (service *Service) List(ctx context.Context, actorUserID string, filter Lis
 		return CasePage{}, fmt.Errorf("list cases: %w", err)
 	}
 
-	rows, nextCursor := trimPage(rows, limit, filterHash, func(row summaryRow) (time.Time, string) {
+	rows, nextCursor := paging.TrimPage(rows, limit, filterHash, func(row summaryRow) (time.Time, string) {
 		return row.sortValue(filter.Sort), row.ID
 	})
 	page := CasePage{Items: make([]CaseSummary, 0, len(rows)), NextCursor: nextCursor, Limit: limit}
@@ -636,7 +564,7 @@ func (service *Service) List(ctx context.Context, actorUserID string, filter Lis
 }
 
 // listQuery builds the statement and arguments of one case list page.
-func listQuery(filter ListFilter, actorUserID string, key *cursorKey) (string, []any, error) {
+func listQuery(filter ListFilter, actorUserID string, key *paging.CursorKey) (string, []any, error) {
 	conditions, arguments, err := caseConditions(filter, actorUserID)
 	if err != nil {
 		return "", nil, err
@@ -694,12 +622,12 @@ func caseConditions(filter ListFilter, actorUserID string) ([]string, []any, err
 		arguments = append(arguments, filter.Outcomes)
 	}
 	if filter.Query != "" {
-		if allDigits(filter.Query) {
+		if paging.AllDigits(filter.Query) {
 			number, _ := strconv.ParseInt(filter.Query, 10, 64)
 			conditions = append(conditions, "cases.case_number = ?")
 			arguments = append(arguments, number)
 		} else {
-			pattern := strings.ToLower(escapeLike(filter.Query)) + "%"
+			pattern := strings.ToLower(paging.EscapeLike(filter.Query)) + "%"
 			conditions = append(conditions, `lower(cases.title) LIKE ? ESCAPE '\'`)
 			arguments = append(arguments, pattern)
 		}
@@ -726,74 +654,10 @@ func where(conditions []string) string {
 	return " WHERE " + strings.Join(conditions, " AND ")
 }
 
-// escapeLike makes the three LIKE metacharacters match literally under
-// ESCAPE '\', as the user directory does.
-func escapeLike(value string) string {
-	value = strings.ReplaceAll(value, `\`, `\\`)
-	value = strings.ReplaceAll(value, `%`, `\%`)
-	return strings.ReplaceAll(value, `_`, `\_`)
-}
-
-// allDigits reports whether value is a non-empty run of ASCII digits.
-func allDigits(value string) bool {
-	if value == "" {
-		return false
-	}
-	for _, character := range value {
-		if character < '0' || character > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// encodeCursor builds a keyset cursor of sortValue, id, and filterHash.
-func encodeCursor(sortValue time.Time, id, filterHash string) string {
-	encoded, _ := json.Marshal(cursorPayload{
-		SortValue: sortValue.UTC().Format(time.RFC3339Nano),
-		ID:        id,
-		Filter:    filterHash,
-	})
-	return base64.RawURLEncoding.EncodeToString(encoded)
-}
-
-// parseCursor decodes the shared cursor envelope, checks its filter hash, and
-// applies the reader's id rule.
-func parseCursor(cursor, filterHash string, validID func(string) bool) (cursorKey, error) {
-	if len(cursor) > MaxCursorBytes {
-		return cursorKey{}, ErrInvalidCursor
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(cursor)
-	if err != nil {
-		return cursorKey{}, ErrInvalidCursor
-	}
-	var payload cursorPayload
-	if err := json.Unmarshal(decoded, &payload); err != nil {
-		return cursorKey{}, ErrInvalidCursor
-	}
-	sortValue, err := time.Parse(time.RFC3339Nano, payload.SortValue)
-	if err != nil || !validID(payload.ID) || payload.Filter != filterHash {
-		return cursorKey{}, ErrInvalidCursor
-	}
-	return cursorKey{SortValue: sortValue.UTC(), ID: payload.ID}, nil
-}
-
 // validTimelineCursorID accepts the opaque ids the timeline issues.
 func validTimelineCursorID(id string) bool {
 	return len(id) <= maxCursorIDBytes &&
 		(strings.HasPrefix(id, "ev_") || strings.HasPrefix(id, "ac_"))
-}
-
-// trimPage returns at most limit rows and the cursor that continues after the
-// last kept row. rows holds limit + 1 fetched rows.
-func trimPage[Row any](rows []Row, limit int, filterHash string, key func(Row) (time.Time, string)) ([]Row, *string) {
-	if len(rows) <= limit {
-		return rows, nil
-	}
-	rows = rows[:limit]
-	sortValue, id := key(rows[limit-1])
-	cursor := encodeCursor(sortValue, id, filterHash)
-	return rows, &cursor
 }
 
 // listFilterHash is the hex SHA-256 of the canonical filter, so a cursor only
@@ -816,19 +680,7 @@ func listFilterHash(filter ListFilter, actorUserID string) string {
 		input.ActorUserID = actorUserID
 	}
 	encoded, _ := json.Marshal(input)
-	return hashParts(string(encoded))
-}
-
-// hashParts hashes length-prefixed parts, so no two part lists encode alike.
-func hashParts(parts ...string) string {
-	var builder strings.Builder
-	for _, part := range parts {
-		builder.WriteString(strconv.Itoa(len(part)))
-		builder.WriteByte(':')
-		builder.WriteString(part)
-	}
-	digest := sha256.Sum256([]byte(builder.String()))
-	return hex.EncodeToString(digest[:])
+	return paging.HashParts(string(encoded))
 }
 
 // sortedValues returns a sorted copy, so equivalent filters hash alike.
@@ -1004,7 +856,7 @@ const (
 // Get returns one case by its id or its case number.
 func (service *Service) Get(ctx context.Context, ref string) (CaseDetail, error) {
 	database := service.database.WithContext(ctx)
-	if allDigits(ref) {
+	if paging.AllDigits(ref) {
 		number, err := strconv.ParseInt(ref, 10, 64)
 		if err != nil {
 			return CaseDetail{}, ErrCaseNotFound
@@ -1074,7 +926,7 @@ func (row detailRow) detail() CaseDetail {
 
 // ListAlerts returns one page of a case's alerts, oldest first event first.
 func (service *Service) ListAlerts(ctx context.Context, caseID string, limit *int, cursor string) (AlertPage, error) {
-	pageLimit, err := normalizePageLimit(limit)
+	pageLimit, err := paging.NormalizeLimit(limit)
 	if err != nil {
 		return AlertPage{}, err
 	}
@@ -1086,10 +938,10 @@ func (service *Service) ListAlerts(ctx context.Context, caseID string, limit *in
 		return AlertPage{}, ErrCaseNotFound
 	}
 
-	filterHash := hashParts("case-alerts", caseID)
-	var key *cursorKey
+	filterHash := paging.HashParts("case-alerts", caseID)
+	var key *paging.CursorKey
 	if cursor != "" {
-		decoded, err := parseCursor(cursor, filterHash, audit.ValidID)
+		decoded, err := paging.ParseCursor(cursor, filterHash, audit.ValidID)
 		if err != nil {
 			return AlertPage{}, err
 		}
@@ -1110,7 +962,7 @@ func (service *Service) ListAlerts(ctx context.Context, caseID string, limit *in
 		return AlertPage{}, fmt.Errorf("list case alerts: %w", err)
 	}
 
-	rows, nextCursor := trimPage(rows, pageLimit, filterHash, func(row alertSummaryRow) (time.Time, string) {
+	rows, nextCursor := paging.TrimPage(rows, pageLimit, filterHash, func(row alertSummaryRow) (time.Time, string) {
 		return row.FirstEventAt, row.ID
 	})
 	page := AlertPage{Items: make([]AlertSummary, 0, len(rows)), NextCursor: nextCursor, Limit: pageLimit}
@@ -1145,7 +997,7 @@ func (service *Service) Timeline(ctx context.Context, caseID string, kind string
 	default:
 		return TimelinePage{}, invalid("kind", "kind %q is not EVIDENCE or ACTIVITY", kind)
 	}
-	pageLimit, err := normalizePageLimit(limit)
+	pageLimit, err := paging.NormalizeLimit(limit)
 	if err != nil {
 		return TimelinePage{}, err
 	}
@@ -1157,10 +1009,10 @@ func (service *Service) Timeline(ctx context.Context, caseID string, kind string
 		return TimelinePage{}, ErrCaseNotFound
 	}
 
-	filterHash := hashParts("case-timeline", caseID, kind)
-	var key *cursorKey
+	filterHash := paging.HashParts("case-timeline", caseID, kind)
+	var key *paging.CursorKey
 	if cursor != "" {
-		decoded, err := parseCursor(cursor, filterHash, validTimelineCursorID)
+		decoded, err := paging.ParseCursor(cursor, filterHash, validTimelineCursorID)
 		if err != nil {
 			return TimelinePage{}, err
 		}
@@ -1190,7 +1042,7 @@ func (service *Service) Timeline(ctx context.Context, caseID string, kind string
 		return TimelinePage{}, fmt.Errorf("read case timeline: %w", err)
 	}
 
-	rows, nextCursor := trimPage(rows, pageLimit, filterHash, func(row timelineRow) (time.Time, string) {
+	rows, nextCursor := paging.TrimPage(rows, pageLimit, filterHash, func(row timelineRow) (time.Time, string) {
 		return row.At, row.ID
 	})
 	page := TimelinePage{Items: make([]TimelineEntry, 0, len(rows)), NextCursor: nextCursor, Limit: pageLimit}
@@ -1371,6 +1223,7 @@ func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, 
 	if err != nil {
 		return CaseDetail{}, err
 	}
+	service.clearCountsCache()
 	return detail, nil
 }
 
@@ -1503,7 +1356,7 @@ func countsStatus(status string) (string, error) {
 
 // countsCacheKey holds the user and the base filter the counts depend on.
 func countsCacheKey(actorUserID string, base ListFilter, status string) string {
-	return hashParts("counts", actorUserID, listFilterHash(base, actorUserID), status)
+	return paging.HashParts("counts", actorUserID, listFilterHash(base, actorUserID), status)
 }
 
 // cachedCounts returns a live cache entry.
@@ -1535,6 +1388,14 @@ func (service *Service) storeCounts(key string, value Counts) {
 		clear(service.countsCache)
 	}
 	service.countsCache[key] = countsCacheEntry{value: value, expiresAt: now.Add(countsCacheTTL)}
+}
+
+// clearCountsCache drops cached counts after a write on this process so the
+// next read reflects the change immediately.
+func (service *Service) clearCountsCache() {
+	service.countsLock.Lock()
+	defer service.countsLock.Unlock()
+	clear(service.countsCache)
 }
 
 var histogramIntervals = []histogramInterval{
@@ -1678,16 +1539,4 @@ func userCaseEvent(eventType, caseID, userID string, payload map[string]any) out
 		SubjectID: caseID,
 		Payload:   payload,
 	}
-}
-
-// normalizePageLimit applies the default and bounds of the cursor pages. A nil
-// limit is absent and takes the default.
-func normalizePageLimit(limit *int) (int, error) {
-	if limit == nil {
-		return DefaultListLimit, nil
-	}
-	if *limit < 1 || *limit > MaxListLimit {
-		return 0, invalid("limit", "limit must be 1 to %d", MaxListLimit)
-	}
-	return *limit, nil
 }
