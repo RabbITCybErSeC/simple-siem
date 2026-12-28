@@ -241,7 +241,7 @@ func readCaseRows(t *testing.T, databaseConnection *gorm.DB) []caseRowForTest {
 		SELECT cases.case_number, cases.title, cases.severity,
 		       cases.assignee_user_id::text AS assignee_user_id,
 		       cases.first_event_at, cases.last_event_at,
-		       alerts.identity->>'metadata.product_log_id' AS incident_id
+		       alerts.identity->>'metadata.uid' AS incident_id
 		FROM cases
 		JOIN case_alerts ON case_alerts.case_id = cases.id
 		JOIN alerts ON alerts.id = case_alerts.alert_id
@@ -427,7 +427,7 @@ func assertPurposeTable(t *testing.T, fixture *seedFixture, manifest Manifest, n
 		FROM cases
 		JOIN case_alerts ON case_alerts.case_id = cases.id
 		JOIN alerts ON alerts.id = case_alerts.alert_id
-		WHERE alerts.identity->>'metadata.product_log_id' LIKE 'queue-%'
+		WHERE alerts.identity->>'metadata.uid' LIKE 'queue-%'
 		  AND cases.last_event_at >= ?`, now.Add(-24*time.Hour)).Scan(&recentQueueSeverities).Error
 	if err != nil {
 		t.Fatalf("count recent queue severities: %v", err)
@@ -452,17 +452,17 @@ func assertMarkupSubject(t *testing.T, fixture *seedFixture, manifest Manifest) 
 		t.Fatalf("read markup alert subject: %v", err)
 	}
 	var decoded struct {
-		Target struct {
+		Actor struct {
 			User struct {
-				UserID string `json:"userid"`
+				Name string `json:"name"`
 			} `json:"user"`
-		} `json:"target"`
+		} `json:"actor"`
 	}
 	if err := json.Unmarshal([]byte(subject), &decoded); err != nil {
 		t.Fatalf("decode markup subject %q: %v", subject, err)
 	}
-	if decoded.Target.User.UserID != markupUserID {
-		t.Fatalf("markup subject user id = %q, want %q", decoded.Target.User.UserID, markupUserID)
+	if decoded.Actor.User.Name != markupUserID {
+		t.Fatalf("markup subject user name = %q, want %q", decoded.Actor.User.Name, markupUserID)
 	}
 }
 
@@ -540,8 +540,8 @@ func assertExpiredEvidence(t *testing.T, fixture *seedFixture, manifest Manifest
 		if item.SourceID == "" {
 			t.Fatal("expiredEvidence timeline item has no source id")
 		}
-		if string(item.UDM) != "null" {
-			t.Fatalf("expiredEvidence timeline UDM = %s, want null", item.UDM)
+		if string(item.OCSF) != "null" {
+			t.Fatalf("expiredEvidence timeline OCSF = %s, want null", item.OCSF)
 		}
 	}
 }
@@ -560,16 +560,16 @@ func assertLongEvidenceValue(t *testing.T, manifest Manifest, timeline *cases.Se
 	longValue := strings.Repeat("a", longEvidenceRunes)
 	for _, item := range page.Items {
 		var event struct {
-			Target struct {
+			Actor struct {
 				User struct {
-					UserID string `json:"userid"`
+					Name string `json:"name"`
 				} `json:"user"`
-			} `json:"target"`
+			} `json:"actor"`
 		}
-		if err := json.Unmarshal(item.UDM, &event); err != nil {
-			t.Fatalf("decode manyEvidence UDM: %v", err)
+		if err := json.Unmarshal(item.OCSF, &event); err != nil {
+			t.Fatalf("decode manyEvidence OCSF: %v", err)
 		}
-		if event.Target.User.UserID == longValue {
+		if event.Actor.User.Name == longValue {
 			return
 		}
 	}

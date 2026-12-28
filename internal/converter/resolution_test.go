@@ -155,6 +155,9 @@ func TestMatches(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
+			if test.mapping.Constants == nil {
+				test.mapping.Constants = map[string]string{"class_uid": "3002"}
+			}
 			compiled, err := compileMapping(test.mapping)
 			if err != nil {
 				t.Fatalf("compileMapping: %v", err)

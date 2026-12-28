@@ -25,7 +25,7 @@ func TestParseDetectionManifest(t *testing.T) {
 		InitialStatus: "SHADOW",
 		Inputs: []DetectionInput{{
 			Dataset:        "auth_events",
-			EventTypes:     []string{"USER_LOGIN"},
+			TypeUIDs:       []int{300201},
 			OnStalledInput: "wait",
 		}},
 		Window: DetectionWindow{
@@ -42,8 +42,8 @@ func TestParseDetectionManifest(t *testing.T) {
 			Mode:                  "MERGE",
 			IdentitySchemaVersion: 1,
 			IdentityFields: []IdentityField{
-				{Path: "target.user.userid", Required: true},
-				{Path: "target.hostname", Fallback: "target.ip"},
+				{Path: "user.name", Required: true},
+				{Path: "dst_endpoint.hostname", Fallback: "dst_endpoint.ip"},
 			},
 			CoalesceWindow: Duration(2 * time.Hour),
 			MaxAlertSpan:   Duration(24 * time.Hour),
@@ -112,7 +112,7 @@ func TestParseDetectionManifest(t *testing.T) {
 		{
 			name: "no inputs",
 			replacements: [][2]string{{
-				"inputs:\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n    onStalledInput: wait\n",
+				"inputs:\n  - dataset: auth_events\n    typeUids: [300201]\n    onStalledInput: wait\n",
 				"inputs: []\n",
 			}},
 			wantErrors: []string{"inputs", "at least one input"},
@@ -121,7 +121,7 @@ func TestParseDetectionManifest(t *testing.T) {
 			name: "duplicate input dataset",
 			replacements: [][2]string{{
 				"    onStalledInput: wait\n",
-				"    onStalledInput: wait\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n",
+				"    onStalledInput: wait\n  - dataset: auth_events\n    typeUids: [300201]\n",
 			}},
 			wantErrors: []string{"inputs[1].dataset", "duplicate"},
 		},
@@ -131,14 +131,19 @@ func TestParseDetectionManifest(t *testing.T) {
 			wantErrors:   []string{"inputs[0].dataset", "invalid dataset name"},
 		},
 		{
-			name:         "empty event types",
-			replacements: [][2]string{{"eventTypes: [USER_LOGIN]", "eventTypes: []"}},
-			wantErrors:   []string{"inputs[0].eventTypes", "at least one event type"},
+			name:         "empty type uids",
+			replacements: [][2]string{{"typeUids: [300201]", "typeUids: []"}},
+			wantErrors:   []string{"inputs[0].typeUids", "at least one typeUid"},
 		},
 		{
-			name:         "empty event type",
-			replacements: [][2]string{{"eventTypes: [USER_LOGIN]", `eventTypes: [""]`}},
-			wantErrors:   []string{"inputs[0].eventTypes[0]", "must not be empty"},
+			name:         "non-positive type uid",
+			replacements: [][2]string{{"typeUids: [300201]", "typeUids: [0]"}},
+			wantErrors:   []string{"inputs[0].typeUids[0]", "must be positive"},
+		},
+		{
+			name:         "negative type uid",
+			replacements: [][2]string{{"typeUids: [300201]", "typeUids: [-1]"}},
+			wantErrors:   []string{"inputs[0].typeUids[0]", "must be positive"},
 		},
 		{
 			name:         "run partial stalled input policy",
@@ -208,7 +213,7 @@ func TestParseDetectionManifest(t *testing.T) {
 		{
 			name: "no identity fields",
 			replacements: [][2]string{{
-				"  identityFields:\n    - path: target.user.userid\n      required: true\n    - path: target.hostname\n      fallback: target.ip\n",
+				"  identityFields:\n    - path: user.name\n      required: true\n    - path: dst_endpoint.hostname\n      fallback: dst_endpoint.ip\n",
 				"  identityFields: []\n",
 			}},
 			wantErrors: []string{"alerting.identityFields", "at least one identity field"},
@@ -220,12 +225,12 @@ func TestParseDetectionManifest(t *testing.T) {
 		},
 		{
 			name:         "empty identity path",
-			replacements: [][2]string{{"path: target.hostname", `path: ""`}},
+			replacements: [][2]string{{"path: dst_endpoint.hostname", `path: ""`}},
 			wantErrors:   []string{"alerting.identityFields[1].path", "must not be empty"},
 		},
 		{
 			name:         "duplicate identity path",
-			replacements: [][2]string{{"path: target.hostname", "path: target.user.userid"}},
+			replacements: [][2]string{{"path: dst_endpoint.hostname", "path: user.name"}},
 			wantErrors:   []string{"alerting.identityFields[1].path", "duplicate identity path"},
 		},
 		{
@@ -292,7 +297,7 @@ func TestValidateDetections(t *testing.T) {
 	files := Files{Pipelines: []Pipeline{{
 		ID: "auth-events",
 		Outputs: map[string]Output{
-			"auth_events": {From: "udm.auth_events", Retention: durationPointer(72 * time.Hour)},
+			"auth_events": {From: "ocsf.auth_events", Retention: durationPointer(72 * time.Hour)},
 		},
 	}}}
 
@@ -335,7 +340,7 @@ func TestValidateDetections(t *testing.T) {
 			files: Files{Pipelines: []Pipeline{{
 				ID: "auth-events",
 				Outputs: map[string]Output{
-					"auth_events": {From: "udm.auth_events", Retention: durationPointer(time.Hour)},
+					"auth_events": {From: "ocsf.auth_events", Retention: durationPointer(time.Hour)},
 				},
 			}}},
 			manifests:  []DetectionManifest{manifest("brute-force-then-success", "auth_events", 2*time.Hour)},

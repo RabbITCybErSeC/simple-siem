@@ -1662,14 +1662,14 @@ fetchers:
       index: auth-*
       query_template: auth-logins
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
 `
 	validPipeline = `id: auth-events
 version: 0.1.0
@@ -1692,14 +1692,14 @@ fetchers:
       batch: 10
       active: true
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
 `
 )
 
@@ -1726,6 +1726,8 @@ func writeFile(t *testing.T, path string, content string) {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
+
+const legacyStreamPrefix = "u" + "dm."
 
 func TestPipelines(t *testing.T) {
 	tests := []struct {
@@ -1784,7 +1786,7 @@ func TestPipelines(t *testing.T) {
 			name: "pipelines sorted by id",
 			prepare: func(t *testing.T) string {
 				second := strings.ReplaceAll(minimalPipeline, "auth-events", "z-events")
-				second = strings.ReplaceAll(second, "udm.auth_events", "udm.z_events")
+				second = strings.ReplaceAll(second, "ocsf.auth_events", "ocsf.z_events")
 				second = strings.ReplaceAll(second, "auth_events:", "z_events:")
 				return pipelineConfig(t, map[string]string{
 					"b.yaml": second,
@@ -1841,14 +1843,14 @@ func TestPipelines(t *testing.T) {
 			name: "max catch up beyond the output retention",
 			pipeline: strings.ReplaceAll(strings.ReplaceAll(validPipeline,
 				"  timeout: 2m", "  timeout: 2m\n  max_catch_up: 48h"),
-				"from: udm.auth_events", "from: udm.auth_events\n    retention: 24h"),
+				"from: ocsf.auth_events", "from: ocsf.auth_events\n    retention: 24h"),
 			wantErrors: []string{"schedule.max_catch_up", "retention", "24h"},
 		},
 		{
 			name: "max catch up equal to the output retention",
 			pipeline: strings.ReplaceAll(strings.ReplaceAll(validPipeline,
 				"  timeout: 2m", "  timeout: 2m\n  max_catch_up: 24h"),
-				"from: udm.auth_events", "from: udm.auth_events\n    retention: 24h"),
+				"from: ocsf.auth_events", "from: ocsf.auth_events\n    retention: 24h"),
 			check: func(t *testing.T, files Files) {
 				t.Helper()
 				if got := files.Pipelines[0].Schedule.MaxCatchUp; got != Duration(24*time.Hour) {
@@ -1859,7 +1861,7 @@ func TestPipelines(t *testing.T) {
 		{
 			name: "default max catch up capped at the output retention",
 			pipeline: strings.ReplaceAll(validPipeline,
-				"from: udm.auth_events", "from: udm.auth_events\n    retention: 1h"),
+				"from: ocsf.auth_events", "from: ocsf.auth_events\n    retention: 1h"),
 			check: func(t *testing.T, files Files) {
 				t.Helper()
 				if got := files.Pipelines[0].Schedule.MaxCatchUp; got != Duration(time.Hour) {
@@ -1963,14 +1965,14 @@ schedule:
   timeout: 2m
 fetchers: []
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
 `,
 			wantErrors: []string{"fetchers", "at least one"},
 		},
@@ -1992,14 +1994,14 @@ fetchers:
       index: auth-*
       query_template: auth-logins
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
 `,
 			wantErrors: []string{"pipelines/auth.yaml", "fetchers[1].id", "duplicate"},
 		},
@@ -2031,14 +2033,14 @@ fetchers:
       query_template: auth-logins
       user: user-${variables.user}
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
 `,
 			wantErrors: []string{"pipelines/auth.yaml", "literal or exactly one"},
 		},
@@ -2058,14 +2060,14 @@ fetchers:
       index: ${variables.index}
       query_template: auth-logins
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
 `,
 			wantErrors: []string{"fetchers[0].inputs.index", "index must be a literal"},
 		},
@@ -2167,15 +2169,15 @@ fetchers:
 processors: []
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
 `,
 			wantErrors: []string{"processors", "at least one"},
 		},
 		{
 			name: "duplicate processor ids",
 			pipeline: strings.ReplaceAll(minimalPipeline,
-				"  - id: to-udm\n    type: converter\n    from: auth.records\n    mappings: [mappings/auth.yaml]\n    output: udm.auth_events\n",
-				"  - id: to-udm\n    type: converter\n    from: auth.records\n    mappings: [mappings/auth.yaml]\n    output: udm.auth_events\n  - id: to-udm\n    type: converter\n    from: auth.records\n    mappings: [mappings/auth.yaml]\n    output: udm.other_events\n"),
+				"  - id: to-ocsf\n    type: converter\n    from: auth.records\n    mappings: [mappings/auth.yaml]\n    output: ocsf.auth_events\n",
+				"  - id: to-ocsf\n    type: converter\n    from: auth.records\n    mappings: [mappings/auth.yaml]\n    output: ocsf.auth_events\n  - id: to-ocsf\n    type: converter\n    from: auth.records\n    mappings: [mappings/auth.yaml]\n    output: ocsf.other_events\n"),
 			wantErrors: []string{"processors[1].id", "duplicate"},
 		},
 		{
@@ -2184,19 +2186,31 @@ outputs:
 			wantErrors: []string{"processors[0].mappings", "at least one"},
 		},
 		{
-			name:       "processor output is not udm",
-			pipeline:   strings.ReplaceAll(minimalPipeline, "output: udm.auth_events", "output: records.auth_events"),
-			wantErrors: []string{"processors[0].output", "udm.<dataset name>"},
+			name:       "processor output is not ocsf",
+			pipeline:   strings.ReplaceAll(minimalPipeline, "output: ocsf.auth_events", "output: records.auth_events"),
+			wantErrors: []string{"processors[0].output", "ocsf.<dataset name>"},
+		},
+		{
+			name: "legacy processor output is rejected",
+			pipeline: strings.ReplaceAll(strings.ReplaceAll(minimalPipeline,
+				"output: ocsf.auth_events", "output: "+legacyStreamPrefix+"auth_events"),
+				"from: ocsf.auth_events", "from: "+legacyStreamPrefix+"auth_events"),
+			wantErrors: []string{"processors[0].output", `must be "ocsf.<dataset name>"`},
+		},
+		{
+			name:       "legacy output from is rejected",
+			pipeline:   strings.ReplaceAll(minimalPipeline, "from: ocsf.auth_events", "from: "+legacyStreamPrefix+"auth_events"),
+			wantErrors: []string{"outputs.auth_events.from", `must be "ocsf.auth_events"`},
 		},
 		{
 			name:       "output from does not match the dataset",
-			pipeline:   strings.ReplaceAll(minimalPipeline, "from: udm.auth_events", "from: udm.other_events"),
-			wantErrors: []string{"outputs.auth_events.from", `must be "udm.auth_events"`},
+			pipeline:   strings.ReplaceAll(minimalPipeline, "from: ocsf.auth_events", "from: ocsf.other_events"),
+			wantErrors: []string{"outputs.auth_events.from", `must be "ocsf.auth_events"`},
 		},
 		{
 			name: "output is not produced by a processor",
 			pipeline: strings.ReplaceAll(minimalPipeline,
-				"output: udm.auth_events", "output: udm.other_events"),
+				"output: ocsf.auth_events", "output: ocsf.other_events"),
 			wantErrors: []string{"outputs.auth_events.from", "not produced by a processor"},
 		},
 		{
@@ -2225,14 +2239,14 @@ fetchers:
       index: auth-*
       query_template: auth-logins
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
     retention: 1h
     allowed_lateness: 1h
 `,
@@ -2241,7 +2255,7 @@ outputs:
 		{
 			name: "output retention below the minimum",
 			pipeline: strings.ReplaceAll(minimalPipeline,
-				"from: udm.auth_events", "from: udm.auth_events\n    retention: 30m"),
+				"from: ocsf.auth_events", "from: ocsf.auth_events\n    retention: 30m"),
 			wantErrors: []string{"outputs.auth_events.retention", "1h"},
 		},
 		{
@@ -2257,21 +2271,21 @@ fetchers:
       index: auth-*
       query_template: auth-logins
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.Auth-Events
+    output: ocsf.Auth-Events
 outputs:
   Auth-Events:
-    from: udm.Auth-Events
+    from: ocsf.Auth-Events
 `,
 			wantErrors: []string{"outputs.Auth-Events", "invalid dataset name"},
 		},
 		{
 			name: "output short string form",
 			pipeline: strings.ReplaceAll(minimalPipeline,
-				"auth_events:\n    from: udm.auth_events", "auth_events: udm.auth_events"),
+				"auth_events:\n    from: ocsf.auth_events", "auth_events: ocsf.auth_events"),
 			wantErrors: []string{"pipelines/auth.yaml", "mapping is expected"},
 		},
 		{
@@ -2307,7 +2321,7 @@ outputs:
 		{
 			name: "duplicate pipeline id",
 			prepare: func(t *testing.T) string {
-				second := strings.ReplaceAll(minimalPipeline, "udm.auth_events", "udm.other_events")
+				second := strings.ReplaceAll(minimalPipeline, "ocsf.auth_events", "ocsf.other_events")
 				second = strings.ReplaceAll(second, "auth_events:", "other_events:")
 				return pipelineConfig(t, map[string]string{
 					"auth.yaml":  minimalPipeline,
@@ -2363,11 +2377,11 @@ fetchers:
       index: auth-*
       query_template: auth-logins
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs: {}
 `,
 			wantErrors: []string{"outputs", "at least one"},

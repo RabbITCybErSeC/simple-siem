@@ -74,12 +74,12 @@ func validateTimeField(pipeline config.Pipeline, instance config.FetcherInstance
 	var problems []error
 	for _, mapping := range mappings {
 		for _, field := range mapping.Fields {
-			if field.To != "metadata.event_timestamp" {
+			if field.To != "time" {
 				continue
 			}
 			if primary := field.From[0]; primary != instance.Defaults.TimeField {
 				problems = append(problems, fmt.Errorf(
-					"pipeline %q: mapping %q: metadata.event_timestamp's primary source is %q, but the instance's time_field is %q",
+					"pipeline %q: mapping %q: time's primary source is %q, but the instance's time_field is %q",
 					pipeline.ID, mapping.ID, primary, instance.Defaults.TimeField))
 			}
 		}
@@ -270,7 +270,7 @@ func (runner *Runner) Run(ctx context.Context, pipelineID string, options RunOpt
 			case converter.OutcomeConverted:
 				batch.records = append(batch.records, dataset.Record{
 					Key:       record.Key,
-					EventTime: converted.Event.Metadata.EventTimestamp,
+					EventTime: converted.Event.EventTime(),
 					Event:     converted.Event,
 					RunID:     result.RunID,
 				})

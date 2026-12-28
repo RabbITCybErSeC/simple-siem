@@ -11,10 +11,24 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 )
 
-func testRecord(documentID string, eventTime time.Time, eventType udm.EventType) dataset.Record {
+func testRecord(documentID string, eventTime time.Time, typeUID ocsf.TypeUID) dataset.Record {
+	var event ocsf.Event
+	switch typeUID {
+	case ocsf.TypeBaseEventUnknown:
+		event = ocsf.NewBaseEvent(eventTime)
+	default:
+		activity := ocsf.ActivityLogon
+		if typeUID == ocsf.TypeAuthenticationLogoff {
+			activity = ocsf.ActivityLogoff
+		}
+		event = ocsf.NewAuthentication(eventTime, activity)
+		auth, _ := event.AsAuthentication()
+		auth.User.Name = "alice"
+		auth.DstEndpoint.Hostname = "web01"
+	}
 	return dataset.Record{
 		Key: dataset.SourceKey{
 			FetcherInstanceID: "fixture",
@@ -22,10 +36,7 @@ func testRecord(documentID string, eventTime time.Time, eventType udm.EventType)
 			DocumentID:        documentID,
 		},
 		EventTime: eventTime,
-		Event: udm.Event{Metadata: udm.Metadata{
-			EventTimestamp: eventTime,
-			EventType:      eventType,
-		}},
+		Event:     event,
 	}
 }
 
@@ -53,20 +64,20 @@ func (reader functionReader) ReadWindow(ctx context.Context, datasetName string,
 func TestWindowEventsFiltersOrdersAndBounds(t *testing.T) {
 	start := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
 	records := []dataset.Record{
-		testRecord("late", start.Add(3*time.Minute), udm.EventTypeUserLogin),
-		testRecord("early", start.Add(time.Minute), udm.EventTypeUserLogin),
-		testRecord("before-window", start.Add(-time.Minute), udm.EventTypeUserLogin),
-		testRecord("other-type", start.Add(2*time.Minute), udm.EventTypeGenericEvent),
-		testRecord("at-end", start.Add(15*time.Minute), udm.EventTypeUserLogin),
-		testRecord("same-time-b", start.Add(2*time.Minute), udm.EventTypeUserLogin),
-		testRecord("same-time-a", start.Add(2*time.Minute), udm.EventTypeUserLogin),
+		testRecord("late", start.Add(3*time.Minute), ocsf.TypeAuthenticationLogon),
+		testRecord("early", start.Add(time.Minute), ocsf.TypeAuthenticationLogon),
+		testRecord("before-window", start.Add(-time.Minute), ocsf.TypeAuthenticationLogon),
+		testRecord("other-type", start.Add(2*time.Minute), ocsf.TypeBaseEventUnknown),
+		testRecord("at-end", start.Add(15*time.Minute), ocsf.TypeAuthenticationLogon),
+		testRecord("same-time-b", start.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
+		testRecord("same-time-a", start.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
 	}
 	window := Window{
 		Start:    start,
 		End:      start.Add(15 * time.Minute),
 		Revision: 1,
 		reader:   newFixtureReader(map[string][]dataset.Record{"auth_events": records}),
-		inputs:   map[string][]udm.EventType{"auth_events": {udm.EventTypeUserLogin}},
+		inputs:   map[string][]ocsf.TypeUID{"auth_events": {ocsf.TypeAuthenticationLogon}},
 		budget:   newRowBudget(100),
 	}
 
@@ -76,18 +87,18 @@ func TestWindowEventsFiltersOrdersAndBounds(t *testing.T) {
 	}
 
 	want := []dataset.Record{
-		testRecord("early", start.Add(time.Minute), udm.EventTypeUserLogin),
+		testRecord("early", start.Add(time.Minute), ocsf.TypeAuthenticationLogon),
 	}
 	// The two records at the same event time are ordered by source key hash.
 	atSameTime := []dataset.Record{
-		testRecord("same-time-a", start.Add(2*time.Minute), udm.EventTypeUserLogin),
-		testRecord("same-time-b", start.Add(2*time.Minute), udm.EventTypeUserLogin),
+		testRecord("same-time-a", start.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
+		testRecord("same-time-b", start.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
 	}
 	if bytes.Compare(atSameTime[0].Key.Hash(), atSameTime[1].Key.Hash()) > 0 {
 		atSameTime[0], atSameTime[1] = atSameTime[1], atSameTime[0]
 	}
 	want = append(want, atSameTime...)
-	want = append(want, testRecord("late", start.Add(3*time.Minute), udm.EventTypeUserLogin))
+	want = append(want, testRecord("late", start.Add(3*time.Minute), ocsf.TypeAuthenticationLogon))
 
 	gotIDs := make([]string, len(got))
 	for index, record := range got {
@@ -110,7 +121,7 @@ func TestWindowEventsRejectsUndeclaredInput(t *testing.T) {
 		Start:  time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC),
 		End:    time.Date(2026, 5, 11, 10, 15, 0, 0, time.UTC),
 		reader: newFixtureReader(nil),
-		inputs: map[string][]udm.EventType{"auth_events": {udm.EventTypeUserLogin}},
+		inputs: map[string][]ocsf.TypeUID{"auth_events": {ocsf.TypeAuthenticationLogon}},
 		budget: newRowBudget(100),
 	}
 
@@ -134,18 +145,18 @@ func TestWindowEventsSharesRowBudgetAcrossInputs(t *testing.T) {
 		Revision: 1,
 		reader: newFixtureReader(map[string][]dataset.Record{
 			"auth_events": {
-				testRecord("auth-1", start.Add(time.Minute), udm.EventTypeUserLogin),
-				testRecord("auth-2", start.Add(2*time.Minute), udm.EventTypeUserLogin),
-				testRecord("auth-3", start.Add(3*time.Minute), udm.EventTypeUserLogin),
+				testRecord("auth-1", start.Add(time.Minute), ocsf.TypeAuthenticationLogon),
+				testRecord("auth-2", start.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
+				testRecord("auth-3", start.Add(3*time.Minute), ocsf.TypeAuthenticationLogon),
 			},
 			"edr_events": {
-				testRecord("edr-1", start.Add(time.Minute), udm.EventTypeUserLogin),
-				testRecord("edr-2", start.Add(2*time.Minute), udm.EventTypeUserLogin),
+				testRecord("edr-1", start.Add(time.Minute), ocsf.TypeAuthenticationLogon),
+				testRecord("edr-2", start.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
 			},
 		}),
-		inputs: map[string][]udm.EventType{
-			"auth_events": {udm.EventTypeUserLogin},
-			"edr_events":  {udm.EventTypeUserLogin},
+		inputs: map[string][]ocsf.TypeUID{
+			"auth_events": {ocsf.TypeAuthenticationLogon},
+			"edr_events":  {ocsf.TypeAuthenticationLogon},
 		},
 		budget: newRowBudget(4),
 	}
@@ -171,14 +182,14 @@ func TestWindowEventsStopsOnCanceledContext(t *testing.T) {
 	start := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
 	reader := functionReader(func(_ context.Context, _ string, _ time.Time, _ time.Time, _ dataset.Filter) iter.Seq2[dataset.Record, error] {
 		return func(yield func(dataset.Record, error) bool) {
-			yield(testRecord("1", start.Add(time.Minute), udm.EventTypeUserLogin), nil)
+			yield(testRecord("1", start.Add(time.Minute), ocsf.TypeAuthenticationLogon), nil)
 		}
 	})
 	window := Window{
 		Start:  start,
 		End:    start.Add(15 * time.Minute),
 		reader: reader,
-		inputs: map[string][]udm.EventType{"auth_events": {udm.EventTypeUserLogin}},
+		inputs: map[string][]ocsf.TypeUID{"auth_events": {ocsf.TypeAuthenticationLogon}},
 		budget: newRowBudget(100),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -215,7 +226,7 @@ func TestWindowEventsPassesFilterAndWindowToReader(t *testing.T) {
 		Start:  start,
 		End:    end,
 		reader: reader,
-		inputs: map[string][]udm.EventType{"auth_events": {udm.EventTypeUserLogin, udm.EventTypeUserLogout}},
+		inputs: map[string][]ocsf.TypeUID{"auth_events": {ocsf.TypeAuthenticationLogon, ocsf.TypeAuthenticationLogoff}},
 		budget: newRowBudget(100),
 	}
 
@@ -224,7 +235,7 @@ func TestWindowEventsPassesFilterAndWindowToReader(t *testing.T) {
 	if gotDataset != "auth_events" || !gotStart.Equal(start) || !gotEnd.Equal(end) {
 		t.Fatalf("reader got dataset %q window [%s, %s), want auth_events [%s, %s)", gotDataset, gotStart, gotEnd, start, end)
 	}
-	want := dataset.Filter{EventTypes: []udm.EventType{udm.EventTypeUserLogin, udm.EventTypeUserLogout}}
+	want := dataset.Filter{TypeUIDs: []ocsf.TypeUID{ocsf.TypeAuthenticationLogon, ocsf.TypeAuthenticationLogoff}}
 	if !reflect.DeepEqual(gotFilter, want) {
 		t.Fatalf("reader filter = %v, want %v", gotFilter, want)
 	}
@@ -235,20 +246,20 @@ func TestWindowEventsYieldsReaderErrorAndStops(t *testing.T) {
 	readError := errors.New("read failed")
 	reader := functionReader(func(_ context.Context, _ string, _ time.Time, _ time.Time, _ dataset.Filter) iter.Seq2[dataset.Record, error] {
 		return func(yield func(dataset.Record, error) bool) {
-			if !yield(testRecord("1", start.Add(time.Minute), udm.EventTypeUserLogin), nil) {
+			if !yield(testRecord("1", start.Add(time.Minute), ocsf.TypeAuthenticationLogon), nil) {
 				return
 			}
 			if !yield(dataset.Record{}, readError) {
 				return
 			}
-			yield(testRecord("2", start.Add(2*time.Minute), udm.EventTypeUserLogin), nil)
+			yield(testRecord("2", start.Add(2*time.Minute), ocsf.TypeAuthenticationLogon), nil)
 		}
 	})
 	window := Window{
 		Start:  start,
 		End:    start.Add(15 * time.Minute),
 		reader: reader,
-		inputs: map[string][]udm.EventType{"auth_events": {udm.EventTypeUserLogin}},
+		inputs: map[string][]ocsf.TypeUID{"auth_events": {ocsf.TypeAuthenticationLogon}},
 		budget: newRowBudget(100),
 	}
 
@@ -262,7 +273,7 @@ func TestWindowEventsYieldsReaderErrorAndStops(t *testing.T) {
 }
 
 func TestEvidenceOf(t *testing.T) {
-	record := testRecord("doc-1", time.Date(2026, 5, 11, 10, 1, 0, 0, time.UTC), udm.EventTypeUserLogin)
+	record := testRecord("doc-1", time.Date(2026, 5, 11, 10, 1, 0, 0, time.UTC), ocsf.TypeAuthenticationLogon)
 
 	evidence := EvidenceOf(record)
 

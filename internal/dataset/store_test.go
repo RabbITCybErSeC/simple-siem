@@ -16,7 +16,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
@@ -55,9 +55,9 @@ func writeBatch(t *testing.T, store *PostgresStore, db *gorm.DB, datasetName str
 	})
 }
 
-func newRecord(index int, eventTime time.Time, runID string, eventType udm.EventType) Record {
+func newRecord(index int, eventTime time.Time, runID string, typeUID ocsf.TypeUID) Record {
 	documentID := fmt.Sprintf("doc-%d", index)
-	return Record{
+	record := Record{
 		Key: SourceKey{
 			FetcherInstanceID: "fetcher",
 			Index:             "logs",
@@ -65,19 +65,21 @@ func newRecord(index int, eventTime time.Time, runID string, eventType udm.Event
 		},
 		EventTime: eventTime,
 		RunID:     runID,
-		Event: udm.Event{
-			Metadata: udm.Metadata{
-				EventTimestamp: eventTime,
-				EventType:      eventType,
-				Description:    "record " + documentID,
-			},
-			Principal: udm.Noun{IP: []string{"203.0.113.7"}},
-			Target: udm.Noun{
-				Hostname: "host-1",
-				User:     udm.User{UserID: "alice"},
-			},
-		},
 	}
+	if typeUID == ocsf.TypeBaseEventUnknown {
+		record.Event = ocsf.NewBaseEvent(eventTime)
+		base, _ := record.Event.AsBaseEvent()
+		base.Message = "record " + documentID
+		return record
+	}
+	record.Event = ocsf.NewAuthentication(eventTime, ocsf.ActivityLogon)
+	auth, _ := record.Event.AsAuthentication()
+	auth.User = ocsf.User{Name: "alice"}
+	auth.DstEndpoint = ocsf.NetworkEndpoint{Hostname: "host-1"}
+	auth.SrcEndpoint = ocsf.NetworkEndpoint{IP: "203.0.113.7"}
+	auth.StatusID = ocsf.StatusFailure
+	auth.Message = "record " + documentID
+	return record
 }
 
 func countEventRows(t *testing.T, db *gorm.DB, datasetName string) int64 {
@@ -106,10 +108,12 @@ type storedEventRow struct {
 	FetcherInstanceID string    `gorm:"column:fetcher_instance_id"`
 	SourceIndex       string    `gorm:"column:source_index"`
 	DocumentID        string    `gorm:"column:document_id"`
-	EventType         string    `gorm:"column:event_type"`
-	TargetUser        *string   `gorm:"column:target_user"`
-	TargetHost        *string   `gorm:"column:target_host"`
-	PrincipalIP       *string   `gorm:"column:principal_ip"`
+	ClassUID          int       `gorm:"column:class_uid"`
+	ActivityID        int       `gorm:"column:activity_id"`
+	TypeUID           int       `gorm:"column:type_uid"`
+	UserName          *string   `gorm:"column:user_name"`
+	DstHost           *string   `gorm:"column:dst_host"`
+	SrcIP             *string   `gorm:"column:src_ip"`
 	EventJSON         []byte    `gorm:"column:event"`
 	PipelineRunID     string    `gorm:"column:pipeline_run_id"`
 }
@@ -119,7 +123,7 @@ func readEvent(t *testing.T, db *gorm.DB, documentID string) storedEventRow {
 	var row storedEventRow
 	err := db.Raw(`
 		SELECT event_time, source_key_hash, fetcher_instance_id, source_index,
-		       document_id, event_type, target_user, target_host, principal_ip,
+		       document_id, class_uid, activity_id, type_uid, user_name, dst_host, src_ip,
 		       event, pipeline_run_id
 		FROM dataset_events
 		WHERE document_id = ?`, documentID).Scan(&row).Error
@@ -395,8 +399,8 @@ func TestWriteBatchStoresRecords(t *testing.T) {
 	batch := Batch{
 		RunID: "run-1",
 		Records: []Record{
-			newRecord(1, base, "run-1", udm.EventTypeUserLogin),
-			newRecord(2, base.Add(time.Second), "run-1", udm.EventTypeGenericEvent),
+			newRecord(1, base, "run-1", ocsf.TypeAuthenticationLogon),
+			newRecord(2, base.Add(time.Second), "run-1", ocsf.TypeBaseEventUnknown),
 		},
 		FetchWatermark: base.Add(time.Hour),
 	}
@@ -418,27 +422,34 @@ func TestWriteBatchStoresRecords(t *testing.T) {
 	if stored.FetcherInstanceID != "fetcher" || stored.SourceIndex != "logs" || stored.DocumentID != "doc-1" {
 		t.Errorf("source key columns = %q/%q/%q", stored.FetcherInstanceID, stored.SourceIndex, stored.DocumentID)
 	}
-	if stored.EventType != string(udm.EventTypeUserLogin) {
-		t.Errorf("event_type = %q, want %q", stored.EventType, udm.EventTypeUserLogin)
+	if stored.ClassUID != int(ocsf.ClassAuthentication) {
+		t.Errorf("class_uid = %d, want %d", stored.ClassUID, ocsf.ClassAuthentication)
 	}
-	if stored.TargetUser == nil || *stored.TargetUser != "alice" {
-		t.Errorf("target_user = %v, want alice", stored.TargetUser)
+	if stored.ActivityID != int(ocsf.ActivityLogon) {
+		t.Errorf("activity_id = %d, want %d", stored.ActivityID, ocsf.ActivityLogon)
 	}
-	if stored.TargetHost == nil || *stored.TargetHost != "host-1" {
-		t.Errorf("target_host = %v, want host-1", stored.TargetHost)
+	if stored.TypeUID != int(ocsf.TypeAuthenticationLogon) {
+		t.Errorf("type_uid = %d, want %d", stored.TypeUID, ocsf.TypeAuthenticationLogon)
 	}
-	if stored.PrincipalIP == nil || *stored.PrincipalIP != "203.0.113.7" {
-		t.Errorf("principal_ip = %v, want 203.0.113.7", stored.PrincipalIP)
+	if stored.UserName == nil || *stored.UserName != "alice" {
+		t.Errorf("user_name = %v, want alice", stored.UserName)
+	}
+	if stored.DstHost == nil || *stored.DstHost != "host-1" {
+		t.Errorf("dst_host = %v, want host-1", stored.DstHost)
+	}
+	if stored.SrcIP == nil || *stored.SrcIP != "203.0.113.7" {
+		t.Errorf("src_ip = %v, want 203.0.113.7", stored.SrcIP)
 	}
 	if stored.PipelineRunID != "run-1" {
 		t.Errorf("pipeline_run_id = %q, want run-1", stored.PipelineRunID)
 	}
-	var event udm.Event
+	var event ocsf.Event
 	if err := json.Unmarshal(stored.EventJSON, &event); err != nil {
 		t.Fatalf("decode stored event: %v", err)
 	}
-	if event.Metadata.EventType != udm.EventTypeUserLogin || event.Metadata.Description != "record doc-1" {
-		t.Errorf("stored event = %+v", event.Metadata)
+	auth, ok := event.AsAuthentication()
+	if !ok || auth.User.Name != "alice" || auth.Message != "record doc-1" {
+		t.Errorf("stored event = %#v", event)
 	}
 
 	assertWatermark(t, readWatermark(t, db, registration.Name),
@@ -454,7 +465,7 @@ func TestWriteBatchUpsertsOverlappingRuns(t *testing.T) {
 	first := Batch{RunID: "run-a", FetchWatermark: base.Add(time.Hour)}
 	for index := range 10 {
 		first.Records = append(first.Records,
-			newRecord(index, base.Add(time.Duration(index)*time.Second), "run-a", udm.EventTypeUserLogin))
+			newRecord(index, base.Add(time.Duration(index)*time.Second), "run-a", ocsf.TypeAuthenticationLogon))
 	}
 	if err := writeBatch(t, store, db, registration.Name, first); err != nil {
 		t.Fatalf("WriteBatch run A: %v", err)
@@ -462,8 +473,10 @@ func TestWriteBatchUpsertsOverlappingRuns(t *testing.T) {
 
 	second := Batch{RunID: "run-b", FetchWatermark: base.Add(2 * time.Hour)}
 	for index := range 15 {
-		record := newRecord(index, base.Add(time.Duration(index)*time.Second), "run-b", udm.EventTypeUserLogin)
-		record.Event.Metadata.Description = "written by run-b"
+		record := newRecord(index, base.Add(time.Duration(index)*time.Second), "run-b", ocsf.TypeAuthenticationLogon)
+		if auth, ok := record.Event.AsAuthentication(); ok {
+			auth.Message = "written by run-b"
+		}
 		second.Records = append(second.Records, record)
 	}
 	if err := writeBatch(t, store, db, registration.Name, second); err != nil {
@@ -485,12 +498,13 @@ func TestWriteBatchUpsertsOverlappingRuns(t *testing.T) {
 	if stored.PipelineRunID != "run-b" {
 		t.Errorf("pipeline_run_id = %q, want run-b", stored.PipelineRunID)
 	}
-	var event udm.Event
+	var event ocsf.Event
 	if err := json.Unmarshal(stored.EventJSON, &event); err != nil {
 		t.Fatalf("decode stored event: %v", err)
 	}
-	if event.Metadata.Description != "written by run-b" {
-		t.Errorf("stored event was not replaced: %q", event.Metadata.Description)
+	auth, _ := event.AsAuthentication()
+	if auth.Message != "written by run-b" {
+		t.Errorf("stored event was not replaced: %q", auth.Message)
 	}
 }
 
@@ -500,11 +514,11 @@ func TestWriteBatchKeysChangedEventTimeAsNewRow(t *testing.T) {
 	registration := registerTestDataset(t, store, db)
 	base := time.Now().UTC().Truncate(time.Minute).Add(-2 * time.Hour)
 
-	first := Batch{RunID: "run-1", Records: []Record{newRecord(1, base, "run-1", udm.EventTypeUserLogin)}}
+	first := Batch{RunID: "run-1", Records: []Record{newRecord(1, base, "run-1", ocsf.TypeAuthenticationLogon)}}
 	if err := writeBatch(t, store, db, registration.Name, first); err != nil {
 		t.Fatalf("WriteBatch: %v", err)
 	}
-	moved := Batch{RunID: "run-2", Records: []Record{newRecord(1, base.Add(time.Minute), "run-2", udm.EventTypeUserLogin)}}
+	moved := Batch{RunID: "run-2", Records: []Record{newRecord(1, base.Add(time.Minute), "run-2", ocsf.TypeAuthenticationLogon)}}
 	if err := writeBatch(t, store, db, registration.Name, moved); err != nil {
 		t.Fatalf("WriteBatch with changed event time: %v", err)
 	}
@@ -522,8 +536,8 @@ func TestWriteBatchCreatesDayPartitions(t *testing.T) {
 	batch := Batch{
 		RunID: "run-1",
 		Records: []Record{
-			newRecord(1, day.Add(23*time.Hour+59*time.Minute), "run-1", udm.EventTypeUserLogin),
-			newRecord(2, day.Add(24*time.Hour+time.Minute), "run-1", udm.EventTypeUserLogin),
+			newRecord(1, day.Add(23*time.Hour+59*time.Minute), "run-1", ocsf.TypeAuthenticationLogon),
+			newRecord(2, day.Add(24*time.Hour+time.Minute), "run-1", ocsf.TypeAuthenticationLogon),
 		},
 		FetchWatermark: day.Add(48 * time.Hour),
 	}
@@ -555,13 +569,13 @@ func TestWriteBatchRejectsEventsOutsideRetention(t *testing.T) {
 		Payload:        []byte("payload"),
 		MappingID:      "mapping-1",
 		MappingVersion: 1,
-		Errors:         []udm.ValidationError{{Path: "target.user.userid", Message: "is required"}},
+		Errors:         []ocsf.ValidationError{{Path: "user.name", Message: "is required"}},
 	}
 	batch := Batch{
 		RunID: "run-1",
 		Records: []Record{
-			newRecord(1, now.Add(-time.Hour), "run-1", udm.EventTypeUserLogin),
-			newRecord(2, now.Add(30*time.Hour), "run-1", udm.EventTypeUserLogin),
+			newRecord(1, now.Add(-time.Hour), "run-1", ocsf.TypeAuthenticationLogon),
+			newRecord(2, now.Add(30*time.Hour), "run-1", ocsf.TypeAuthenticationLogon),
 		},
 		Quarantined:    []QuarantinedRecord{quarantine},
 		FetchWatermark: now,
@@ -581,7 +595,7 @@ func TestWriteBatchRejectsEventsOutsideRetention(t *testing.T) {
 	}
 	assertNoWatermark(t, readWatermark(t, db, registration.Name))
 
-	old := Batch{RunID: "run-2", Records: []Record{newRecord(3, now.Add(-97*time.Hour), "run-2", udm.EventTypeUserLogin)}}
+	old := Batch{RunID: "run-2", Records: []Record{newRecord(3, now.Add(-97*time.Hour), "run-2", ocsf.TypeAuthenticationLogon)}}
 	if err := writeBatch(t, store, db, registration.Name, old); !errors.Is(err, ErrOutsideRetention) {
 		t.Fatalf("WriteBatch with an old event = %v, want ErrOutsideRetention", err)
 	}
@@ -595,7 +609,7 @@ func TestWriteBatchCapsQuarantinePayload(t *testing.T) {
 	store := NewPostgresStore(db)
 	registration := registerTestDataset(t, store, db)
 	bigPayload := bytes.Repeat([]byte("a"), 100*1024)
-	validationErrors := []udm.ValidationError{{Path: "target.user.userid", Message: "is required"}}
+	validationErrors := []ocsf.ValidationError{{Path: "user.name", Message: "is required"}}
 	batch := Batch{
 		RunID: "run-1",
 		Quarantined: []QuarantinedRecord{
@@ -611,7 +625,7 @@ func TestWriteBatchCapsQuarantinePayload(t *testing.T) {
 				Payload:        []byte("small payload"),
 				MappingID:      "mapping-2",
 				MappingVersion: 3,
-				Errors:         []udm.ValidationError{},
+				Errors:         []ocsf.ValidationError{},
 			},
 		},
 		FetchWatermark: time.Now().UTC(),
@@ -700,7 +714,7 @@ func TestWriteBatchWatermarks(t *testing.T) {
 
 	if err := writeBatch(t, store, db, registration.Name, Batch{
 		RunID:   "run-4",
-		Records: []Record{newRecord(1, base, "run-4", udm.EventTypeUserLogin)},
+		Records: []Record{newRecord(1, base, "run-4", ocsf.TypeAuthenticationLogon)},
 	}); err != nil {
 		t.Fatalf("WriteBatch without a watermark: %v", err)
 	}
@@ -715,11 +729,11 @@ func TestWriteBatchRollsBackWithCaller(t *testing.T) {
 	runnerError := errors.New("runner failed")
 	batch := Batch{
 		RunID:   "run-1",
-		Records: []Record{newRecord(1, time.Now().UTC().Add(-time.Hour), "run-1", udm.EventTypeUserLogin)},
+		Records: []Record{newRecord(1, time.Now().UTC().Add(-time.Hour), "run-1", ocsf.TypeAuthenticationLogon)},
 		Quarantined: []QuarantinedRecord{{
 			Key:     SourceKey{FetcherInstanceID: "fetcher", Index: "logs", DocumentID: "bad-1"},
 			Payload: []byte("payload"),
-			Errors:  []udm.ValidationError{{Path: "x", Message: "y"}},
+			Errors:  []ocsf.ValidationError{{Path: "x", Message: "y"}},
 		}},
 		FetchWatermark: time.Now().UTC(),
 	}
@@ -767,15 +781,15 @@ func TestReadWindowWindowsAndOrders(t *testing.T) {
 	records := make([]Record, 0, 2700)
 	index := 0
 	for offset := range 100 {
-		records = append(records, newRecord(index, base.Add(time.Duration(offset)*time.Second), "run-1", udm.EventTypeUserLogin))
+		records = append(records, newRecord(index, base.Add(time.Duration(offset)*time.Second), "run-1", ocsf.TypeAuthenticationLogon))
 		index++
 	}
 	for offset := range 2500 {
-		records = append(records, newRecord(index, base.Add(time.Hour).Add(time.Duration(offset)*500*time.Millisecond), "run-1", udm.EventTypeUserLogin))
+		records = append(records, newRecord(index, base.Add(time.Hour).Add(time.Duration(offset)*500*time.Millisecond), "run-1", ocsf.TypeAuthenticationLogon))
 		index++
 	}
 	for offset := range 100 {
-		records = append(records, newRecord(index, base.Add(2*time.Hour).Add(time.Duration(offset)*time.Second), "run-1", udm.EventTypeUserLogin))
+		records = append(records, newRecord(index, base.Add(2*time.Hour).Add(time.Duration(offset)*time.Second), "run-1", ocsf.TypeAuthenticationLogon))
 		index++
 	}
 	batch := Batch{RunID: "run-1", Records: records, FetchWatermark: base.Add(4 * time.Hour)}
@@ -825,11 +839,11 @@ func TestReadWindowFiltersEventTypes(t *testing.T) {
 
 	records := make([]Record, 0, 20)
 	for index := range 20 {
-		eventType := udm.EventTypeUserLogin
+		typeUID := ocsf.TypeAuthenticationLogon
 		if index%2 == 1 {
-			eventType = udm.EventTypeGenericEvent
+			typeUID = ocsf.TypeBaseEventUnknown
 		}
-		records = append(records, newRecord(index, base.Add(time.Duration(index)*time.Second), "run-1", eventType))
+		records = append(records, newRecord(index, base.Add(time.Duration(index)*time.Second), "run-1", typeUID))
 	}
 	batch := Batch{RunID: "run-1", Records: records, FetchWatermark: base.Add(time.Hour)}
 	if err := writeBatch(t, store, db, registration.Name, batch); err != nil {
@@ -837,7 +851,7 @@ func TestReadWindowFiltersEventTypes(t *testing.T) {
 	}
 
 	var read []Record
-	filter := Filter{EventTypes: []udm.EventType{udm.EventTypeUserLogin}}
+	filter := Filter{TypeUIDs: []ocsf.TypeUID{ocsf.TypeAuthenticationLogon}}
 	for record, err := range store.ReadWindow(context.Background(), registration.Name, base, base.Add(time.Hour), filter) {
 		if err != nil {
 			t.Fatalf("ReadWindow: %v", err)
@@ -848,12 +862,12 @@ func TestReadWindowFiltersEventTypes(t *testing.T) {
 		t.Fatalf("ReadWindow returned %d records, want 10", len(read))
 	}
 	for _, record := range read {
-		if record.Event.Metadata.EventType != udm.EventTypeUserLogin {
-			t.Errorf("ReadWindow returned event type %q", record.Event.Metadata.EventType)
+		if record.Event.TypeUID() != ocsf.TypeAuthenticationLogon {
+			t.Errorf("ReadWindow returned type uid %d", record.Event.TypeUID())
 		}
 	}
-	if pushed := counter.countStatements("event_type IN"); pushed != 1 {
-		t.Errorf("ReadWindow pushed the event type filter down %d times, want 1", pushed)
+	if pushed := counter.countStatements("type_uid IN"); pushed != 1 {
+		t.Errorf("ReadWindow pushed the type uid filter down %d times, want 1", pushed)
 	}
 }
 
@@ -866,7 +880,7 @@ func TestReadWindowStopsEarly(t *testing.T) {
 
 	records := make([]Record, 0, 1500)
 	for index := range 1500 {
-		records = append(records, newRecord(index, base.Add(time.Duration(index)*time.Second), "run-1", udm.EventTypeUserLogin))
+		records = append(records, newRecord(index, base.Add(time.Duration(index)*time.Second), "run-1", ocsf.TypeAuthenticationLogon))
 	}
 	batch := Batch{RunID: "run-1", Records: records, FetchWatermark: base.Add(time.Hour)}
 	if err := writeBatch(t, store, db, registration.Name, batch); err != nil {
@@ -898,7 +912,7 @@ func TestReadWindowStopsOnCanceledContext(t *testing.T) {
 
 	records := make([]Record, 0, 1500)
 	for index := range 1500 {
-		records = append(records, newRecord(index, base.Add(time.Duration(index)*time.Second), "run-1", udm.EventTypeUserLogin))
+		records = append(records, newRecord(index, base.Add(time.Duration(index)*time.Second), "run-1", ocsf.TypeAuthenticationLogon))
 	}
 	batch := Batch{RunID: "run-1", Records: records, FetchWatermark: base.Add(time.Hour)}
 	if err := writeBatch(t, store, db, registration.Name, batch); err != nil {
@@ -1076,7 +1090,7 @@ func TestExpire(t *testing.T) {
 	for offset := 4; offset >= 0; offset-- {
 		day := today.Add(-time.Duration(offset) * 24 * time.Hour)
 		createDayPartition(t, db, registration.Name, day)
-		insertEvent(t, db, registration.Name, newRecord(offset, day.Add(12*time.Hour), "run-1", udm.EventTypeUserLogin))
+		insertEvent(t, db, registration.Name, newRecord(offset, day.Add(12*time.Hour), "run-1", ocsf.TypeAuthenticationLogon))
 	}
 	insertQuarantine(t, db, registration.Name, "old", now.Add(-100*time.Hour))
 	insertQuarantine(t, db, registration.Name, "recent", now.Add(-time.Hour))
@@ -1206,7 +1220,7 @@ func TestWriteBatchPartitionBoundsUseUTC(t *testing.T) {
 	eventTime := time.Date(2026, time.January, 1, 23, 30, 0, 0, time.UTC)
 	batch := Batch{
 		RunID:          "run-1",
-		Records:        []Record{newRecord(1, eventTime, "run-1", udm.EventTypeUserLogin)},
+		Records:        []Record{newRecord(1, eventTime, "run-1", ocsf.TypeAuthenticationLogon)},
 		FetchWatermark: eventTime.Add(time.Hour),
 	}
 
@@ -1265,7 +1279,7 @@ func TestWriteBatchSeparatesDatasetAndDayPartitionNames(t *testing.T) {
 				batch := Batch{
 					RunID: "run-" + name,
 					Records: []Record{
-						newRecord(index+1, eventTime.Add(time.Duration(index)*time.Minute), "run-"+name, udm.EventTypeUserLogin),
+						newRecord(index+1, eventTime.Add(time.Duration(index)*time.Minute), "run-"+name, ocsf.TypeAuthenticationLogon),
 					},
 					FetchWatermark: eventTime.Add(time.Hour),
 				}
@@ -1295,9 +1309,11 @@ func TestWriteBatchDeduplicatesRecordsInOneBatch(t *testing.T) {
 	store := NewPostgresStore(db)
 	registration := registerTestDataset(t, store, db)
 	base := time.Now().UTC().Truncate(time.Minute).Add(-time.Hour)
-	first := newRecord(1, base, "run-a", udm.EventTypeUserLogin)
-	second := newRecord(1, base, "run-b", udm.EventTypeUserLogin)
-	second.Event.Metadata.Description = "written by run-b"
+	first := newRecord(1, base, "run-a", ocsf.TypeAuthenticationLogon)
+	second := newRecord(1, base, "run-b", ocsf.TypeAuthenticationLogon)
+	if auth, ok := second.Event.AsAuthentication(); ok {
+		auth.Message = "written by run-b"
+	}
 	batch := Batch{
 		RunID:          "run-b",
 		Records:        []Record{first, second},
@@ -1314,12 +1330,13 @@ func TestWriteBatchDeduplicatesRecordsInOneBatch(t *testing.T) {
 	if stored.PipelineRunID != "run-b" {
 		t.Errorf("pipeline_run_id = %q, want run-b", stored.PipelineRunID)
 	}
-	var event udm.Event
+	var event ocsf.Event
 	if err := json.Unmarshal(stored.EventJSON, &event); err != nil {
 		t.Fatalf("decode stored event: %v", err)
 	}
-	if event.Metadata.Description != "written by run-b" {
-		t.Errorf("stored event was not the last duplicate: %q", event.Metadata.Description)
+	auth, _ := event.AsAuthentication()
+	if auth.Message != "written by run-b" {
+		t.Errorf("stored event was not the last duplicate: %q", auth.Message)
 	}
 }
 
@@ -1398,7 +1415,7 @@ func TestWriteBatchCreatesPartitionsOutsideCallerTransaction(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Minute).Add(-time.Hour)
 	batch := Batch{
 		RunID:          "run-1",
-		Records:        []Record{newRecord(1, base, "run-1", udm.EventTypeUserLogin)},
+		Records:        []Record{newRecord(1, base, "run-1", ocsf.TypeAuthenticationLogon)},
 		FetchWatermark: base.Add(time.Hour),
 	}
 	readResult := make(chan error, 1)
@@ -1445,7 +1462,7 @@ func TestWriteBatchAndExpireRejectMonthIntervals(t *testing.T) {
 	base := now.Truncate(time.Minute).Add(-time.Hour)
 	batch := Batch{
 		RunID:          "run-1",
-		Records:        []Record{newRecord(1, base, "run-1", udm.EventTypeUserLogin)},
+		Records:        []Record{newRecord(1, base, "run-1", ocsf.TypeAuthenticationLogon)},
 		FetchWatermark: base,
 	}
 
@@ -1485,7 +1502,7 @@ func TestWriteBatchUpsertsQuarantine(t *testing.T) {
 		Payload:        []byte("first payload"),
 		MappingID:      "mapping-1",
 		MappingVersion: 1,
-		Errors:         []udm.ValidationError{{Path: "target.user.userid", Message: "is required"}},
+		Errors:         []ocsf.ValidationError{{Path: "user.name", Message: "is required"}},
 	}
 
 	if err := writeBatch(t, store, db, registration.Name, Batch{
@@ -1498,7 +1515,7 @@ func TestWriteBatchUpsertsQuarantine(t *testing.T) {
 
 	record.Payload = []byte("second payload")
 	record.MappingVersion = 2
-	record.Errors = []udm.ValidationError{{Path: "target.hostname", Message: "is required"}}
+	record.Errors = []ocsf.ValidationError{{Path: "dst_endpoint.hostname", Message: "is required"}}
 	if err := writeBatch(t, store, db, registration.Name, Batch{
 		RunID:          "run-b",
 		Quarantined:    []QuarantinedRecord{record},
@@ -1529,7 +1546,7 @@ func TestWriteBatchUpsertsQuarantine(t *testing.T) {
 	if err := json.Unmarshal(stored.ErrorsJSON, &problems); err != nil {
 		t.Fatalf("decode quarantine errors: %v", err)
 	}
-	if len(problems) != 1 || problems[0].Path != "target.hostname" {
+	if len(problems) != 1 || problems[0].Path != "dst_endpoint.hostname" {
 		t.Errorf("quarantine errors = %+v, want the second run's error", problems)
 	}
 }
@@ -1547,7 +1564,7 @@ func TestWriteBatchDeduplicatesQuarantineInOneBatch(t *testing.T) {
 		Payload:        []byte("first payload"),
 		MappingID:      "mapping-1",
 		MappingVersion: 1,
-		Errors:         []udm.ValidationError{{Path: "target.user.userid", Message: "is required"}},
+		Errors:         []ocsf.ValidationError{{Path: "user.name", Message: "is required"}},
 	}
 	second := first
 	second.Payload = []byte("second payload")
@@ -1586,7 +1603,7 @@ func TestWriteBatchRoundTrips(t *testing.T) {
 	records := make([]Record, 0, 3)
 	for offset := 2; offset >= 0; offset-- {
 		eventTime := today.Add(-time.Duration(offset) * 24 * time.Hour).Add(12 * time.Hour)
-		records = append(records, newRecord(offset, eventTime, "run-1", udm.EventTypeUserLogin))
+		records = append(records, newRecord(offset, eventTime, "run-1", ocsf.TypeAuthenticationLogon))
 	}
 	batch := Batch{RunID: "run-1", Records: records, FetchWatermark: today.Add(24 * time.Hour)}
 
@@ -1718,14 +1735,20 @@ func createDayPartition(t *testing.T, db *gorm.DB, datasetName string, day time.
 
 func insertEvent(t *testing.T, db *gorm.DB, datasetName string, record Record) {
 	t.Helper()
+	activityID := 0
+	if auth, ok := record.Event.AsAuthentication(); ok {
+		activityID = int(auth.ActivityID)
+	} else if base, ok := record.Event.AsBaseEvent(); ok {
+		activityID = int(base.ActivityID)
+	}
 	err := db.Exec(`
 		INSERT INTO dataset_events
 			(dataset, event_time, source_key_hash, fetcher_instance_id, source_index,
-			 document_id, event_type, event, pipeline_run_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 document_id, class_uid, activity_id, type_uid, event, pipeline_run_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		datasetName, record.EventTime, record.Key.Hash(),
 		record.Key.FetcherInstanceID, record.Key.Index, record.Key.DocumentID,
-		string(record.Event.Metadata.EventType), []byte(`{}`), record.RunID).Error
+		int(record.Event.ClassUID()), activityID, int(record.Event.TypeUID()), []byte(`{}`), record.RunID).Error
 	if err != nil {
 		t.Fatalf("insert event %q: %v", record.Key.DocumentID, err)
 	}

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"gorm.io/gorm"
 )
 
@@ -58,7 +58,7 @@ type Proposal struct {
 	IdentityHash          string
 	IdentitySchemaVersion int
 	Identity              map[string]*string
-	Subject               udm.Event
+	Subject               ocsf.Event
 	Summary               string
 	Details               map[string]string
 	Severity              Severity
@@ -140,7 +140,7 @@ type alertRow struct {
 	IdentityHash          string             `gorm:"column:identity_hash"`
 	IdentitySchemaVersion int                `gorm:"column:identity_schema_version"`
 	Identity              map[string]*string `gorm:"column:identity;serializer:json"`
-	Subject               udm.Event          `gorm:"column:subject;serializer:json"`
+	Subject               ocsf.Event         `gorm:"column:subject;serializer:json"`
 	Summary               string             `gorm:"column:summary"`
 	Details               map[string]string  `gorm:"column:details;serializer:json"`
 	Severity              string             `gorm:"column:severity"`
@@ -273,7 +273,7 @@ type AlertDetail struct {
 	IdentitySchemaVersion int                `json:"identitySchemaVersion"`
 	Identity              map[string]*string `json:"identity"`
 	Coalescing            bool               `json:"coalescing"`
-	Subject               udm.Event          `json:"subject"`
+	Subject               ocsf.Event         `json:"subject"`
 	Details               map[string]string  `json:"details"`
 	LastDetectionRunID    *string            `json:"lastDetectionRunId"`
 	LinkedAlertIDs        []string           `json:"linkedAlertIds"` // never null; [] when none
@@ -291,16 +291,16 @@ type Occurrence struct {
 	ObservedAt       time.Time `json:"observedAt"`
 }
 
-// EvidenceItem is one evidence row with the UDM the dataset cache held.
+// EvidenceItem is one evidence row with the OCSF event the dataset cache held.
 type EvidenceItem struct {
-	ID                string     `json:"id"` // "ev_" + hex(source_key_hash)
-	EventTime         time.Time  `json:"eventTime"`
-	ObservedAt        time.Time  `json:"observedAt"`
-	SourceID          string     `json:"sourceId"` // document_id
-	FetcherInstanceID string     `json:"fetcherInstanceId"`
-	SourceIndex       string     `json:"sourceIndex"`
-	Dataset           *string    `json:"dataset"` // null when the event left the cache
-	UDM               *udm.Event `json:"udm"`     // null when the event left the cache
+	ID                string      `json:"id"` // "ev_" + hex(source_key_hash)
+	EventTime         time.Time   `json:"eventTime"`
+	ObservedAt        time.Time   `json:"observedAt"`
+	SourceID          string      `json:"sourceId"` // document_id
+	FetcherInstanceID string      `json:"fetcherInstanceId"`
+	SourceIndex       string      `json:"sourceIndex"`
+	Dataset           *string     `json:"dataset"` // null when the event left the cache
+	OCSF              *ocsf.Event `json:"ocsf"`    // null when the event left the cache
 }
 
 // Page is one cursor page; Limit is the limit applied.
@@ -374,7 +374,7 @@ type alertDetailRow struct {
 	IdentitySchemaVersion int                `gorm:"column:identity_schema_version"`
 	Identity              map[string]*string `gorm:"column:identity;serializer:json"`
 	Coalescing            bool               `gorm:"column:coalescing"`
-	Subject               udm.Event          `gorm:"column:subject;serializer:json"`
+	Subject               ocsf.Event         `gorm:"column:subject;serializer:json"`
 	Details               map[string]string  `gorm:"column:details;serializer:json"`
 	LastDetectionRunID    *string            `gorm:"column:last_detection_run_id"`
 	LinkedAlertIDs        []string           `gorm:"column:linked_alert_ids;serializer:json"`

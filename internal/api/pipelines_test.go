@@ -218,9 +218,13 @@ match:
   - field: event.category
     equals: authentication
 constants:
-  metadata.event_type: GENERIC_EVENT
+  class_uid: 0
+  activity_id: 0
+  severity_id: 1
+  metadata.product.vendor_name: TestVendor
+  metadata.product.name: Test
 fields:
-  - to: metadata.event_timestamp
+  - to: time
     from: ["@timestamp"]
 `
 	mappingPath := filepath.Join(directory, "mappings", "auth.yaml")
@@ -265,15 +269,15 @@ fields:
 				},
 			}},
 			Processors: []config.Processor{{
-				ID:       id + "-to-udm",
+				ID:       id + "-to-ocsf",
 				Type:     "converter",
 				From:     stepID + ".records",
 				Mappings: []string{"mappings/auth.yaml"},
-				Output:   "udm." + datasetName,
+				Output:   "ocsf." + datasetName,
 			}},
 			Outputs: map[string]config.Output{
 				datasetName: {
-					From:            "udm." + datasetName,
+					From:            "ocsf." + datasetName,
 					Retention:       &retention,
 					AllowedLateness: &lateness,
 				},

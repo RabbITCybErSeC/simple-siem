@@ -13,7 +13,7 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 )
 
 var (
@@ -46,10 +46,20 @@ func fixtureBody(expectProposal string) string {
       {
         "sourceKey": {"fetcherInstanceId": "fixture", "index": "auth", "documentId": "1"},
         "event": {
-          "metadata": {"event_timestamp": "2026-05-11T10:01:00Z", "event_type": "USER_LOGIN"},
-          "target": {"user": {"userid": "alice"}, "hostname": "web01"},
-          "principal": {"ip": ["203.0.113.7"]},
-          "security_result": {"action": "BLOCK"}
+          "time": 1778493660000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
+          "status_id": 2,
+          "metadata": {
+            "version": "1.9.0",
+            "product": {"vendor_name": "Test", "name": "sshd"}
+          },
+          "user": {"name": "alice"},
+          "dst_endpoint": {"hostname": "web01"},
+          "src_endpoint": {"ip": "203.0.113.7"}
         }
       }
     ]
@@ -58,7 +68,7 @@ func fixtureBody(expectProposal string) string {
 }`, expectProposal)
 }
 
-const expectedProposalJSON = `{"identity": {"target.user.userid": "alice", "target.hostname": "web01"}, "severity": "HIGH", "evidenceCount": 1}`
+const expectedProposalJSON = `{"identity": {"user.name": "alice", "dst_endpoint.hostname": "web01"}, "severity": "HIGH", "evidenceCount": 1}`
 
 func TestLoadFixture(t *testing.T) {
 	path := writeFixtureFile(t, fixtureBody(expectedProposalJSON))
@@ -80,10 +90,11 @@ func TestLoadFixture(t *testing.T) {
 		t.Fatalf("fixture source key = %+v, want the file's sourceKey", record.Key)
 	}
 	if !record.EventTime.Equal(time.Date(2026, 5, 11, 10, 1, 0, 0, time.UTC)) {
-		t.Fatalf("fixture record event time = %s, want the event's metadata.event_timestamp", record.EventTime)
+		t.Fatalf("fixture record event time = %s, want the event's OCSF time", record.EventTime)
 	}
-	if record.Event.Target.User.UserID != "alice" || record.Event.SecurityResult.Action != udm.ActionBlock {
-		t.Fatalf("fixture record event = %+v, want alice's BLOCK event", record.Event)
+	auth, ok := record.Event.AsAuthentication()
+	if !ok || auth.User.Name != "alice" || auth.StatusID != ocsf.StatusFailure {
+		t.Fatalf("fixture record event = %+v, want alice's Failure logon", record.Event)
 	}
 	if len(fixture.Expect.Proposals) != 1 {
 		t.Fatalf("fixture expected proposals = %d, want 1", len(fixture.Expect.Proposals))
@@ -92,8 +103,8 @@ func TestLoadFixture(t *testing.T) {
 	if expected.Severity != SeverityHigh || expected.EvidenceCount != 1 {
 		t.Fatalf("fixture expected proposal = %+v, want HIGH with 1 evidence", expected)
 	}
-	if expected.Identity["target.user.userid"] == nil || *expected.Identity["target.user.userid"] != "alice" {
-		t.Fatalf("fixture expected identity = %v, want target.user.userid=alice", expected.Identity)
+	if expected.Identity["user.name"] == nil || *expected.Identity["user.name"] != "alice" {
+		t.Fatalf("fixture expected identity = %v, want user.name=alice", expected.Identity)
 	}
 }
 
@@ -110,13 +121,13 @@ func TestLoadFixtureErrors(t *testing.T) {
 		},
 		{
 			name: "invalid event",
-			body: strings.Replace(fixtureBody(expectedProposalJSON), `"action": "BLOCK"`, `"action": "allow"`, 1),
-			want: []string{"dataset auth_events[0]", "security_result.action", "allow"},
+			body: strings.Replace(fixtureBody(expectedProposalJSON), `"status_id": 2`, `"status_id": 7`, 1),
+			want: []string{"dataset auth_events[0]", "status_id"},
 		},
 		{
-			name: "missing event timestamp",
-			body: strings.Replace(fixtureBody(expectedProposalJSON), `"event_timestamp": "2026-05-11T10:01:00Z", `, "", 1),
-			want: []string{"metadata.event_timestamp", "required"},
+			name: "missing event time",
+			body: strings.Replace(fixtureBody(expectedProposalJSON), `"time": 1778493660000,`, "", 1),
+			want: []string{"time", "required"},
 		},
 		{
 			name: "invalid window",
@@ -226,31 +237,31 @@ func TestEvaluateFixtureComparesProposals(t *testing.T) {
 	}{
 		{
 			name:     "identity mismatch",
-			expected: `{"identity": {"target.user.userid": "bob"}, "severity": "HIGH", "evidenceCount": 1}`,
+			expected: `{"identity": {"user.name": "bob"}, "severity": "HIGH", "evidenceCount": 1}`,
 			proposal: &Proposal{Subject: subject, Summary: "s", Evidence: evidence},
-			want:     []string{"proposal 1", "target.user.userid", "alice", "bob"},
+			want:     []string{"proposal 1", "user.name", "alice", "bob"},
 		},
 		{
 			name:     "severity mismatch",
-			expected: `{"identity": {"target.user.userid": "alice"}, "severity": "LOW", "evidenceCount": 1}`,
+			expected: `{"identity": {"user.name": "alice"}, "severity": "LOW", "evidenceCount": 1}`,
 			proposal: &Proposal{Subject: subject, Summary: "s", Severity: SeverityHigh, Evidence: evidence},
 			want:     []string{"proposal 1", "severity", "HIGH", "LOW"},
 		},
 		{
 			name:     "evidence count mismatch",
-			expected: `{"identity": {"target.user.userid": "alice"}, "severity": "HIGH", "evidenceCount": 2}`,
+			expected: `{"identity": {"user.name": "alice"}, "severity": "HIGH", "evidenceCount": 2}`,
 			proposal: &Proposal{Subject: subject, Summary: "s", Evidence: evidence},
 			want:     []string{"proposal 1", "evidence count", "1", "2"},
 		},
 		{
 			name:     "proposal count mismatch",
-			expected: `{"identity": {"target.user.userid": "alice"}, "severity": "HIGH", "evidenceCount": 1}`,
+			expected: `{"identity": {"user.name": "alice"}, "severity": "HIGH", "evidenceCount": 1}`,
 			proposal: nil,
 			want:     []string{"proposal count", "0", "1"},
 		},
 		{
 			name:     "only listed identity paths are compared",
-			expected: `{"identity": {"target.user.userid": "alice"}, "severity": "HIGH", "evidenceCount": 1}`,
+			expected: `{"identity": {"user.name": "alice"}, "severity": "HIGH", "evidenceCount": 1}`,
 			proposal: &Proposal{Subject: identitySubject("alice", "other-host", ""), Summary: "s", Evidence: evidence},
 		},
 	}
@@ -483,7 +494,7 @@ func TestCheckProposals(t *testing.T) {
 				proposal.Subject = identitySubject("", "web01", "")
 				return proposal
 			}()},
-			want: "target.user.userid",
+			want: "user.name",
 		},
 	}
 
@@ -527,11 +538,11 @@ func TestEvaluateIsolation(t *testing.T) {
 		Revision: 1,
 		reader: newFixtureReader(map[string][]dataset.Record{
 			"auth_events": {
-				testRecord("1", fixtureStart.Add(time.Minute), udm.EventTypeUserLogin),
-				testRecord("2", fixtureStart.Add(2*time.Minute), udm.EventTypeUserLogin),
+				testRecord("1", fixtureStart.Add(time.Minute), ocsf.TypeAuthenticationLogon),
+				testRecord("2", fixtureStart.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
 			},
 		}),
-		inputs: map[string][]udm.EventType{"auth_events": {udm.EventTypeUserLogin}},
+		inputs: map[string][]ocsf.TypeUID{"auth_events": {ocsf.TypeAuthenticationLogon}},
 		budget: newRowBudget(100),
 	}
 
@@ -621,11 +632,11 @@ func TestEvaluateHonorsRowBudget(t *testing.T) {
 		Revision: 1,
 		reader: newFixtureReader(map[string][]dataset.Record{
 			"auth_events": {
-				testRecord("1", fixtureStart.Add(time.Minute), udm.EventTypeUserLogin),
-				testRecord("2", fixtureStart.Add(2*time.Minute), udm.EventTypeUserLogin),
+				testRecord("1", fixtureStart.Add(time.Minute), ocsf.TypeAuthenticationLogon),
+				testRecord("2", fixtureStart.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
 			},
 		}),
-		inputs: map[string][]udm.EventType{"auth_events": {udm.EventTypeUserLogin}},
+		inputs: map[string][]ocsf.TypeUID{"auth_events": {ocsf.TypeAuthenticationLogon}},
 		budget: newRowBudget(manifest.Budgets.MaxRows),
 	}
 	logic := stubDetection(func(ctx context.Context, window Window) ([]Proposal, error) {
@@ -651,7 +662,7 @@ func TestEvaluateParentCancellationIsFailed(t *testing.T) {
 	manifest := parseManifest(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	window := Window{Start: fixtureStart, End: fixtureEnd, reader: newFixtureReader(nil), inputs: map[string][]udm.EventType{}, budget: newRowBudget(10)}
+	window := Window{Start: fixtureStart, End: fixtureEnd, reader: newFixtureReader(nil), inputs: map[string][]ocsf.TypeUID{}, budget: newRowBudget(10)}
 	logic := stubDetection(func(ctx context.Context, _ Window) ([]Proposal, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -700,8 +711,8 @@ func TestParseFixtureRejectsInvalidFixture(t *testing.T) {
 	}{
 		{
 			name: "invalid event",
-			body: strings.Replace(fixtureBody(expectedProposalJSON), `"action": "BLOCK"`, `"action": "allow"`, 1),
-			want: []string{"dataset auth_events[0]", "security_result.action", "allow"},
+			body: strings.Replace(fixtureBody(expectedProposalJSON), `"status_id": 2`, `"status_id": 7`, 1),
+			want: []string{"dataset auth_events[0]", "status_id"},
 		},
 		{
 			name: "unknown top-level field",

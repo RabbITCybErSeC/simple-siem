@@ -15,7 +15,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"gorm.io/gorm"
 )
 
@@ -311,9 +311,9 @@ func TestRunWindowRecordsOKRunAndProposals(t *testing.T) {
 	start, end := fixture.window()
 	fixture.registerDataset(t, "auth_events")
 	fixture.writeBatch(t, "auth_events", end, []dataset.Record{
-		testRecord("2", start.Add(2*time.Minute), udm.EventTypeUserLogin),
-		testRecord("other-type", start.Add(3*time.Minute), udm.EventTypeGenericEvent),
-		testRecord("1", start.Add(time.Minute), udm.EventTypeUserLogin),
+		testRecord("2", start.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
+		testRecord("other-type", start.Add(3*time.Minute), ocsf.TypeBaseEventUnknown),
+		testRecord("1", start.Add(time.Minute), ocsf.TypeAuthenticationLogon),
 	})
 
 	result, err := fixture.run(t)
@@ -371,7 +371,7 @@ func TestRunWindowRecordsOKRunAndProposals(t *testing.T) {
 		t.Fatalf("proposal details = %v, want failed_attempts=10", proposal.Details)
 	}
 	if len(proposal.Evidence) != 2 {
-		t.Fatalf("proposal evidence = %d, want the two USER_LOGIN records", len(proposal.Evidence))
+		t.Fatalf("proposal evidence = %d, want the two logon records", len(proposal.Evidence))
 	}
 	if proposal.Evidence[0].SourceKey.DocumentID != "1" || proposal.Evidence[1].SourceKey.DocumentID != "2" {
 		t.Fatalf("proposal evidence order = %+v, want document 1 then 2", proposal.Evidence)
@@ -819,8 +819,8 @@ func TestRunWindowRejectsInvalidWindowEnd(t *testing.T) {
 
 func TestRunWindowRequiresEveryInputToBeReady(t *testing.T) {
 	twoInputs := [2]string{
-		"inputs:\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n",
-		"inputs:\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n  - dataset: edr_events\n    eventTypes: [USER_LOGIN]\n",
+		"inputs:\n  - dataset: auth_events\n    typeUids: [300201]\n",
+		"inputs:\n  - dataset: auth_events\n    typeUids: [300201]\n  - dataset: edr_events\n    typeUids: [300201]\n",
 	}
 
 	t.Run("one input behind", func(t *testing.T) {
@@ -1127,7 +1127,7 @@ func TestRunWindowChecksProposals(t *testing.T) {
 				proposal.Subject = identitySubject("", "web01", "")
 				return []Proposal{proposal}
 			},
-			wantError: "target.user.userid",
+			wantError: "user.name",
 		},
 	}
 
@@ -1175,8 +1175,8 @@ func TestRunWindowBudgetFailureAgainstStore(t *testing.T) {
 	start, end := fixture.window()
 	fixture.registerDataset(t, "auth_events")
 	fixture.writeBatch(t, "auth_events", end, []dataset.Record{
-		testRecord("1", start.Add(time.Minute), udm.EventTypeUserLogin),
-		testRecord("2", start.Add(2*time.Minute), udm.EventTypeUserLogin),
+		testRecord("1", start.Add(time.Minute), ocsf.TypeAuthenticationLogon),
+		testRecord("2", start.Add(2*time.Minute), ocsf.TypeAuthenticationLogon),
 	})
 
 	result, err := fixture.run(t)

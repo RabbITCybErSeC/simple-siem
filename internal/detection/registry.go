@@ -9,7 +9,7 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"gorm.io/gorm"
 )
 
@@ -131,30 +131,44 @@ func ValidateRegistrations(registrations []Registration, files config.Files) (Re
 	return registry, nil
 }
 
-// catalogProblems checks the manifest against the UDM catalog and enum values.
+// catalogProblems checks the manifest against the OCSF catalog and enum values.
 // It runs for every detection, active or not.
 func catalogProblems(manifest config.DetectionManifest) []error {
 	var problems []error
+	classUIDs := make([]ocsf.ClassUID, 0, len(manifest.Inputs))
+	seenClass := make(map[ocsf.ClassUID]bool, len(manifest.Inputs))
 	for inputIndex, input := range manifest.Inputs {
-		for eventIndex, eventType := range input.EventTypes {
-			if !udm.EventType(eventType).Valid() {
+		for typeIndex, typeUID := range input.TypeUIDs {
+			if !ocsf.TypeUID(typeUID).Valid() {
 				problems = append(problems, fmt.Errorf(
-					"detection %q: inputs[%d].eventTypes[%d]: invalid UDM event type %q",
-					manifest.ID, inputIndex, eventIndex, eventType))
+					"detection %q: inputs[%d].typeUids[%d]: invalid OCSF type_uid %d",
+					manifest.ID, inputIndex, typeIndex, typeUID))
+				continue
+			}
+			classUID := ocsf.ClassUID(typeUID / 100)
+			if !seenClass[classUID] {
+				seenClass[classUID] = true
+				classUIDs = append(classUIDs, classUID)
 			}
 		}
 	}
 	for fieldIndex, field := range manifest.Alerting.IdentityFields {
-		if _, ok := udm.Lookup(field.Path); !ok {
-			problems = append(problems, fmt.Errorf(
-				"detection %q: alerting.identityFields[%d].path %q is not in the UDM catalog",
-				manifest.ID, fieldIndex, field.Path))
+		for _, classUID := range classUIDs {
+			if _, ok := ocsf.Lookup(classUID, field.Path); !ok {
+				problems = append(problems, fmt.Errorf(
+					"detection %q: alerting.identityFields[%d].path %q is not in the OCSF catalog",
+					manifest.ID, fieldIndex, field.Path))
+				break
+			}
 		}
 		if field.Fallback != "" {
-			if _, ok := udm.Lookup(field.Fallback); !ok {
-				problems = append(problems, fmt.Errorf(
-					"detection %q: alerting.identityFields[%d].fallback %q is not in the UDM catalog",
-					manifest.ID, fieldIndex, field.Fallback))
+			for _, classUID := range classUIDs {
+				if _, ok := ocsf.Lookup(classUID, field.Fallback); !ok {
+					problems = append(problems, fmt.Errorf(
+						"detection %q: alerting.identityFields[%d].fallback %q is not in the OCSF catalog",
+						manifest.ID, fieldIndex, field.Fallback))
+					break
+				}
 			}
 		}
 	}

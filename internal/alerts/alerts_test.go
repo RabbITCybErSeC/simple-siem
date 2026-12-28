@@ -14,7 +14,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+
 	"gorm.io/gorm"
 )
 
@@ -1019,14 +1019,11 @@ func newProposal(runID string, eventTimes ...time.Time) Proposal {
 		IdentityHash:          testIdentityHash,
 		IdentitySchemaVersion: 1,
 		Identity:              map[string]*string{"user.name": &userName, "host.name": nil},
-		Subject: udm.Event{
-			Metadata:  udm.Metadata{EventTimestamp: testEventTime, VendorName: "linux"},
-			Principal: udm.Noun{Hostname: "web01"},
-		},
-		Summary:  "brute force",
-		Details:  map[string]string{"failures": "13"},
-		Severity: SeverityHigh,
-		Evidence: evidence,
+		Subject:               testEventSubject(testEventTime, "web01", "", nil),
+		Summary:               "brute force",
+		Details:               map[string]string{"failures": "13"},
+		Severity:              SeverityHigh,
+		Evidence:              evidence,
 	}
 }
 

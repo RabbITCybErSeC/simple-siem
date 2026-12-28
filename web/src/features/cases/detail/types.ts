@@ -69,7 +69,7 @@ export interface TimelineEvidenceEntry {
   alertId: string;
   sourceId: string;
   /** Null when the event has left the dataset cache. */
-  udm: Record<string, unknown> | null;
+  ocsf: Record<string, unknown> | null;
 }
 
 export interface TimelineActivityEntry {

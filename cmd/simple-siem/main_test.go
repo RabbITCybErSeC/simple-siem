@@ -28,9 +28,9 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
 	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/RabbITCybErSeC/simple-siem/internal/pipeline"
 	"github.com/RabbITCybErSeC/simple-siem/internal/scheduler"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"github.com/RabbITCybErSeC/simple-siem/internal/version"
 	"gorm.io/gorm"
 )
@@ -222,14 +222,14 @@ fetchers:
       index: auth-*
       query_template: auth-logins
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
 `,
 		"mappings/auth.yaml": runTestMapping,
 	})
@@ -365,13 +365,13 @@ fetchers:
     ref: elastic-dev
     inputs: {index: auth-*, query_template: auth-events}
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.other_events
+    output: ocsf.other_events
 outputs:
-  other_events: {from: udm.other_events}
+  other_events: {from: ocsf.other_events}
 `,
 	})
 }
@@ -1026,13 +1026,13 @@ fetchers:
     ref: elastic-dev
     inputs: {index: auth-*, query_template: auth-events}
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
-  auth_events: {from: udm.auth_events}
+  auth_events: {from: ocsf.auth_events}
 `,
 	})
 
@@ -1109,8 +1109,13 @@ func runCommandEnvironment(t *testing.T) (*gorm.DB, map[string]string) {
 const runTestMapping = `id: auth
 version: 1
 match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+constants:
+  class_uid: 0
+  activity_id: 0
+  severity_id: 1
+  metadata.product.vendor_name: TestVendor
+  metadata.product.name: Test
+fields: [{to: time, from: "@timestamp"}]
 `
 
 func runCommandConfig(t *testing.T, address string) string {
@@ -1142,13 +1147,13 @@ fetchers:
     ref: elastic-dev
     inputs: {index: auth-*, query_template: auth-events}
 processors:
-  - id: to-udm
+  - id: to-ocsf
     type: converter
     from: auth.records
     mappings: [mappings/auth.yaml]
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
-  auth_events: {from: udm.auth_events}
+  auth_events: {from: ocsf.auth_events}
 `,
 	})
 }
@@ -1235,20 +1240,21 @@ func seedDetectionWindow(t *testing.T, testDatabase *gorm.DB, start, end time.Ti
 
 	records := make([]dataset.Record, 0, 12)
 	for index := 0; index < 12; index++ {
-		action := udm.ActionBlock
+		statusID := ocsf.StatusFailure
 		if index == 11 {
-			action = udm.ActionAllow
+			statusID = ocsf.StatusSuccess
 		}
 		eventTime := start.Add(time.Minute + time.Duration(index)*30*time.Second)
+		event := ocsf.NewAuthentication(eventTime, ocsf.ActivityLogon)
+		auth, _ := event.AsAuthentication()
+		auth.User.Name = "alice"
+		auth.DstEndpoint.Hostname = "web01"
+		auth.SrcEndpoint.IP = "203.0.113.7"
+		auth.StatusID = statusID
 		records = append(records, dataset.Record{
 			Key:       dataset.SourceKey{FetcherInstanceID: "seed", Index: "auth", DocumentID: fmt.Sprintf("%d", index+1)},
 			EventTime: eventTime,
-			Event: udm.Event{
-				Metadata:       udm.Metadata{EventTimestamp: eventTime, EventType: udm.EventTypeUserLogin},
-				Principal:      udm.Noun{IP: []string{"203.0.113.7"}},
-				Target:         udm.Noun{User: udm.User{UserID: "alice"}, Hostname: "web01"},
-				SecurityResult: udm.SecurityResult{Action: action},
-			},
+			Event:     event,
 		})
 	}
 	err = testDatabase.Transaction(func(transaction *gorm.DB) error {
@@ -2229,15 +2235,15 @@ func newBlockingPipeline(t *testing.T) (*gorm.DB, config.Files, *pipeline.Runner
 				},
 			}},
 			Processors: []config.Processor{{
-				ID:       "to-udm",
+				ID:       "to-ocsf",
 				Type:     "converter",
 				From:     "auth.records",
 				Mappings: []string{"mappings/auth.yaml"},
-				Output:   "udm.auth_events",
+				Output:   "ocsf.auth_events",
 			}},
 			Outputs: map[string]config.Output{
 				"auth_events": {
-					From:            "udm.auth_events",
+					From:            "ocsf.auth_events",
 					Retention:       &retention,
 					AllowedLateness: &lateness,
 				},

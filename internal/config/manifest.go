@@ -64,12 +64,12 @@ func ParseDetectionManifest(data []byte) (DetectionManifest, error) {
 		}
 		datasets[input.Dataset] = true
 
-		if len(input.EventTypes) == 0 {
-			add(prefix+"eventTypes", "at least one event type is required")
+		if len(input.TypeUIDs) == 0 {
+			add(prefix+"typeUids", "at least one typeUid is required")
 		}
-		for eventIndex, eventType := range input.EventTypes {
-			if eventType == "" {
-				add(fmt.Sprintf("%seventTypes[%d]", prefix, eventIndex), "must not be empty")
+		for typeIndex, typeUID := range input.TypeUIDs {
+			if typeUID <= 0 {
+				add(fmt.Sprintf("%stypeUids[%d]", prefix, typeIndex), "must be positive")
 			}
 		}
 		switch input.OnStalledInput {

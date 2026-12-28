@@ -8,20 +8,26 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EventViewer, flattenUdm } from "./EventViewer";
+import { EventViewer, flattenOcsf } from "./EventViewer";
 import type { TimelineEvidenceEntry } from "./types";
 
 const AT = "2026-11-09T10:04:02Z";
 const LATER_AT = "2026-11-09T10:06:00Z";
 const NOW = new Date("2026-11-09T12:00:00Z");
 
-const UDM: Record<string, unknown> = {
-  metadata: { event_type: "USER_LOGIN" },
-  principal: {
-    user: { userid: "jdoe" },
-    hostname: "web-01",
-    ip: ["203.0.113.9", "203.0.113.10"],
-  },
+const OCSF: Record<string, unknown> = {
+  time: 1778493660000,
+  class_uid: 3002,
+  class_name: "Authentication",
+  activity_id: 1,
+  activity_name: "Logon",
+  type_uid: 300201,
+  severity_id: 1,
+  status_id: 2,
+  status: "Failure",
+  user: { name: "jdoe" },
+  dst_endpoint: { hostname: "web-01" },
+  src_endpoint: { ip: "203.0.113.9" },
 };
 
 const ENTRY: TimelineEvidenceEntry = {
@@ -30,15 +36,15 @@ const ENTRY: TimelineEvidenceEntry = {
   at: AT,
   alertId: "alert_9",
   sourceId: "evt-123",
-  udm: UDM,
+  ocsf: OCSF,
 };
 
 function entryAt(
   id: string,
   at: string,
-  udm: Record<string, unknown>,
+  ocsf: Record<string, unknown>,
 ): TimelineEvidenceEntry {
-  return { ...ENTRY, id, at, udm };
+  return { ...ENTRY, id, at, ocsf };
 }
 
 function renderViewer(
@@ -82,8 +88,8 @@ function detailRow(row: HTMLElement): HTMLElement {
 
 it("keeps one evidence region when two events are expanded", () => {
   const { container } = renderViewer([
-    entryAt("tl_1", AT, UDM),
-    entryAt("tl_2", LATER_AT, UDM),
+    entryAt("tl_1", AT, OCSF),
+    entryAt("tl_2", LATER_AT, OCSF),
   ]);
   fireEvent.click(showFieldsButton(rowAt(container, AT)));
   fireEvent.click(showFieldsButton(rowAt(container, LATER_AT)));
@@ -108,12 +114,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("flattenUdm", () => {
+describe("flattenOcsf", () => {
   it("flattens nested objects and arrays to dotted paths in JSON order", () => {
     expect(
-      flattenUdm({
-        principal: { ip: ["203.0.113.9"], user: { userid: "jdoe" } },
-        metadata: { event_type: "USER_LOGIN" },
+      flattenOcsf({
+        user: { name: "jdoe" },
+        dst_endpoint: { hostname: "web-01" },
         tags: ["phish", "urgent"],
         empty: {},
         emptyList: [],
@@ -121,9 +127,8 @@ describe("flattenUdm", () => {
         objects: [{ c: 1 }],
       }),
     ).toEqual([
-      { path: "principal.ip[0]", value: "203.0.113.9" },
-      { path: "principal.user.userid", value: "jdoe" },
-      { path: "metadata.event_type", value: "USER_LOGIN" },
+      { path: "user.name", value: "jdoe" },
+      { path: "dst_endpoint.hostname", value: "web-01" },
       { path: "tags[0]", value: "phish" },
       { path: "tags[1]", value: "urgent" },
       { path: "none", value: "null" },
@@ -134,7 +139,7 @@ describe("flattenUdm", () => {
 
 describe("EventViewer", () => {
   it("shows the documented columns and a dash for missing values", () => {
-    const bare = entryAt("tl_2", LATER_AT, { metadata: {} });
+    const bare = entryAt("tl_2", LATER_AT, {});
     const { container } = renderViewer([ENTRY, bare]);
 
     const table = screen.getByRole("table", { name: "Evidence events" });
@@ -142,12 +147,12 @@ describe("EventViewer", () => {
       within(table)
         .getAllByRole("columnheader")
         .map((header) => header.textContent),
-    ).toEqual(["Time", "User", "Host", "Action", "Source IP"]);
+    ).toEqual(["Time", "User", "Host", "Status", "Source IP"]);
 
     const row = rowAt(container, AT);
     expect(within(row).getByText("jdoe")).toHaveClass("font-mono");
     expect(within(row).getByText("web-01")).toHaveClass("font-mono");
-    expect(within(row).getByText("USER_LOGIN")).toHaveClass("font-mono");
+    expect(within(row).getByText("Failure")).toHaveClass("font-mono");
     expect(within(row).getByText("203.0.113.9")).toHaveClass("font-mono");
 
     const time = row.querySelector(`time[datetime="${AT}"]`);
@@ -165,24 +170,23 @@ describe("EventViewer", () => {
     ]);
   });
 
-  it("extracts target user/host, security_result.action, and principal IP from login UDM shapes", () => {
+  it("extracts OCSF authentication summary columns and their fallbacks", () => {
     const sshLogin = entryAt("tl_ssh", AT, {
-      metadata: { event_type: "USER_LOGIN" },
-      principal: { ip: ["198.51.100.42"] },
-      target: {
-        hostname: "bastion-01",
-        user: { userid: "alice" },
-      },
-      security_result: { action: "BLOCK" },
+      class_uid: 3002,
+      activity_id: 1,
+      type_uid: 300201,
+      status: "Failure",
+      user: { name: "alice" },
+      dst_endpoint: { hostname: "bastion-01" },
+      src_endpoint: { ip: "203.0.113.9" },
     });
     const windowsLogon = entryAt("tl_win", LATER_AT, {
-      metadata: { event_type: "USER_LOGIN" },
-      target: {
-        hostname: "dc-01",
-        ip: ["192.0.2.55"],
-        user: { userid: "bob" },
-      },
-      security_result: { action: "ALLOW" },
+      class_uid: 3002,
+      activity_id: 1,
+      type_uid: 300201,
+      activity_name: "Logon",
+      actor: { user: { name: "bob" } },
+      src_endpoint: { hostname: "dc-01", ip: "192.0.2.55" },
     });
     const { container } = renderViewer([sshLogin, windowsLogon]);
 
@@ -190,13 +194,13 @@ describe("EventViewer", () => {
       .getAllByRole("cell")
       .slice(1)
       .map((cell) => cell.textContent);
-    expect(sshCells).toEqual(["alice", "bastion-01", "BLOCK", "198.51.100.42"]);
+    expect(sshCells).toEqual(["alice", "bastion-01", "Failure", "203.0.113.9"]);
 
     const winCells = within(rowAt(container, LATER_AT))
       .getAllByRole("cell")
       .slice(1)
       .map((cell) => cell.textContent);
-    expect(winCells).toEqual(["bob", "dc-01", "ALLOW", "192.0.2.55"]);
+    expect(winCells).toEqual(["bob", "dc-01", "Logon", "192.0.2.55"]);
   });
 
   it("keeps the time, alert, and source id for an event no longer cached", () => {
@@ -205,7 +209,7 @@ describe("EventViewer", () => {
       id: "tl_uncached",
       at: LATER_AT,
       sourceId: "evt-uncached",
-      udm: null,
+      ocsf: null,
     };
     const { container } = renderViewer([uncached]);
     const row = rowAt(container, LATER_AT);
@@ -220,7 +224,7 @@ describe("EventViewer", () => {
   });
 
   it("expands and collapses rows and keeps expanded entries by id", () => {
-    const later = entryAt("tl_2", LATER_AT, { metadata: { event_type: "DNS" } });
+    const later = entryAt("tl_2", LATER_AT, { user: { name: "other" } });
     const onCopy = vi.fn(async () => true);
     const { container, rerender } = renderViewer([ENTRY], onCopy);
 
@@ -230,11 +234,18 @@ describe("EventViewer", () => {
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(fieldPaths(detailRow(rowAt(container, AT)))).toEqual([
-      "metadata.event_type",
-      "principal.user.userid",
-      "principal.hostname",
-      "principal.ip[0]",
-      "principal.ip[1]",
+      "time",
+      "class_uid",
+      "class_name",
+      "activity_id",
+      "activity_name",
+      "type_uid",
+      "severity_id",
+      "status_id",
+      "status",
+      "user.name",
+      "dst_endpoint.hostname",
+      "src_endpoint.ip",
     ]);
 
     rerender(
@@ -251,7 +262,7 @@ describe("EventViewer", () => {
     );
     expect(
       within(detailRow(rowAt(container, AT))).getByRole("rowheader", {
-        name: "principal.user.userid",
+        name: "user.name",
       }),
     ).toBeInTheDocument();
     expect(showFieldsButton(rowAt(container, LATER_AT))).toHaveAttribute(
@@ -276,11 +287,11 @@ describe("EventViewer", () => {
     const copyButtons = within(detail).getAllByRole("button", {
       name: /^Copy /,
     });
-    expect(copyButtons).toHaveLength(flattenUdm(UDM).length);
+    expect(copyButtons).toHaveLength(flattenOcsf(OCSF).length);
 
     fireEvent.click(
       within(detail).getByRole("button", {
-        name: "Copy principal.user.userid",
+        name: "Copy user.name",
       }),
     );
     await waitFor(() => {
@@ -294,14 +305,14 @@ describe("EventViewer", () => {
 
     onCopy.mockResolvedValueOnce(false);
     fireEvent.click(
-      within(detail).getByRole("button", { name: "Copy metadata.event_type" }),
+      within(detail).getByRole("button", { name: "Copy status" }),
     );
     await waitFor(() => {
       expect(status).toHaveTextContent("Could not copy");
     });
   });
 
-  it("shows the raw UDM JSON in a pre", () => {
+  it("shows the raw OCSF JSON in a pre", () => {
     const { container } = renderViewer([ENTRY]);
     fireEvent.click(showFieldsButton(rowAt(container, AT)));
 
@@ -315,13 +326,13 @@ describe("EventViewer", () => {
     const id = raw.getAttribute("aria-controls");
     const pre = id === null ? null : document.getElementById(id);
     expect(pre?.tagName).toBe("PRE");
-    expect(pre?.textContent).toBe(JSON.stringify(UDM, null, 2));
+    expect(pre?.textContent).toBe(JSON.stringify(OCSF, null, 2));
   });
 
   it("renders a markup value as text without creating an element", () => {
     const markup = "<img src=x onerror=alert(1)>";
     const { container } = renderViewer([
-      entryAt("tl_markup", AT, { principal: { hostname: markup } }),
+      entryAt("tl_markup", AT, { dst_endpoint: { hostname: markup } }),
     ]);
 
     const row = rowAt(container, AT);

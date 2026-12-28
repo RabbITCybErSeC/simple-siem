@@ -17,7 +17,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -93,7 +93,7 @@ type fixtureTestResponse struct {
 }
 
 type fixtureProposalResponse struct {
-	Subject  udm.Event         `json:"subject"`
+	Subject  ocsf.Event        `json:"subject"`
 	Summary  string            `json:"summary"`
 	Details  map[string]string `json:"details"`
 	Severity string            `json:"severity"`

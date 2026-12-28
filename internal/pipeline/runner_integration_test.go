@@ -57,7 +57,7 @@ func TestRunIntegrationElasticsearch(t *testing.T) {
 		Logger: slog.New(slog.DiscardHandler),
 	}
 
-	first, err := runner.Run(context.Background(), testPipelineID)
+	first, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("first Run() error = %v", err)
 	}
@@ -71,7 +71,7 @@ func TestRunIntegrationElasticsearch(t *testing.T) {
 	).Error; err != nil {
 		t.Fatalf("move the watermark back: %v", err)
 	}
-	second, err := runner.Run(context.Background(), testPipelineID)
+	second, err := runner.Run(context.Background(), testPipelineID, RunOptions{})
 	if err != nil {
 		t.Fatalf("second Run() error = %v", err)
 	}
@@ -123,17 +123,17 @@ func TestRunIntegrationElasticsearch(t *testing.T) {
 	}
 	actualUsers := map[string]int{}
 	var userRows []struct {
-		TargetUser string
-		Count      int
+		UserName string
+		Count    int
 	}
 	if err := testDatabase.Raw(
-		"SELECT target_user, count(*) AS count FROM dataset_events WHERE dataset = ? GROUP BY target_user",
+		"SELECT user_name, count(*) AS count FROM dataset_events WHERE dataset = ? GROUP BY user_name",
 		testDataset,
 	).Scan(&userRows).Error; err != nil {
 		t.Fatalf("count events per user: %v", err)
 	}
 	for _, row := range userRows {
-		actualUsers[row.TargetUser] = row.Count
+		actualUsers[row.UserName] = row.Count
 	}
 	if !maps.Equal(actualUsers, expectedUsers) {
 		t.Errorf("events per user = %v, want %v", actualUsers, expectedUsers)
@@ -284,16 +284,16 @@ fetchers:
       index: %s-*
       query_template: auth-events
 processors:
-  - id: auth-to-udm
+  - id: auth-to-ocsf
     type: converter
     from: auth.records
     mappings:
       - mappings/ecs-ssh-login.yaml
       - mappings/ecs-windows-logon.yaml
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
 `, prefix))
 	for _, name := range []string{"ecs-ssh-login.yaml", "ecs-windows-logon.yaml"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", "config", "mappings", name))

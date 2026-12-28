@@ -230,8 +230,8 @@ func m1AssertAlerts(t *testing.T, alerts []m1Alert) map[string]m1Alert {
 	wantHosts := map[string]string{"alice": "web01", "bob": "dc01"}
 	byUser := map[string]m1Alert{}
 	for _, alert := range alerts {
-		user := m1IdentityValue(alert, "target.user.userid")
-		host := m1IdentityValue(alert, "target.hostname")
+		user := m1IdentityValue(alert, "user.name")
+		host := m1IdentityValue(alert, "dst_endpoint.hostname")
 		wantHost, known := wantHosts[user]
 		if !known {
 			t.Errorf("unexpected alert for user %q on host %q", user, host)
@@ -389,16 +389,16 @@ fetchers:
       index: %s-*
       query_template: auth-events
 processors:
-  - id: auth-to-udm
+  - id: auth-to-ocsf
     type: converter
     from: auth.records
     mappings:
       - mappings/ecs-ssh-login.yaml
       - mappings/ecs-windows-logon.yaml
-    output: udm.auth_events
+    output: ocsf.auth_events
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events
     allowed_lateness: 10m
 `, prefix),
 	})

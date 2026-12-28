@@ -13,14 +13,14 @@ fetchers:
       query_template: auth-events
 
 processors:
-  - id: auth-to-udm
+  - id: auth-to-ocsf
     type: converter
     from: auth.records
     mappings:
       - mappings/ecs-ssh-login.yaml
       - mappings/ecs-windows-logon.yaml
-    output: udm.auth_events
+    output: ocsf.auth_events
 
 outputs:
   auth_events:
-    from: udm.auth_events
+    from: ocsf.auth_events

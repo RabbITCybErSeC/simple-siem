@@ -19,18 +19,23 @@ match:
   - field: event.category
     equals: authentication
 constants:
-  metadata.event_type: USER_LOGIN
-  metadata.vendor_name: TestVendor
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  metadata.product.vendor_name: TestVendor
+  metadata.product.name: sshd
 fields:
-  - to: metadata.event_timestamp
+  - to: time
     from: "@timestamp"
-  - to: target.user.userid
+  - to: metadata.logged_time
+    from: event.ingested
+  - to: user.name
     from: [user.name, related.user]
-  - to: security_result.action
+  - to: status_id
     from: event.outcome
-    values: { success: ALLOW, failure: BLOCK }
-    default: UNKNOWN_ACTION
-additional:
+    values: { success: 1, failure: 2 }
+    default: 0
+unmapped:
   - key: source_country
     from: source.geo.country_iso_code
 `
@@ -61,39 +66,39 @@ func TestParseMapping(t *testing.T) {
 		t.Errorf("match in = %v, want nil", condition.In)
 	}
 
-	if got := mapping.Constants["metadata.event_type"]; got != "USER_LOGIN" {
-		t.Errorf("event type constant = %q, want USER_LOGIN", got)
+	if got := mapping.Constants["class_uid"]; got != "3002" {
+		t.Errorf("class_uid constant = %q, want 3002", got)
 	}
-	if got := mapping.Constants["metadata.vendor_name"]; got != "TestVendor" {
+	if got := mapping.Constants["metadata.product.vendor_name"]; got != "TestVendor" {
 		t.Errorf("vendor constant = %q, want TestVendor", got)
 	}
 
-	if len(mapping.Fields) != 3 {
-		t.Fatalf("field count = %d, want 3", len(mapping.Fields))
+	if len(mapping.Fields) != 4 {
+		t.Fatalf("field count = %d, want 4", len(mapping.Fields))
 	}
-	userID := mapping.Fields[1]
-	if userID.To != "target.user.userid" {
-		t.Errorf("field to = %q, want target.user.userid", userID.To)
+	userName := mapping.Fields[2]
+	if userName.To != "user.name" {
+		t.Errorf("field to = %q, want user.name", userName.To)
 	}
-	if !reflect.DeepEqual(userID.From, []string{"user.name", "related.user"}) {
-		t.Errorf("field from = %v, want [user.name related.user]", userID.From)
+	if !reflect.DeepEqual(userName.From, []string{"user.name", "related.user"}) {
+		t.Errorf("field from = %v, want [user.name related.user]", userName.From)
 	}
-	action := mapping.Fields[2]
-	if action.Values["success"] != "ALLOW" || action.Values["failure"] != "BLOCK" {
-		t.Errorf("values = %v, want success ALLOW and failure BLOCK", action.Values)
+	status := mapping.Fields[3]
+	if status.Values["success"] != "1" || status.Values["failure"] != "2" {
+		t.Errorf("values = %v, want success 1 and failure 2", status.Values)
 	}
-	if action.Default == nil || *action.Default != "UNKNOWN_ACTION" {
-		t.Errorf("default = %v, want UNKNOWN_ACTION", action.Default)
+	if status.Default == nil || *status.Default != "0" {
+		t.Errorf("default = %v, want 0", status.Default)
 	}
 
-	if len(mapping.Additional) != 1 {
-		t.Fatalf("additional count = %d, want 1", len(mapping.Additional))
+	if len(mapping.Unmapped) != 1 {
+		t.Fatalf("unmapped count = %d, want 1", len(mapping.Unmapped))
 	}
-	if mapping.Additional[0].Key != "source_country" {
-		t.Errorf("additional key = %q, want source_country", mapping.Additional[0].Key)
+	if mapping.Unmapped[0].Key != "source_country" {
+		t.Errorf("unmapped key = %q, want source_country", mapping.Unmapped[0].Key)
 	}
-	if !reflect.DeepEqual(mapping.Additional[0].From, []string{"source.geo.country_iso_code"}) {
-		t.Errorf("additional from = %v, want one scalar path", mapping.Additional[0].From)
+	if !reflect.DeepEqual(mapping.Unmapped[0].From, []string{"source.geo.country_iso_code"}) {
+		t.Errorf("unmapped from = %v, want one scalar path", mapping.Unmapped[0].From)
 	}
 }
 
@@ -107,16 +112,20 @@ match:
   - field: event.category
     equals: 4625
 constants:
-  metadata.event_type: USER_LOGIN
-  metadata.product_log_id: 918273
-  metadata.description: true
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  metadata.product.vendor_name: Microsoft
+  metadata.product.name: Windows
+  metadata.uid: 918273
+  message: true
 fields:
-  - to: metadata.event_timestamp
+  - to: time
     from: "@timestamp"
-  - to: security_result.action
+  - to: status_id
     from: event.outcome
-    values: { true: ALLOW, 4625: BLOCK }
-    default: UNKNOWN_ACTION
+    values: { true: 1, 4625: 2 }
+    default: 0
 `)
 
 	if !reflect.DeepEqual(mapping.Match[0].In, []string{"4624", "4625"}) {
@@ -125,14 +134,14 @@ fields:
 	if mapping.Match[1].Equals == nil || *mapping.Match[1].Equals != "4625" {
 		t.Errorf("equals = %v, want 4625", mapping.Match[1].Equals)
 	}
-	if mapping.Constants["metadata.product_log_id"] != "918273" {
-		t.Errorf("product log id = %q, want 918273", mapping.Constants["metadata.product_log_id"])
+	if mapping.Constants["metadata.uid"] != "918273" {
+		t.Errorf("metadata uid = %q, want 918273", mapping.Constants["metadata.uid"])
 	}
-	if mapping.Constants["metadata.description"] != "true" {
-		t.Errorf("description = %q, want true", mapping.Constants["metadata.description"])
+	if mapping.Constants["message"] != "true" {
+		t.Errorf("message = %q, want true", mapping.Constants["message"])
 	}
-	if mapping.Fields[1].Values["true"] != "ALLOW" || mapping.Fields[1].Values["4625"] != "BLOCK" {
-		t.Errorf("values = %v, want true ALLOW and 4625 BLOCK", mapping.Fields[1].Values)
+	if mapping.Fields[1].Values["true"] != "1" || mapping.Fields[1].Values["4625"] != "2" {
+		t.Errorf("values = %v, want true 1 and 4625 2", mapping.Fields[1].Values)
 	}
 }
 
@@ -144,12 +153,27 @@ match:
   - field: event.category
     equals: authentication
 constants:
-  metadata.event_type: GENERIC_EVENT
-  metadata.event_timestamp: "2026-05-11T10:01:00Z"
+  class_uid: 0
+  activity_id: 0
+  severity_id: 1
+  time: "2026-05-11T10:01:00Z"
+  metadata.product.vendor_name: TestVendor
+  metadata.product.name: Test
 `)
 }
 
 func TestParseMappingRejectsInvalidMappings(t *testing.T) {
+	const header = `
+id: test
+version: 1
+match: [{field: event.category, equals: authentication}]
+`
+	const authConstants = `
+constants:
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+`
 	cases := []struct {
 		name string
 		data string
@@ -157,25 +181,24 @@ func TestParseMappingRejectsInvalidMappings(t *testing.T) {
 	}{
 		{
 			"unknown top-level key",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+			header + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 unexpected: true
 `,
 			[]string{"unknown field"},
 		},
 		{
+			"legacy additional key is rejected",
+			header + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
+additional: [{key: source_country, from: source.country}]
+`,
+			[]string{"additional"},
+		},
+		{
 			"duplicate top-level key",
-			`
-id: test
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+			"id: test\nid: test" + header[len("\nid: test"):] + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"already defined"},
 		},
@@ -185,8 +208,8 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: test
 version: "1"
 match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"version", "integer"},
 		},
@@ -196,8 +219,8 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: 123
 version: 1
 match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"id", "string"},
 		},
@@ -207,19 +230,15 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: test
 version: 1
 match: authentication
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"match"},
 		},
 		{
 			"from is an integer",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: 123}]
+			header + authConstants + `
+fields: [{to: time, from: 123}]
 `,
 			[]string{"from", "string"},
 		},
@@ -229,8 +248,8 @@ fields: [{to: metadata.event_timestamp, from: 123}]
 id: Test_Mapping
 version: 1
 match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{`mapping "Test_Mapping"`, "id"},
 		},
@@ -240,8 +259,8 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: test
 version: 0
 match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"version", "at least 1"},
 		},
@@ -251,8 +270,8 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: test
 version: 1
 match: []
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"match", "at least one"},
 		},
@@ -262,8 +281,8 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: test
 version: 1
 match: [{equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"match[0].field"},
 		},
@@ -273,8 +292,8 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: test
 version: 1
 match: [{field: event.category, equals: authentication, in: [authentication]}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"match[0]", "exactly one"},
 		},
@@ -284,8 +303,8 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: test
 version: 1
 match: [{field: event.category}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"match[0]", "exactly one"},
 		},
@@ -295,8 +314,8 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: test
 version: 1
 match: [{field: event.category, in: []}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"match[0]", "exactly one"},
 		},
@@ -306,292 +325,242 @@ fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
 id: test
 version: 1
 match: [{field: event.category, in: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"match[0].in"},
 		},
 		{
-			"unknown target field",
+			"missing class_uid constant",
 			`
 id: test
 version: 1
 match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: target.user.email, from: user.email}]
+constants: {activity_id: 1}
+fields: [{to: time, from: "@timestamp"}]
 `,
-			[]string{`mapping "test"`, "target.user.email", "unknown field"},
+			[]string{"class_uid", "must be set by a constant"},
+		},
+		{
+			"invalid class_uid constant",
+			`
+id: test
+version: 1
+match: [{field: event.category, equals: authentication}]
+constants: {class_uid: 9999}
+fields: [{to: time, from: "@timestamp"}]
+`,
+			[]string{"constants.class_uid", "9999"},
+		},
+		{
+			"unknown target field",
+			header + authConstants + `
+fields: [{to: target.user.userid, from: user.name}]
+`,
+			[]string{"fields[0].to", "target.user.userid", "unknown field"},
+		},
+		{
+			"path belonging to another OCSF class",
+			`
+id: test
+version: 1
+match: [{field: event.category, equals: authentication}]
+constants: {class_uid: 0}
+fields:
+  - {to: time, from: "@timestamp"}
+  - {to: user.name, from: user.name}
+`,
+			[]string{"fields[1].to", "user.name", "unknown field"},
 		},
 		{
 			"unknown constant path",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT, target.process.pid: "1"}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+			header + `
+constants:
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  target.process.pid: "1"
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"target.process.pid", "unknown field"},
 		},
 		{
 			"path set twice across a constant and a field",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
+			header + `
 constants:
-  metadata.event_type: GENERIC_EVENT
-  metadata.event_timestamp: "2026-05-11T10:01:00Z"
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  time: "2026-05-11T10:01:00Z"
 fields:
-  - {to: metadata.event_type, from: event.type}
+  - {to: time, from: "@timestamp"}
 `,
-			[]string{"metadata.event_type", "set more than once"},
+			[]string{"time", "set more than once"},
 		},
 		{
 			"path set twice by two fields",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
+			header + authConstants + `
 fields:
-  - {to: metadata.event_timestamp, from: "@timestamp"}
-  - {to: metadata.event_timestamp, from: event.created}
+  - {to: time, from: "@timestamp"}
+  - {to: time, from: event.created}
 `,
-			[]string{"metadata.event_timestamp", "set more than once"},
+			[]string{"time", "set more than once"},
 		},
 		{
 			"field without from",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp}]
+			header + authConstants + `
+fields: [{to: time}]
 `,
 			[]string{"fields[0].from", "at least one"},
 		},
 		{
 			"field with empty from",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: ""}]
+			header + authConstants + `
+fields: [{to: time, from: ""}]
 `,
 			[]string{"fields[0].from"},
 		},
 		{
 			"unknown transform",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
+			header + authConstants + `
 fields:
-  - {to: metadata.event_timestamp, from: "@timestamp", transforms: [uppercase]}
+  - {to: time, from: "@timestamp", transforms: [uppercase]}
 `,
 			[]string{"fields[0].transforms", "uppercase"},
 		},
 		{
 			"invalid constant value",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: LOGIN}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+			header + `
+constants:
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  status_id: LOGIN
+fields: [{to: time, from: "@timestamp"}]
 `,
-			[]string{"constants.metadata.event_type", "LOGIN"},
+			[]string{"constants.status_id", "LOGIN"},
 		},
 		{
 			"invalid values target",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: USER_LOGIN}
+			header + authConstants + `
 fields:
-  - {to: metadata.event_timestamp, from: "@timestamp"}
-  - {to: target.user.userid, from: user.name}
-  - {to: target.hostname, from: host.name}
-  - {to: security_result.action, from: event.outcome, values: {success: ALLOWED}}
+  - {to: time, from: "@timestamp"}
+  - {to: status_id, from: event.outcome, values: {success: ALLOWED}}
 `,
-			[]string{"fields[3].values", "ALLOWED"},
+			[]string{"fields[1].values", "ALLOWED"},
 		},
 		{
 			"invalid default",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: USER_LOGIN}
+			header + authConstants + `
 fields:
-  - {to: metadata.event_timestamp, from: "@timestamp"}
-  - {to: target.user.userid, from: user.name}
-  - {to: target.hostname, from: host.name}
-  - {to: security_result.action, from: event.outcome, default: NOPE}
+  - {to: time, from: "@timestamp"}
+  - {to: status_id, from: event.outcome, default: NOPE}
 `,
-			[]string{"fields[3].default", "NOPE"},
+			[]string{"fields[1].default", "NOPE"},
 		},
 		{
-			"invalid additional key",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
-additional: [{key: Bad-Key, from: source.country}]
+			"invalid unmapped key",
+			header + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
+unmapped: [{key: Bad-Key, from: source.country}]
 `,
-			[]string{"additional[0].key", "Bad-Key"},
+			[]string{"unmapped[0].key", "Bad-Key"},
 		},
 		{
-			"duplicate additional key",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
-additional:
+			"duplicate unmapped key",
+			header + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
+unmapped:
   - {key: source_country, from: source.country}
   - {key: source_country, from: destination.country}
 `,
-			[]string{"additional[1].key", "set more than once"},
+			[]string{"unmapped[1].key", "set more than once"},
 		},
 		{
-			"field and additional set the same path",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants:
-  metadata.event_type: GENERIC_EVENT
-  metadata.event_timestamp: "2026-05-11T10:01:00Z"
+			"field and unmapped set the same path",
+			header + authConstants + `
 fields:
-  - {to: additional.source_country, from: source.country}
-additional:
+  - {to: time, from: "@timestamp"}
+  - {to: unmapped.source_country, from: source.country}
+unmapped:
   - {key: source_country, from: source.country}
 `,
-			[]string{"additional[0].key", "set more than once"},
+			[]string{"unmapped[0].key", "set more than once"},
 		},
 		{
-			"constant and additional set the same path",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
+			"constant and unmapped set the same path",
+			header + `
 constants:
-  metadata.event_type: GENERIC_EVENT
-  metadata.event_timestamp: "2026-05-11T10:01:00Z"
-  additional.source_country: US
-additional:
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  unmapped.source_country: US
+fields: [{to: time, from: "@timestamp"}]
+unmapped:
   - {key: source_country, from: source.country}
 `,
-			[]string{"additional[0].key", "set more than once"},
+			[]string{"unmapped[0].key", "set more than once"},
 		},
 		{
-			"additional without from",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
-additional: [{key: source_country}]
+			"unmapped without from",
+			header + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
+unmapped: [{key: source_country}]
 `,
-			[]string{"additional[0].from", "at least one"},
+			[]string{"unmapped[0].from", "at least one"},
 		},
 		{
-			"missing event type",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
-`,
-			[]string{"metadata.event_type", "must be set"},
-		},
-		{
-			"missing event timestamp",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-`,
-			[]string{"metadata.event_timestamp", "must be set"},
+			"missing time",
+			header + authConstants,
+			[]string{"time", "must be set"},
 		},
 		{
 			"unknown nested field",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
+			header + authConstants + `
 fields:
-  - {to: metadata.event_timestamp, from: "@timestamp", unexpected: true}
+  - {to: time, from: "@timestamp", unexpected: true}
 `,
 			[]string{"unknown field"},
 		},
 		{
 			"duplicate nested key",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
+			header + authConstants + `
 fields:
-  - to: metadata.event_timestamp
-    to: metadata.event_timestamp
+  - to: time
+    to: time
     from: "@timestamp"
 `,
 			[]string{"already defined"},
 		},
 		{
-			"non-string values target",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: USER_LOGIN}
+			"non-scalar values target",
+			header + authConstants + `
 fields:
-  - {to: metadata.event_timestamp, from: "@timestamp"}
-  - {to: target.user.userid, from: user.name}
-  - {to: target.hostname, from: host.name}
-  - {to: security_result.action, from: event.outcome, values: {success: 1}}
+  - {to: time, from: "@timestamp"}
+  - {to: status_id, from: event.outcome, values: {success: 1.5}}
 `,
-			[]string{"string"},
+			[]string{"string, integer, or boolean"},
 		},
 		{
 			"float values key",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: USER_LOGIN}
+			header + authConstants + `
 fields:
-  - {to: metadata.event_timestamp, from: "@timestamp"}
-  - {to: target.user.userid, from: user.name}
-  - {to: target.hostname, from: host.name}
-  - {to: security_result.action, from: event.outcome, values: {1.5: ALLOW}}
+  - {to: time, from: "@timestamp"}
+  - {to: status_id, from: event.outcome, values: {1.5: 1}}
 `,
 			[]string{"values", "string, integer, or boolean"},
 		},
 		{
 			"float constant value",
-			`
-id: test
-version: 1
-match: [{field: event.category, equals: authentication}]
+			header + `
 constants:
-  metadata.event_type: GENERIC_EVENT
-  metadata.description: 1.5
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  message: 1.5
+fields: [{to: time, from: "@timestamp"}]
 `,
-			[]string{"constants.metadata.description", "string, integer, or boolean"},
+			[]string{"constants.message", "string, integer, or boolean"},
 		},
 		{
 			"non-string description",
@@ -600,8 +569,8 @@ id: test
 version: 1
 description: 42
 match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+` + authConstants + `
+fields: [{to: time, from: "@timestamp"}]
 `,
 			[]string{"description", "string"},
 		},
@@ -692,8 +661,13 @@ func minimalMapping(id string) string {
 id: %s
 version: 1
 match: [{field: event.category, equals: authentication}]
-constants: {metadata.event_type: GENERIC_EVENT}
-fields: [{to: metadata.event_timestamp, from: "@timestamp"}]
+constants:
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  metadata.product.vendor_name: TestVendor
+  metadata.product.name: sshd
+fields: [{to: time, from: "@timestamp"}]
 `, id)
 }
 

@@ -157,13 +157,18 @@ const EVIDENCE_A: TimelineEvidenceEntry = {
   at: "2026-11-09T10:04:00Z",
   alertId: "alert_1",
   sourceId: "evt-a",
-  udm: {
-    metadata: { event_type: "USER_LOGIN" },
-    principal: {
-      user: { userid: "evt-user-a" },
-      hostname: "WS-014",
-      ip: ["10.12.4.18"],
-    },
+  ocsf: {
+    class_uid: 3002,
+    class_name: "Authentication",
+    activity_id: 1,
+    activity_name: "Logon",
+    type_uid: 300201,
+    severity_id: 1,
+    status_id: 2,
+    status: "Failure",
+    user: { name: "evt-user-a" },
+    dst_endpoint: { hostname: "WS-014" },
+    src_endpoint: { ip: "10.12.4.18" },
   },
 };
 
@@ -173,13 +178,18 @@ const EVIDENCE_B: TimelineEvidenceEntry = {
   at: "2026-11-09T10:06:00Z",
   alertId: "alert_2",
   sourceId: "evt-b",
-  udm: {
-    metadata: { event_type: "USER_LOGOUT" },
-    principal: {
-      user: { userid: "evt-user-b" },
-      hostname: "WS-027",
-      ip: ["10.12.4.33"],
-    },
+  ocsf: {
+    class_uid: 3002,
+    class_name: "Authentication",
+    activity_id: 2,
+    activity_name: "Logoff",
+    type_uid: 300202,
+    severity_id: 1,
+    status_id: 1,
+    status: "Success",
+    user: { name: "evt-user-b" },
+    dst_endpoint: { hostname: "WS-027" },
+    src_endpoint: { ip: "10.12.4.33" },
   },
 };
 

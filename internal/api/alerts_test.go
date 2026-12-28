@@ -17,7 +17,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -53,8 +53,8 @@ var (
 		"detectionRunId", "firstEventAt", "id", "lastEventAt", "newEvidenceCount", "observedAt",
 	}
 	alertEvidenceKeys = []string{
-		"dataset", "eventTime", "fetcherInstanceId", "id", "observedAt", "sourceId",
-		"sourceIndex", "udm",
+		"dataset", "eventTime", "fetcherInstanceId", "id", "observedAt", "ocsf", "sourceId",
+		"sourceIndex",
 	}
 	// alertSecretAdditions are the sensitive key shapes redaction must catch.
 	alertSecretAdditions = map[string]string{
@@ -138,11 +138,11 @@ func newAlertFixture(t *testing.T) *alertFixture {
 
 	caseID, caseNumber := insertCaseRow(t, database, caseSeed{Title: "Alert case"})
 	base := time.Now().UTC().Truncate(time.Second)
-	additional := map[string]string{"host": "web01"}
+	additional := map[string]any{"host": "web01"}
 	for key, value := range alertSecretAdditions {
 		additional[key] = value
 	}
-	subject, err := json.Marshal(map[string]any{"additional": additional})
+	subject, err := json.Marshal(apiAuthEvent(base.Add(-3*time.Hour), additional))
 	if err != nil {
 		t.Fatalf("encode the alert subject: %v", err)
 	}
@@ -202,10 +202,7 @@ func newAlertFixture(t *testing.T) *alertFixture {
 	}
 	cachedKey := dataset.SourceKey{FetcherInstanceID: "fixture", Index: "auth", DocumentID: "doc-1"}
 	cachedTime := base.Add(-3*time.Hour - 30*time.Minute)
-	cachedEvent := udm.Event{
-		Metadata:   udm.Metadata{EventTimestamp: cachedTime, EventType: udm.EventTypeUserLogin},
-		Additional: additional,
-	}
+	cachedEvent := apiAuthEvent(cachedTime, additional)
 	if err := database.Transaction(func(transaction *gorm.DB) error {
 		return store.WriteBatch(context.Background(), transaction, "auth_events", dataset.Batch{
 			RunID:   "alert-test-run",
@@ -236,7 +233,7 @@ func newAlertFixture(t *testing.T) *alertFixture {
 func insertAlertRow(t *testing.T, database *gorm.DB, seed alertSeed) string {
 	t.Helper()
 	if seed.Subject == "" {
-		seed.Subject = "{}"
+		seed.Subject = `{"time":1778493660000,"class_uid":3002,"category_uid":3,"activity_id":1,"type_uid":300201,"severity_id":1,"metadata":{"version":"1.9.0","product":{"vendor_name":"test","name":"test"}},"user":{"name":"alice"},"dst_endpoint":{"hostname":"web01"}}`
 	}
 	if seed.Details == "" {
 		seed.Details = "{}"
@@ -477,14 +474,14 @@ func TestAlertRoutesRead(t *testing.T) {
 		}
 
 		subject := detail["subject"].(map[string]any)
-		additional := subject["additional"].(map[string]any)
+		unmapped := subject["unmapped"].(map[string]any)
 		for key := range alertSecretAdditions {
-			if additional[key] != "[REDACTED]" {
-				t.Errorf("subject.additional[%q] = %v, want [REDACTED]", key, additional[key])
+			if unmapped[key] != "[REDACTED]" {
+				t.Errorf("subject.unmapped[%q] = %v, want [REDACTED]", key, unmapped[key])
 			}
 		}
-		if additional["host"] != "web01" {
-			t.Errorf("subject.additional.host = %v, want web01", additional["host"])
+		if unmapped["host"] != "web01" {
+			t.Errorf("subject.unmapped.host = %v, want web01", unmapped["host"])
 		}
 		details := detail["details"].(map[string]any)
 		if details["apiKey"] != "[REDACTED]" || details["host"] != "h" {
@@ -530,23 +527,27 @@ func TestAlertRoutesRead(t *testing.T) {
 		assertJSONKeys(t, body.Data[0], alertEvidenceKeys)
 
 		cached := body.Data[0]
-		if cached["dataset"] != "auth_events" || cached["udm"] == nil {
-			t.Fatalf("cached evidence = dataset %v, udm %v, want auth_events and the event", cached["dataset"], cached["udm"])
+		if cached["dataset"] != "auth_events" || cached["ocsf"] == nil {
+			t.Fatalf("cached evidence = dataset %v, ocsf %v, want auth_events and the event", cached["dataset"], cached["ocsf"])
 		}
-		udmEvent := cached["udm"].(map[string]any)
-		additional := udmEvent["additional"].(map[string]any)
+		ocsfEvent := cached["ocsf"].(map[string]any)
+		unmapped := ocsfEvent["unmapped"].(map[string]any)
 		for key := range alertSecretAdditions {
-			if additional[key] != "[REDACTED]" {
-				t.Errorf("udm.additional[%q] = %v, want [REDACTED]", key, additional[key])
+			if unmapped[key] != "[REDACTED]" {
+				t.Errorf("ocsf.unmapped[%q] = %v, want [REDACTED]", key, unmapped[key])
 			}
 		}
-		if additional["host"] != "web01" {
-			t.Errorf("udm.additional.host = %v, want web01", additional["host"])
+		if unmapped["host"] != "web01" {
+			t.Errorf("ocsf.unmapped.host = %v, want web01", unmapped["host"])
+		}
+		legacyKey := "u" + "dm"
+		if _, present := cached[legacyKey]; present {
+			t.Errorf("evidence JSON still has the legacy event key: %v", cached)
 		}
 
 		gone := body.Data[1]
-		if gone["dataset"] != nil || gone["udm"] != nil {
-			t.Errorf("expired evidence = dataset %v, udm %v, want both null", gone["dataset"], gone["udm"])
+		if gone["dataset"] != nil || gone["ocsf"] != nil {
+			t.Errorf("expired evidence = dataset %v, ocsf %v, want both null", gone["dataset"], gone["ocsf"])
 		}
 		if gone["sourceId"] != "doc-2" {
 			t.Errorf("expired evidence sourceId = %v, want doc-2", gone["sourceId"])
@@ -595,4 +596,14 @@ func TestAlertRoutesRead(t *testing.T) {
 			}
 		}
 	})
+}
+
+func apiAuthEvent(eventTime time.Time, unmapped map[string]any) ocsf.Event {
+	event := ocsf.NewAuthentication(eventTime, ocsf.ActivityLogon)
+	auth, _ := event.AsAuthentication()
+	auth.User.Name = "alice"
+	auth.DstEndpoint.Hostname = "web01"
+	auth.StatusID = ocsf.StatusFailure
+	auth.Unmapped = unmapped
+	return event
 }

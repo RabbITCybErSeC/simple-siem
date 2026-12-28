@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 )
 
 const identityTestDetection = "brute-force-then-success"
@@ -22,20 +22,12 @@ func identityAlerting(mode string, fields ...config.IdentityField) config.Detect
 	}
 }
 
-func identitySubject(userID string, hostname string, ip string) udm.Event {
-	subject := udm.Event{
-		Metadata: udm.Metadata{
-			EventTimestamp: time.Date(2026, 5, 11, 10, 1, 0, 0, time.UTC),
-			EventType:      udm.EventTypeUserLogin,
-		},
-		Target: udm.Noun{
-			User:     udm.User{UserID: userID},
-			Hostname: hostname,
-		},
-	}
-	if ip != "" {
-		subject.Target.IP = []string{ip}
-	}
+func identitySubject(userID string, hostname string, ip string) ocsf.Event {
+	subject := ocsf.NewAuthentication(time.Date(2026, 5, 11, 10, 1, 0, 0, time.UTC), ocsf.ActivityLogon)
+	auth, _ := subject.AsAuthentication()
+	auth.User.Name = userID
+	auth.DstEndpoint.Hostname = hostname
+	auth.DstEndpoint.IP = ip
 	return subject
 }
 
@@ -47,14 +39,14 @@ func expectedIdentityHash(t *testing.T, input string) string {
 
 func TestComputeIdentity(t *testing.T) {
 	userAndHost := identityAlerting("MERGE",
-		config.IdentityField{Path: "target.user.userid", Required: true},
-		config.IdentityField{Path: "target.hostname", Fallback: "target.ip"},
+		config.IdentityField{Path: "user.name", Required: true},
+		config.IdentityField{Path: "dst_endpoint.hostname", Fallback: "dst_endpoint.ip"},
 	)
 
 	tests := []struct {
 		name        string
 		alerting    config.DetectionAlerting
-		subject     udm.Event
+		subject     ocsf.Event
 		wantValues  map[string]*string
 		wantHashFor string
 		wantError   string
@@ -65,52 +57,52 @@ func TestComputeIdentity(t *testing.T) {
 			alerting: userAndHost,
 			subject:  identitySubject("alice", "", "10.0.0.5"),
 			wantValues: map[string]*string{
-				"target.user.userid": pointerTo("alice"),
-				"target.hostname":    pointerTo("10.0.0.5"),
+				"user.name":             pointerTo("alice"),
+				"dst_endpoint.hostname": pointerTo("10.0.0.5"),
 			},
-			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["target.user.userid","alice"],["target.hostname","10.0.0.5"]]}`,
+			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["user.name","alice"],["dst_endpoint.hostname","10.0.0.5"]]}`,
 		},
 		{
 			name:     "present value wins over the fallback",
 			alerting: userAndHost,
 			subject:  identitySubject("alice", "web01", "10.0.0.5"),
 			wantValues: map[string]*string{
-				"target.user.userid": pointerTo("alice"),
-				"target.hostname":    pointerTo("web01"),
+				"user.name":             pointerTo("alice"),
+				"dst_endpoint.hostname": pointerTo("web01"),
 			},
-			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["target.user.userid","alice"],["target.hostname","web01"]]}`,
+			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["user.name","alice"],["dst_endpoint.hostname","web01"]]}`,
 		},
 		{
 			name:     "optional field with no value hashes as null",
 			alerting: userAndHost,
 			subject:  identitySubject("alice", "", ""),
 			wantValues: map[string]*string{
-				"target.user.userid": pointerTo("alice"),
-				"target.hostname":    nil,
+				"user.name":             pointerTo("alice"),
+				"dst_endpoint.hostname": nil,
 			},
-			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["target.user.userid","alice"],["target.hostname",null]]}`,
+			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["user.name","alice"],["dst_endpoint.hostname",null]]}`,
 		},
 		{
 			name:     "values are trimmed",
 			alerting: userAndHost,
 			subject:  identitySubject("  alice  ", " web01 ", ""),
 			wantValues: map[string]*string{
-				"target.user.userid": pointerTo("alice"),
-				"target.hostname":    pointerTo("web01"),
+				"user.name":             pointerTo("alice"),
+				"dst_endpoint.hostname": pointerTo("web01"),
 			},
-			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["target.user.userid","alice"],["target.hostname","web01"]]}`,
+			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["user.name","alice"],["dst_endpoint.hostname","web01"]]}`,
 		},
 		{
 			name:        "missing required field fails naming the path",
 			alerting:    userAndHost,
 			subject:     identitySubject("", "web01", ""),
-			wantError:   "target.user.userid",
+			wantError:   "user.name",
 			wantMissing: true,
 		},
 		{
 			name: "all values null fails for MERGE",
 			alerting: identityAlerting("MERGE",
-				config.IdentityField{Path: "target.hostname", Fallback: "target.ip"},
+				config.IdentityField{Path: "dst_endpoint.hostname", Fallback: "dst_endpoint.ip"},
 			),
 			subject:     identitySubject("", "", ""),
 			wantError:   "all identity fields are null",
@@ -119,32 +111,32 @@ func TestComputeIdentity(t *testing.T) {
 		{
 			name: "all values null is allowed for ALWAYS_NEW",
 			alerting: identityAlerting("ALWAYS_NEW",
-				config.IdentityField{Path: "target.hostname", Fallback: "target.ip"},
+				config.IdentityField{Path: "dst_endpoint.hostname", Fallback: "dst_endpoint.ip"},
 			),
 			subject: identitySubject("", "", ""),
 			wantValues: map[string]*string{
-				"target.hostname": nil,
+				"dst_endpoint.hostname": nil,
 			},
-			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["target.hostname",null]]}`,
+			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["dst_endpoint.hostname",null]]}`,
 		},
 		{
 			name:     "field order changes the hash",
-			alerting: identityAlerting("MERGE", config.IdentityField{Path: "target.hostname"}, config.IdentityField{Path: "target.user.userid", Required: true}),
+			alerting: identityAlerting("MERGE", config.IdentityField{Path: "dst_endpoint.hostname"}, config.IdentityField{Path: "user.name", Required: true}),
 			subject:  identitySubject("alice", "web01", ""),
 			wantValues: map[string]*string{
-				"target.user.userid": pointerTo("alice"),
-				"target.hostname":    pointerTo("web01"),
+				"user.name":             pointerTo("alice"),
+				"dst_endpoint.hostname": pointerTo("web01"),
 			},
-			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["target.hostname","web01"],["target.user.userid","alice"]]}`,
+			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["dst_endpoint.hostname","web01"],["user.name","alice"]]}`,
 		},
 		{
 			name:     "canonical IPv6 value is used unchanged",
-			alerting: identityAlerting("MERGE", config.IdentityField{Path: "target.ip", Required: true}),
+			alerting: identityAlerting("MERGE", config.IdentityField{Path: "dst_endpoint.ip", Required: true}),
 			subject:  identitySubject("alice", "", "2001:db8::1"),
 			wantValues: map[string]*string{
-				"target.ip": pointerTo("2001:db8::1"),
+				"dst_endpoint.ip": pointerTo("2001:db8::1"),
 			},
-			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["target.ip","2001:db8::1"]]}`,
+			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["dst_endpoint.ip","2001:db8::1"]]}`,
 		},
 		{
 			name:      "unknown identity path is an error",
@@ -154,18 +146,18 @@ func TestComputeIdentity(t *testing.T) {
 		},
 		{
 			name:      "unknown fallback path is an error",
-			alerting:  identityAlerting("MERGE", config.IdentityField{Path: "target.hostname", Fallback: "target.domain"}),
+			alerting:  identityAlerting("MERGE", config.IdentityField{Path: "dst_endpoint.hostname", Fallback: "target.domain"}),
 			subject:   identitySubject("alice", "", ""),
 			wantError: "target.domain",
 		},
 		{
 			name:     "hash input covers only id schema and fields",
-			alerting: identityAlerting("MERGE", config.IdentityField{Path: "target.user.userid", Required: true}),
+			alerting: identityAlerting("MERGE", config.IdentityField{Path: "user.name", Required: true}),
 			subject:  identitySubject("alice", "", ""),
 			wantValues: map[string]*string{
-				"target.user.userid": pointerTo("alice"),
+				"user.name": pointerTo("alice"),
 			},
-			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["target.user.userid","alice"]]}`,
+			wantHashFor: `{"detection":"brute-force-then-success","schema":1,"fields":[["user.name","alice"]]}`,
 		},
 	}
 

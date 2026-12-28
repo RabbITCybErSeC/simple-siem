@@ -1,40 +1,84 @@
 {
   "outcome": "CONVERTED",
   "event": {
+    "time": 1778493660000,
+    "class_uid": 3002,
+    "class_name": "Authentication",
+    "category_uid": 3,
+    "category_name": "Identity \u0026 Access Management",
+    "activity_id": 1,
+    "activity_name": "Logon",
+    "type_uid": 300201,
+    "type_name": "Authentication: Logon",
+    "severity_id": 1,
+    "severity": "Informational",
+    "status_id": 2,
+    "status": "Failure",
     "metadata": {
-      "event_timestamp": "2026-05-11T10:01:00Z",
-      "event_type": "USER_LOGIN",
-      "ingested_timestamp": "2026-05-11T10:01:04Z",
-      "vendor_name": "OpenSSH",
-      "product_name": "sshd",
-      "product_event_type": "ssh_login"
+      "version": "1.9.0",
+      "product": {
+        "vendor_name": "OpenSSH",
+        "name": "sshd"
+      },
+      "logged_time": 1778493664000,
+      "event_code": "ssh_login"
     },
-    "principal": {
-      "ip": [
-        "203.0.113.7"
-      ],
+    "unmapped": {
+      "source_country": "US"
+    },
+    "observables": [
+      {
+        "name": "dst_endpoint",
+        "type": "Endpoint",
+        "type_id": 20
+      },
+      {
+        "name": "dst_endpoint.hostname",
+        "type": "Hostname",
+        "type_id": 1,
+        "value": "web01"
+      },
+      {
+        "name": "src_endpoint",
+        "type": "Endpoint",
+        "type_id": 20
+      },
+      {
+        "name": "src_endpoint.ip",
+        "type": "IP Address",
+        "type_id": 2,
+        "value": "203.0.113.7"
+      },
+      {
+        "name": "src_endpoint.port",
+        "type": "Port",
+        "type_id": 11,
+        "value": "52114"
+      },
+      {
+        "name": "user",
+        "type": "User",
+        "type_id": 21
+      },
+      {
+        "name": "user.name",
+        "type": "User Name",
+        "type_id": 4,
+        "value": "alice"
+      }
+    ],
+    "user": {
+      "name": "alice"
+    },
+    "src_endpoint": {
+      "ip": "203.0.113.7",
       "port": 52114
     },
-    "target": {
-      "hostname": "web01",
-      "user": {
-        "userid": "alice"
-      },
-      "application": "sshd"
+    "dst_endpoint": {
+      "hostname": "web01"
     },
-    "network": {
-      "application_protocol": "SSH"
-    },
-    "extensions": {
-      "auth": {
-        "mechanism": "USERNAME_PASSWORD"
-      }
-    },
-    "security_result": {
-      "action": "BLOCK"
-    },
-    "additional": {
-      "source_country": "US"
+    "service": {
+      "name": "sshd"
     }
   },
   "mapping_id": "ecs-ssh-login",

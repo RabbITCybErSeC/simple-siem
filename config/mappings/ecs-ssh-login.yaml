@@ -9,36 +9,33 @@ match:
     equals: sshd
 
 constants:
-  metadata.event_type: USER_LOGIN
-  metadata.vendor_name: OpenSSH
-  metadata.product_name: sshd
-  target.application: sshd
-  network.application_protocol: SSH
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  metadata.product.vendor_name: OpenSSH
+  metadata.product.name: sshd
+  service.name: sshd
 
 fields:
-  - to: metadata.event_timestamp
+  - to: time
     from: "@timestamp"
-  - to: metadata.ingested_timestamp
+  - to: metadata.logged_time
     from: event.ingested
-  - to: metadata.product_event_type
+  - to: metadata.event_code
     from: event.action
-  - to: target.user.userid
+  - to: user.name
     from: [user.name, related.user]
-  - to: target.hostname
+  - to: dst_endpoint.hostname
     from: host.name
-  - to: principal.ip
+  - to: src_endpoint.ip
     from: source.ip
-  - to: principal.port
+  - to: src_endpoint.port
     from: source.port
-  - to: extensions.auth.mechanism
-    from: system.auth.ssh.method
-    values: { password: USERNAME_PASSWORD }
-    default: MECHANISM_OTHER
-  - to: security_result.action
+  - to: status_id
     from: event.outcome
-    values: { success: ALLOW, failure: BLOCK }
-    default: UNKNOWN_ACTION
+    values: { success: 1, failure: 2 }
+    default: 0
 
-additional:
+unmapped:
   - key: source_country
     from: source.geo.country_iso_code

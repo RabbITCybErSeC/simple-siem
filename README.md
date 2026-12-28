@@ -1,8 +1,9 @@
 # Simple SIEM
 
 Simple SIEM is a SIEM layer that fetches slices of logs from stores you already
-run (Elasticsearch first), normalizes them to Google SecOps UDM, runs
-detections, and manages alerts and cases. It is not a log store.
+run (Elasticsearch first), normalizes them to the Open Cybersecurity Schema
+Framework (OCSF), runs detections, and manages alerts and cases. It is not a
+log store.
 
 **Status: pre-release.** Simple SIEM is not for production use yet. The first
 release will be v0.1.0.
@@ -14,8 +15,7 @@ release will be v0.1.0.
 - Sign-in with sessions and role-based access.
 - An audit trail of security-relevant actions, readable by users with the
   `audit:read` permission.
-- Fetching auth events from Elasticsearch and converting them to Google SecOps
-  UDM.
+- Fetching auth events from Elasticsearch and converting them to OCSF.
 - Brute-force-then-success detection over stored auth events.
 - Cases in the web console: filter, inspect, and assign.
 

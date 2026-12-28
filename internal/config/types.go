@@ -211,11 +211,11 @@ type Processor struct {
 	Type     string   `yaml:"type"`     // only "converter"
 	From     string   `yaml:"from"`     // "<fetcher step id>.records"
 	Mappings []string `yaml:"mappings"` // paths relative to the config directory
-	Output   string   `yaml:"output"`   // "udm.<name>"
+	Output   string   `yaml:"output"`   // "ocsf.<name>"
 }
 
 type Output struct {
-	From            string    `yaml:"from"`             // "udm.<name>", a processor output
+	From            string    `yaml:"from"`             // "ocsf.<name>", a processor output
 	Retention       *Duration `yaml:"retention"`        // default: system default_retention
 	AllowedLateness *Duration `yaml:"allowed_lateness"` // default: system default_allowed_lateness
 }
@@ -236,9 +236,9 @@ type DetectionManifest struct {
 }
 
 type DetectionInput struct {
-	Dataset        string   `yaml:"dataset"`
-	EventTypes     []string `yaml:"eventTypes"`
-	OnStalledInput string   `yaml:"onStalledInput"`
+	Dataset        string `yaml:"dataset"`
+	TypeUIDs       []int  `yaml:"typeUids"`
+	OnStalledInput string `yaml:"onStalledInput"`
 }
 
 type DetectionWindow struct {
