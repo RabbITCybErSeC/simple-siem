@@ -4,7 +4,11 @@
   "mapping_version": 1,
   "errors": [
     {
-      "Path": "target.user.userid",
+      "Path": "user",
+      "Message": "Constraint failed: \"at_least_one\" from object \"user\" at \"user\"; expected at least one constraint attribute, but got none."
+    },
+    {
+      "Path": "user.name",
       "Message": "is required"
     }
   ]

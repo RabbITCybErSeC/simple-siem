@@ -759,8 +759,8 @@ const selectAlerts = `
 	JOIN alerts ON alerts.id = case_alerts.alert_id
 	WHERE case_alerts.case_id = ?`
 
-// selectEvidenceTimeline reads the evidence rows of a case's alerts. The UDM
-// lookup runs only for the final page, after the merged rows are limited.
+// selectEvidenceTimeline reads the evidence rows of a case's alerts. The OCSF
+// event lookup runs only for the final page, after the merged rows are limited.
 const selectEvidenceTimeline = `
 	SELECT 'ev_' || alert_evidence.alert_id::text || '_' || encode(alert_evidence.source_key_hash, 'hex') AS id,
 	       'EVIDENCE' AS kind,
@@ -832,11 +832,11 @@ const selectActivityTimeline = `
 	      'simple_siem.case.recurrence_linked')`
 
 // timelineSelect, timelinePage, and timelineTail put the keyset and limit
-// before the UDM lookup, so only the paged evidence rows read the dataset
+// before the OCSF event lookup, so only the paged evidence rows read the dataset
 // cache. The inner UNION ALL shares one column set across both kinds.
 const (
 	timelineSelect = `SELECT entries.id, entries.kind, entries.at, entries.alert_id,
-	       entries.source_id, cached.event AS udm, entries.actor_id,
+	       entries.source_id, cached.event AS ocsf, entries.actor_id,
 	       entries.actor_display_name, entries.action, entries.details
 	FROM (
 	    SELECT * FROM (`
@@ -1067,13 +1067,13 @@ func (row timelineRow) entry() (TimelineEntry, error) {
 		if row.SourceID != nil {
 			entry.SourceID = *row.SourceID
 		}
-		entry.UDM = json.RawMessage("null")
-		if len(row.UDM) > 0 {
-			redacted, err := alerts.RedactUDMJSON(row.UDM)
+		entry.OCSF = json.RawMessage("null")
+		if len(row.OCSF) > 0 {
+			redacted, err := alerts.RedactOCSFJSON(row.OCSF)
 			if err != nil {
-				return TimelineEntry{}, fmt.Errorf("redact timeline udm: %w", err)
+				return TimelineEntry{}, fmt.Errorf("redact timeline ocsf: %w", err)
 			}
-			entry.UDM = redacted
+			entry.OCSF = redacted
 		}
 	case KindActivity:
 		if row.ActorID != nil && row.ActorDisplayName != nil {

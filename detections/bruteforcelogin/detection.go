@@ -10,7 +10,7 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 )
 
 // shortcut: no manifest parameters, add when a threshold must change without
@@ -35,9 +35,9 @@ type Detection struct{}
 
 // attemptKey groups logons by target account, target host, and origin IP.
 type attemptKey struct {
-	userID      string
-	hostname    string
-	principalIP string
+	userName string
+	hostname string
+	srcIP    string
 }
 
 // attempts accumulates the failures of one account, host, and origin until a
@@ -73,7 +73,7 @@ func (current *attempts) evidenceOf(success dataset.Record) []detection.Evidence
 }
 
 // Evaluate reports one proposal per burst of at least ten failed logons
-// followed by an ALLOW logon from the same origin. Any other action is
+// followed by a successful logon from the same origin. Any other status is
 // neither a failure nor a success.
 func (Detection) Evaluate(ctx context.Context, window detection.Window) ([]detection.Proposal, error) {
 	attemptsByKey := map[attemptKey]*attempts{}
@@ -83,11 +83,14 @@ func (Detection) Evaluate(ctx context.Context, window detection.Window) ([]detec
 		if err != nil {
 			return nil, err
 		}
-		event := record.Event
+		auth, ok := record.Event.AsAuthentication()
+		if !ok {
+			continue
+		}
 		key := attemptKey{
-			userID:      event.Target.User.UserID,
-			hostname:    event.Target.Hostname,
-			principalIP: firstIP(event.Principal),
+			userName: auth.User.Name,
+			hostname: auth.DstEndpoint.Hostname,
+			srcIP:    auth.SrcEndpoint.IP,
 		}
 		current := attemptsByKey[key]
 		if current == nil {
@@ -95,12 +98,11 @@ func (Detection) Evaluate(ctx context.Context, window detection.Window) ([]detec
 			attemptsByKey[key] = current
 		}
 
-		action := event.SecurityResult.Action
-		if action == udm.ActionBlock {
+		if auth.StatusID == ocsf.StatusFailure {
 			current.recordFailure(record)
 			continue
 		}
-		if action != udm.ActionAllow {
+		if auth.StatusID != ocsf.StatusSuccess {
 			continue
 		}
 		if current.failureCount < failedAttemptsThreshold {
@@ -108,7 +110,7 @@ func (Detection) Evaluate(ctx context.Context, window detection.Window) ([]detec
 		}
 		failedAttempts := current.failureCount
 		proposals = append(proposals, detection.Proposal{
-			Subject:  event,
+			Subject:  record.Event,
 			Summary:  fmt.Sprintf("%d failed logons, then a success", failedAttempts),
 			Details:  map[string]string{"failed_attempts": strconv.Itoa(failedAttempts)},
 			Evidence: current.evidenceOf(record),
@@ -116,12 +118,4 @@ func (Detection) Evaluate(ctx context.Context, window detection.Window) ([]detec
 		*current = attempts{} // a later burst is a separate proposal
 	}
 	return proposals, nil
-}
-
-// firstIP is the origin of an attempt: the first principal address, if any.
-func firstIP(origin udm.Noun) string {
-	if len(origin.IP) == 0 {
-		return ""
-	}
-	return origin.IP[0]
 }

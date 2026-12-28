@@ -18,7 +18,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/fetcher"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"gorm.io/gorm"
 )
 
@@ -28,9 +28,13 @@ match:
   - field: event.category
     equals: authentication
 constants:
-  metadata.event_type: GENERIC_EVENT
+  class_uid: 0
+  activity_id: 0
+  severity_id: 1
+  metadata.product.vendor_name: TestVendor
+  metadata.product.name: Test
 fields:
-  - to: metadata.event_timestamp
+  - to: time
     from: ["@timestamp"]
 `
 
@@ -67,11 +71,11 @@ func phaseOneFiles(t *testing.T) config.Files {
 				ID: "auth", Ref: "elastic-dev",
 			}},
 			Processors: []config.Processor{{
-				ID: "to-udm", Type: "converter", From: "auth.records",
-				Mappings: []string{"mappings/auth.yaml"}, Output: "udm.auth_events",
+				ID: "to-ocsf", Type: "converter", From: "auth.records",
+				Mappings: []string{"mappings/auth.yaml"}, Output: "ocsf.auth_events",
 			}},
 			Outputs: map[string]config.Output{
-				"auth_events": {From: "udm.auth_events"},
+				"auth_events": {From: "ocsf.auth_events"},
 			},
 		}},
 	}
@@ -93,9 +97,13 @@ match:
   - field: event.category
     equals: authentication
 constants:
-  metadata.event_type: GENERIC_EVENT
+  class_uid: 0
+  activity_id: 0
+  severity_id: 1
+  metadata.product.vendor_name: TestVendor
+  metadata.product.name: Test
 fields:
-  - to: metadata.event_timestamp
+  - to: time
     from: ["@timestamp", "event.created"]
 `)
 			},
@@ -113,7 +121,7 @@ fields:
 			mutate: func(t *testing.T, files *config.Files) {
 				files.Pipelines[0].Processors = append(files.Pipelines[0].Processors,
 					config.Processor{ID: "again", Type: "converter", From: "auth.records",
-						Mappings: []string{"mappings/auth.yaml"}, Output: "udm.auth_events"})
+						Mappings: []string{"mappings/auth.yaml"}, Output: "ocsf.auth_events"})
 			},
 			wantErrors: []string{"auth-events", "Phase 1 runs one fetcher step, one converter, one output"},
 		},
@@ -127,14 +135,14 @@ fields:
 		{
 			name: "two outputs",
 			mutate: func(t *testing.T, files *config.Files) {
-				files.Pipelines[0].Outputs["other_events"] = config.Output{From: "udm.auth_events"}
+				files.Pipelines[0].Outputs["other_events"] = config.Output{From: "ocsf.auth_events"}
 			},
 			wantErrors: []string{"auth-events", "Phase 1 runs one fetcher step, one converter, one output"},
 		},
 		{
 			name: "output is not the converter output",
 			mutate: func(t *testing.T, files *config.Files) {
-				files.Pipelines[0].Outputs["auth_events"] = config.Output{From: "udm.other_events"}
+				files.Pipelines[0].Outputs["auth_events"] = config.Output{From: "ocsf.other_events"}
 			},
 			wantErrors: []string{"auth-events", "Phase 1 runs one fetcher step, one converter, one output"},
 		},
@@ -163,11 +171,15 @@ match:
   - field: event.category
     equals: authentication
 constants:
-  metadata.event_type: GENERIC_EVENT
+  class_uid: 0
+  activity_id: 0
+  severity_id: 1
+  metadata.product.vendor_name: TestVendor
+  metadata.product.name: Test
 fields:
   - to: target.user.email
     from: ["user.name"]
-  - to: metadata.event_timestamp
+  - to: time
     from: ["@timestamp"]
 `)
 				files.Pipelines[0].Processors[0].Mappings = []string{"mappings/bad.yaml"}
@@ -495,15 +507,15 @@ func testFiles(t *testing.T) config.Files {
 				},
 			}},
 			Processors: []config.Processor{{
-				ID:       "to-udm",
+				ID:       "to-ocsf",
 				Type:     "converter",
 				From:     "auth.records",
 				Mappings: []string{"mappings/auth.yaml"},
-				Output:   "udm.auth_events",
+				Output:   "ocsf.auth_events",
 			}},
 			Outputs: map[string]config.Output{
 				testDataset: {
-					From:            "udm.auth_events",
+					From:            "ocsf.auth_events",
 					Retention:       &retention,
 					AllowedLateness: &lateness,
 				},
@@ -1240,7 +1252,7 @@ func TestRunManualWindow(t *testing.T) {
 	seedDatasetRecord(t, runner.Store, database, dataset.Record{
 		Key:       dataset.SourceKey{FetcherInstanceID: "elastic-dev", Index: "auth-1", DocumentID: "old-before-run"},
 		EventTime: oldTime,
-		Event:     udm.Event{Metadata: udm.Metadata{EventTimestamp: oldTime, EventType: udm.EventTypeGenericEvent}},
+		Event:     ocsf.NewBaseEvent(oldTime),
 	})
 	runID := newRunID(t, database)
 

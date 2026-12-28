@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/jackc/pgx/v5/pgtype"
 	"gorm.io/gorm"
 )
@@ -34,7 +34,7 @@ func (key SourceKey) Hash() []byte {
 type Record struct {
 	Key       SourceKey
 	EventTime time.Time
-	Event     udm.Event
+	Event     ocsf.Event
 	RunID     string
 }
 
@@ -45,7 +45,7 @@ type QuarantinedRecord struct {
 	Payload        []byte // raw source payload; the store caps it at 64 KB
 	MappingID      string
 	MappingVersion int
-	Errors         []udm.ValidationError
+	Errors         []ocsf.ValidationError
 }
 
 // Batch is what one runner commit writes together.
@@ -74,7 +74,7 @@ type Watermark struct {
 }
 
 // Filter narrows a window read; zero values do not filter.
-type Filter struct{ EventTypes []udm.EventType }
+type Filter struct{ TypeUIDs []ocsf.TypeUID }
 
 // ExpireResult is what one Expire call removed. Cutoff is the retention cutoff
 // the call applied.
@@ -147,19 +147,21 @@ type datasetLoad struct {
 // eventRow is one dataset_events row. source_key_hash is SourceKey.Hash, and
 // the extracted columns are the filter pushdown columns.
 type eventRow struct {
-	Dataset           string    `gorm:"column:dataset"`
-	EventTime         time.Time `gorm:"column:event_time"`
-	SourceKeyHash     []byte    `gorm:"column:source_key_hash"`
-	FetcherInstanceID string    `gorm:"column:fetcher_instance_id"`
-	SourceIndex       string    `gorm:"column:source_index"`
-	DocumentID        string    `gorm:"column:document_id"`
-	EventType         string    `gorm:"column:event_type"`
-	TargetUser        *string   `gorm:"column:target_user"`
-	TargetHost        *string   `gorm:"column:target_host"`
-	PrincipalIP       *string   `gorm:"column:principal_ip"`
-	Event             udm.Event `gorm:"column:event;serializer:json"`
-	PipelineRunID     string    `gorm:"column:pipeline_run_id"`
-	WrittenAt         time.Time `gorm:"column:written_at"`
+	Dataset           string     `gorm:"column:dataset"`
+	EventTime         time.Time  `gorm:"column:event_time"`
+	SourceKeyHash     []byte     `gorm:"column:source_key_hash"`
+	FetcherInstanceID string     `gorm:"column:fetcher_instance_id"`
+	SourceIndex       string     `gorm:"column:source_index"`
+	DocumentID        string     `gorm:"column:document_id"`
+	ClassUID          int        `gorm:"column:class_uid"`
+	ActivityID        int        `gorm:"column:activity_id"`
+	TypeUID           int        `gorm:"column:type_uid"`
+	UserName          *string    `gorm:"column:user_name"`
+	DstHost           *string    `gorm:"column:dst_host"`
+	SrcIP             *string    `gorm:"column:src_ip"`
+	Event             ocsf.Event `gorm:"column:event;serializer:json"`
+	PipelineRunID     string     `gorm:"column:pipeline_run_id"`
+	WrittenAt         time.Time  `gorm:"column:written_at"`
 }
 
 func (eventRow) TableName() string {

@@ -401,7 +401,7 @@ type TimelineEntry struct {
 	At       time.Time       `json:"at"`
 	AlertID  string          `json:"alertId,omitempty"`
 	SourceID string          `json:"sourceId,omitempty"`
-	UDM      json.RawMessage `json:"udm,omitempty"`
+	OCSF     json.RawMessage `json:"ocsf,omitempty"`
 	Actor    json.RawMessage `json:"actor,omitempty"`
 	Action   string          `json:"action,omitempty"`
 	Details  json.RawMessage `json:"details,omitempty"`
@@ -421,7 +421,7 @@ type timelineRow struct {
 	At               time.Time `gorm:"column:at"`
 	AlertID          *string   `gorm:"column:alert_id"`
 	SourceID         *string   `gorm:"column:source_id"`
-	UDM              []byte    `gorm:"column:udm"`
+	OCSF             []byte    `gorm:"column:ocsf"`
 	ActorID          *string   `gorm:"column:actor_id"`
 	ActorDisplayName *string   `gorm:"column:actor_display_name"`
 	Action           *string   `gorm:"column:action"`

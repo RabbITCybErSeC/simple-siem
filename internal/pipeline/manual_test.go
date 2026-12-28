@@ -79,14 +79,14 @@ func addSecondPipeline(files *config.Files) {
 		},
 	}}
 	second.Processors = []config.Processor{{
-		ID:       "to-udm",
+		ID:       "to-ocsf",
 		Type:     "converter",
 		From:     "edr.records",
 		Mappings: []string{"mappings/auth.yaml"},
-		Output:   "udm.edr_events",
+		Output:   "ocsf.edr_events",
 	}}
 	second.Outputs = map[string]config.Output{
-		secondDataset: {From: "udm.edr_events"},
+		secondDataset: {From: "ocsf.edr_events"},
 	}
 	files.Pipelines = append(files.Pipelines, second)
 }
@@ -110,14 +110,14 @@ func addExtraPipelines(count int) func(*config.Files) {
 				},
 			}}
 			extra.Processors = []config.Processor{{
-				ID:       id + "-to-udm",
+				ID:       id + "-to-ocsf",
 				Type:     "converter",
 				From:     id + ".records",
 				Mappings: base.Processors[0].Mappings,
-				Output:   "udm." + datasetName,
+				Output:   "ocsf." + datasetName,
 			}}
 			extra.Outputs = map[string]config.Output{
-				datasetName: {From: "udm." + datasetName},
+				datasetName: {From: "ocsf." + datasetName},
 			}
 			files.Pipelines = append(files.Pipelines, extra)
 		}

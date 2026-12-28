@@ -14,8 +14,8 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"gorm.io/gorm"
 )
 
@@ -94,14 +94,27 @@ const selectAlertDetail = `
 	LEFT JOIN case_alerts ON case_alerts.alert_id = alerts.id
 	LEFT JOIN cases ON cases.id = case_alerts.case_id`
 
-// Redact returns a copy of event with sensitive typed fields and additional
-// values replaced by the any-depth audit rule.
-func Redact(event udm.Event) udm.Event {
-	event.Additional = redactMap(event.Additional)
-	if event.Network.SessionID != "" {
-		event.Network.SessionID = redactedValue
+// Redact returns a copy of event with sensitive unmapped values and session
+// identifiers replaced by the any-depth audit rule.
+func Redact(event ocsf.Event) ocsf.Event {
+	redacted := event.Clone()
+	if base, ok := redacted.AsBaseEvent(); ok {
+		base.Unmapped = redactOCSFMap(base.Unmapped)
+		if base.Actor.Session.UID != "" {
+			base.Actor.Session.UID = redactedValue
+		}
+		return redacted
 	}
-	return event
+	if auth, ok := redacted.AsAuthentication(); ok {
+		auth.Unmapped = redactOCSFMap(auth.Unmapped)
+		if auth.Actor.Session.UID != "" {
+			auth.Actor.Session.UID = redactedValue
+		}
+		if auth.Session.UID != "" {
+			auth.Session.UID = redactedValue
+		}
+	}
+	return redacted
 }
 
 // RedactIdentity returns a copy of an alert's identity with every value whose
@@ -127,9 +140,9 @@ func RedactIdentity(identity map[string]*string) map[string]*string {
 	return redacted
 }
 
-// RedactUDMJSON redacts raw JSONB UDM with the same rule as alert events. A
+// RedactOCSFJSON redacts raw JSONB OCSF with the same rule as alert events. A
 // value that is not a JSON object becomes null, matching the timeline contract.
-func RedactUDMJSON(raw []byte) (json.RawMessage, error) {
+func RedactOCSFJSON(raw []byte) (json.RawMessage, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var values map[string]any
@@ -145,6 +158,17 @@ func RedactUDMJSON(raw []byte) (json.RawMessage, error) {
 		return nil, err
 	}
 	return encoded, nil
+}
+
+func redactOCSFMap(values map[string]any) map[string]any {
+	if values == nil {
+		return nil
+	}
+	redacted, _, err := audit.RedactValues(values)
+	if err != nil {
+		return values
+	}
+	return redacted
 }
 
 // RedactDetails returns a redacted copy of an alert's details. A nil map stays
@@ -617,14 +641,14 @@ func (reader *Reader) Evidence(ctx context.Context, alertID string, limit *int, 
 			SourceIndex:       row.SourceIndex,
 		}
 		if row.Dataset != nil {
-			var event udm.Event
+			var event ocsf.Event
 			if err := json.Unmarshal(row.Event, &event); err != nil {
 				return Page[EvidenceItem]{}, fmt.Errorf("decode cached event %s: %w", row.ID, err)
 			}
 			datasetName := *row.Dataset
 			redacted := Redact(event)
 			item.Dataset = &datasetName
-			item.UDM = &redacted
+			item.OCSF = &redacted
 		}
 		page.Items = append(page.Items, item)
 	}

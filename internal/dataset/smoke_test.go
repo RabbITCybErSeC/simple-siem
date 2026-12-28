@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"gorm.io/gorm"
 )
 
@@ -35,7 +35,7 @@ func TestSmokeBudget(t *testing.T) {
 	base := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
 	records := make([]Record, recordCount)
 	for index := range records {
-		records[index] = newRecord(index, base.Add(time.Duration(index)*10*time.Millisecond), "smoke-run", udm.EventTypeUserLogin)
+		records[index] = newRecord(index, base.Add(time.Duration(index)*10*time.Millisecond), "smoke-run", ocsf.TypeAuthenticationLogon)
 	}
 
 	writeStart := time.Now()

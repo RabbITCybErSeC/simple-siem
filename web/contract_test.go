@@ -22,7 +22,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"gorm.io/gorm"
 )
 
@@ -184,23 +184,25 @@ func seedContractCases(t *testing.T, db *gorm.DB, casesService *cases.Service, e
 
 	firstKey := dataset.SourceKey{FetcherInstanceID: "contract", Index: "auth-2026", DocumentID: "doc-1"}
 	secondKey := dataset.SourceKey{FetcherInstanceID: "contract", Index: "auth-2026", DocumentID: "doc-2"}
-	firstEvent := udm.Event{
-		Metadata: udm.Metadata{
-			EventTimestamp: eventTime,
-			EventType:      udm.EventTypeUserLogin,
-		},
-		Principal:      udm.Noun{IP: []string{"198.51.100.42"}},
-		Target:         udm.Noun{Hostname: "bastion-01", User: udm.User{UserID: "alice"}},
-		SecurityResult: udm.SecurityResult{Action: udm.ActionBlock},
+	firstEvent := ocsf.NewAuthentication(eventTime, ocsf.ActivityLogon)
+	firstAuth, _ := firstEvent.AsAuthentication()
+	firstAuth.User.Name = "alice"
+	firstAuth.DstEndpoint.Hostname = "bastion-01"
+	firstAuth.SrcEndpoint.IP = "198.51.100.42"
+	firstAuth.StatusID = ocsf.StatusFailure
+	firstEvent, firstProblems := ocsf.EnrichAndValidate(firstEvent)
+	if len(firstProblems) != 0 {
+		t.Fatalf("enrich first contract event: %v", firstProblems)
 	}
-	secondEvent := udm.Event{
-		Metadata: udm.Metadata{
-			EventTimestamp: eventTime.Add(30 * time.Second),
-			EventType:      udm.EventTypeUserLogin,
-		},
-		Principal:      udm.Noun{IP: []string{"198.51.100.43"}},
-		Target:         udm.Noun{Hostname: "bastion-02", User: udm.User{UserID: "bob"}},
-		SecurityResult: udm.SecurityResult{Action: udm.ActionAllow},
+	secondEvent := ocsf.NewAuthentication(eventTime.Add(30*time.Second), ocsf.ActivityLogon)
+	secondAuth, _ := secondEvent.AsAuthentication()
+	secondAuth.User.Name = "bob"
+	secondAuth.DstEndpoint.Hostname = "bastion-02"
+	secondAuth.SrcEndpoint.IP = "198.51.100.43"
+	secondAuth.StatusID = ocsf.StatusSuccess
+	secondEvent, secondProblems := ocsf.EnrichAndValidate(secondEvent)
+	if len(secondProblems) != 0 {
+		t.Fatalf("enrich second contract event: %v", secondProblems)
 	}
 	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return store.WriteBatch(ctx, tx, "contract_events", dataset.Batch{
@@ -235,7 +237,7 @@ func seedContractCases(t *testing.T, db *gorm.DB, casesService *cases.Service, e
 			DetectionRunID:        runID,
 			IdentityHash:          "contract-identity-1",
 			IdentitySchemaVersion: 1,
-			Identity:              map[string]*string{"target.user.userid": new("alice")},
+			Identity:              map[string]*string{"user.name": new("alice")},
 			Subject:               firstEvent,
 			Summary:               "Brute force -> success",
 			Details:               map[string]string{"failed_attempts": "10"},
@@ -248,7 +250,7 @@ func seedContractCases(t *testing.T, db *gorm.DB, casesService *cases.Service, e
 			DetectionRunID:        runID,
 			IdentityHash:          "contract-identity-2",
 			IdentitySchemaVersion: 1,
-			Identity:              map[string]*string{"target.user.userid": new("bob")},
+			Identity:              map[string]*string{"user.name": new("bob")},
 			Subject:               secondEvent,
 			Summary:               "Unusual SSH login",
 			Details:               map[string]string{},
@@ -414,6 +416,10 @@ func normalize(value any) any {
 				"at", "start", "event_timestamp":
 				if _, ok := item.(string); ok {
 					typed[key] = "2026-01-01T00:00:00Z"
+				}
+			case "time", "logged_time":
+				if _, ok := item.(float64); ok {
+					typed[key] = 0
 				}
 			default:
 				typed[key] = normalize(item)

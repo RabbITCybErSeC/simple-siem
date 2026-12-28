@@ -173,7 +173,7 @@ describe("API contract files", () => {
     expect(evidence.length).toBeGreaterThan(0);
     expect(activity.length).toBeGreaterThan(0);
     for (const entry of evidence) {
-      expectKeys(entry, ["id", "kind", "at", "alertId", "sourceId", "udm"]);
+      expectKeys(entry, ["id", "kind", "at", "alertId", "sourceId", "ocsf"]);
     }
     for (const entry of activity) {
       expectKeys(entry, ["id", "kind", "at", "actor", "action", "details"]);

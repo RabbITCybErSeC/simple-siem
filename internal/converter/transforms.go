@@ -25,13 +25,13 @@ func stripDomain(value string) string {
 func windowsLogonType(value string) string {
 	switch value {
 	case "2", "11":
-		return "INTERACTIVE"
+		return "2"
 	case "3":
-		return "NETWORK"
+		return "3"
 	case "10":
-		return "REMOTE_INTERACTIVE"
+		return "10"
 	default:
-		return "MECHANISM_OTHER"
+		return "99"
 	}
 }
 

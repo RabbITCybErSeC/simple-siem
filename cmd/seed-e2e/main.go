@@ -26,8 +26,8 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"gorm.io/gorm"
 )
 
@@ -602,13 +602,13 @@ func readSeededCases(ctx context.Context, databaseConnection *gorm.DB,
 		       cases.status,
 		       cases.assignee_user_id::text AS assignee_user_id,
 		       cases.last_event_at,
-		       alerts.identity->>'metadata.product_log_id' AS incident_id
+		       alerts.identity->>'metadata.uid' AS incident_id
 		FROM cases
 		JOIN case_alerts ON case_alerts.case_id = cases.id
 		JOIN alerts ON alerts.id = case_alerts.alert_id`
 	arguments := []any{}
 	if markers != nil {
-		query += " WHERE alerts.identity->>'metadata.product_log_id' = ANY(?::text[])"
+		query += " WHERE alerts.identity->>'metadata.uid' = ANY(?::text[])"
 		arguments = append(arguments, textArrayLiteral(markers))
 	}
 	query += " ORDER BY cases.case_number"
@@ -828,7 +828,7 @@ func buildIncidentRecords(incidents []incident, runID string) map[string][]datas
 	return records
 }
 
-func incidentEvent(item incident, eventIndex int, eventTime time.Time) udm.Event {
+func incidentEvent(item incident, eventIndex int, eventTime time.Time) ocsf.Event {
 	userID := item.UserID
 	if userID == "" {
 		userID = fmt.Sprintf("%s-user", item.ID)
@@ -838,28 +838,20 @@ func incidentEvent(item incident, eventIndex int, eventTime time.Time) udm.Event
 		// long value widens the table and exercises its scroll frame.
 		userID = strings.Repeat("a", longEvidenceRunes)
 	}
-	principal := udm.Noun{IP: []string{fmt.Sprintf("192.0.2.%d", item.Number%254+1)}}
-	return udm.Event{
-		Metadata: udm.Metadata{
-			EventTimestamp:    eventTime,
-			EventType:         udm.EventTypeGenericEvent,
-			IngestedTimestamp: eventTime,
-			VendorName:        "simple-siem",
-			ProductName:       "e2e-seed",
-			ProductEventType:  item.DetectionID,
-			ProductLogID:      item.ID,
-			Description:       fmt.Sprintf("Seeded %s incident for the %s purpose", item.DetectionID, item.Purpose),
-		},
-		Principal: principal,
-		Target: udm.Noun{
-			Hostname: fmt.Sprintf("e2e-host-%02d.example.test", item.Number%20),
-			User:     udm.User{UserID: userID},
-		},
-		SecurityResult: udm.SecurityResult{Summary: item.Title},
-		Additional:     map[string]string{"e2e_severity": string(item.Severity)},
-	}
+	event := ocsf.NewBaseEvent(eventTime)
+	base, _ := event.AsBaseEvent()
+	base.ActivityID = ocsf.ActivityOther
+	base.TypeUID = ocsf.TypeBaseEventOther
+	base.Metadata.LoggedTime = eventTime.UTC().UnixMilli()
+	base.Metadata.Product.VendorName = "simple-siem"
+	base.Metadata.Product.Name = "e2e-seed"
+	base.Metadata.EventCode = item.DetectionID
+	base.Metadata.UID = item.ID
+	base.Message = item.Title
+	base.Actor = ocsf.Actor{User: ocsf.User{Name: userID}}
+	base.Unmapped = map[string]any{"e2e_severity": string(item.Severity)}
+	return event
 }
-
 func isSeverity(value string) bool {
 	switch detection.Severity(value) {
 	case detection.SeverityLow, detection.SeverityMedium, detection.SeverityHigh:

@@ -16,7 +16,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"gorm.io/gorm"
 )
 
@@ -32,7 +32,7 @@ name: %s
 severity: HIGH
 inputs:
   - dataset: auth_events
-    eventTypes: [USER_LOGIN]
+    typeUids: [300201]
 window:
   size: 15m
   every: 5m
@@ -45,7 +45,7 @@ alerting:
   mode: MERGE
   identitySchemaVersion: 1
   identityFields:
-    - path: target.hostname
+    - path: dst_endpoint.hostname
       required: true
   coalesceWindow: 1h
   maxAlertSpan: 2h
@@ -652,7 +652,7 @@ func TestFixtureTests(t *testing.T) {
 		var result struct {
 			Proposals []struct {
 				Subject struct {
-					Additional map[string]string `json:"additional"`
+					Unmapped map[string]any `json:"unmapped"`
 				} `json:"subject"`
 				Details map[string]string `json:"details"`
 			} `json:"proposals"`
@@ -661,11 +661,14 @@ func TestFixtureTests(t *testing.T) {
 		if len(result.Proposals) != 1 {
 			t.Fatalf("fixture proposals = %d, want 1", len(result.Proposals))
 		}
-		additional := result.Proposals[0].Subject.Additional
+		unmapped := result.Proposals[0].Subject.Unmapped
 		for _, key := range []string{"api-key", "X-Private-Key", "headers.authorization"} {
-			if value := additional[key]; value != "[REDACTED]" {
-				t.Errorf("subject additional[%q] = %q, want [REDACTED]", key, value)
+			if value := unmapped[key]; value != "[REDACTED]" {
+				t.Errorf("subject unmapped[%q] = %v, want [REDACTED]", key, value)
 			}
+		}
+		if value := unmapped["host"]; value != "web01" {
+			t.Errorf("subject unmapped.host = %v, want web01", value)
 		}
 		if value := result.Proposals[0].Details["api-key"]; value != "[REDACTED]" {
 			t.Errorf("details[api-key] = %q, want [REDACTED]", value)
@@ -924,21 +927,22 @@ func TestFixtureTests(t *testing.T) {
 type redactionFixtureDetection struct{}
 
 func (redactionFixtureDetection) Evaluate(_ context.Context, window detection.Window) ([]detection.Proposal, error) {
+	subject := ocsf.NewAuthentication(window.Start.Add(time.Minute), ocsf.ActivityLogon)
+	auth, _ := subject.AsAuthentication()
+	auth.User.Name = "alice"
+	auth.DstEndpoint.Hostname = "web01"
+	auth.StatusID = ocsf.StatusFailure
+	auth.Unmapped = map[string]any{
+		"api-key":               "plain",
+		"X-Private-Key":         "private",
+		"headers.authorization": "Bearer abc",
+		"host":                  "web01",
+	}
 	return []detection.Proposal{{
-		Subject: udm.Event{
-			Target: udm.Noun{Hostname: "web01"},
-			Additional: map[string]string{
-				"api-key":               "plain",
-				"X-Private-Key":         "private",
-				"headers.authorization": "Bearer abc",
-				"host":                  "web01",
-			},
-		},
-		Summary: "redaction fixture",
-		Details: map[string]string{"api-key": "plain", "host": "web01"},
-		Evidence: []detection.Evidence{{
-			EventTime: window.Start.Add(time.Minute),
-		}},
+		Subject:  subject,
+		Summary:  "redaction fixture",
+		Details:  map[string]string{"api-key": "plain", "host": "web01"},
+		Evidence: []detection.Evidence{{EventTime: window.Start.Add(time.Minute)}},
 	}}, nil
 }
 

@@ -22,7 +22,7 @@ export interface EventViewerProps {
   onCopy: (value: string) => Promise<boolean>;
 }
 
-export interface UdmField {
+export interface OcsfField {
   path: string;
   value: string;
 }
@@ -44,18 +44,18 @@ interface EvidenceRowsProps {
 }
 
 interface FieldTableProps {
-  fields: UdmField[];
+  fields: OcsfField[];
   onCopy: (value: string) => void;
 }
 
 const SUMMARY_COLUMNS: SummaryColumn[] = [
-  { header: "User", paths: ["target.user.userid", "principal.user.userid"] },
-  { header: "Host", paths: ["target.hostname", "principal.hostname"] },
+  { header: "User", paths: ["user.name", "actor.user.name"] },
+  { header: "Host", paths: ["dst_endpoint.hostname", "src_endpoint.hostname"] },
   {
-    header: "Action",
-    paths: ["security_result.action", "metadata.event_type"],
+    header: "Status",
+    paths: ["status", "activity_name", "status_id", "type_uid"],
   },
-  { header: "Source IP", paths: ["principal.ip[0]", "target.ip[0]"] },
+  { header: "Source IP", paths: ["src_endpoint.ip", "dst_endpoint.ip"] },
 ];
 
 const STATUS_MILLISECONDS = 2_000;
@@ -148,7 +148,7 @@ function EvidenceRows({
   onToggleRaw,
   onCopy,
 }: EvidenceRowsProps) {
-  if (entry.udm === null) {
+  if (entry.ocsf === null) {
     return (
       <TableRow>
         <TableCell>
@@ -169,7 +169,7 @@ function EvidenceRows({
 
   const detailId = `event-fields-${entry.id}`;
   const rawId = `${detailId}-raw`;
-  const fields = flattenUdm(entry.udm);
+  const fields = flattenOcsf(entry.ocsf);
 
   return (
     <>
@@ -218,7 +218,7 @@ function EvidenceRows({
                   id={rawId}
                   className="mt-2 overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs"
                 >
-                  {JSON.stringify(entry.udm, null, 2)}
+                  {JSON.stringify(entry.ocsf, null, 2)}
                 </pre>
               ) : null}
             </div>
@@ -271,16 +271,16 @@ function FieldTable({ fields, onCopy }: FieldTableProps) {
   );
 }
 
-export function flattenUdm(udm: Record<string, unknown>): UdmField[] {
-  const fields: UdmField[] = [];
-  appendFields(udm, "", fields);
+export function flattenOcsf(ocsf: Record<string, unknown>): OcsfField[] {
+  const fields: OcsfField[] = [];
+  appendFields(ocsf, "", fields);
   return fields;
 }
 
 function appendFields(
   value: unknown,
   path: string,
-  fields: UdmField[],
+  fields: OcsfField[],
 ): void {
   if (Array.isArray(value)) {
     value.forEach((item, index) => {
@@ -303,7 +303,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function fieldValue(fields: UdmField[], paths: readonly string[]): string {
+function fieldValue(fields: OcsfField[], paths: readonly string[]): string {
   for (const path of paths) {
     const match = fields.find((field) => field.path === path);
     if (match !== undefined && match.value !== "") {

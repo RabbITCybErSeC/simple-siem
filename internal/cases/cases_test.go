@@ -20,8 +20,8 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"gorm.io/gorm"
 )
 
@@ -2052,8 +2052,9 @@ func insertDatasetEvent(t *testing.T, db *gorm.DB, dataset string, eventTime tim
 	t.Helper()
 	err := db.Exec(`
 		INSERT INTO dataset_events (dataset, event_time, source_key_hash, fetcher_instance_id,
-		                            source_index, document_id, event_type, event, pipeline_run_id)
-		VALUES (?, ?, ?, 'fetcher-1', 'logs', 'doc-1', 'USER_LOGIN', ?, 'run-1')`,
+		                            source_index, document_id, class_uid, activity_id, type_uid,
+		                            event, pipeline_run_id)
+		VALUES (?, ?, ?, 'fetcher-1', 'logs', 'doc-1', 3002, 1, 300201, ?, 'run-1')`,
 		dataset, eventTime, hash, []byte(event)).Error
 	if err != nil {
 		t.Fatalf("insert dataset event in %q: %v", dataset, err)
@@ -2276,7 +2277,7 @@ func TestListAlertsOrderAndCursor(t *testing.T) {
 	}
 }
 
-func TestTimelineEvidenceUDM(t *testing.T) {
+func TestTimelineEvidenceOCSF(t *testing.T) {
 	service, db := newTestService(t, 50)
 	_, alertID, detail := openAlertCase(t, service, db, "brute-force", "Brute force")
 	createTestDataset(t, db, "aaa_logs")
@@ -2285,9 +2286,9 @@ func TestTimelineEvidenceUDM(t *testing.T) {
 	firstEventAt := testNow.Add(-2 * time.Hour)
 	firstHash := insertEvidence(t, db, alertID, "evt-1", firstEventAt)
 	insertDatasetEvent(t, db, "zzz_logs", firstEventAt, firstHash,
-		`{"metadata":{"event_type":"USER_LOGIN"},"marker":"zzz"}`)
+		`{"class_uid":3002,"marker":"zzz"}`)
 	insertDatasetEvent(t, db, "aaa_logs", firstEventAt, firstHash,
-		`{"metadata":{"event_type":"USER_LOGIN"},"marker":"aaa"}`)
+		`{"class_uid":3002,"marker":"aaa"}`)
 
 	secondEventAt := testNow.Add(-time.Hour)
 	insertEvidence(t, db, alertID, "evt-2", secondEventAt)
@@ -2304,87 +2305,76 @@ func TestTimelineEvidenceUDM(t *testing.T) {
 		t.Errorf("evidence id = %q, want the %q prefix", entries[0].ID, "ev_"+alertID+"_")
 	}
 	var cached map[string]any
-	if err := json.Unmarshal(entries[0].UDM, &cached); err != nil {
-		t.Fatalf("decode cached UDM: %v", err)
+	if err := json.Unmarshal(entries[0].OCSF, &cached); err != nil {
+		t.Fatalf("decode cached OCSF: %v", err)
 	}
 	if cached["marker"] != "aaa" {
-		t.Errorf("UDM marker = %v, want aaa from the first dataset", cached["marker"])
+		t.Errorf("OCSF marker = %v, want aaa from the first dataset", cached["marker"])
 	}
 
 	if entries[1].SourceID != "evt-2" || !entries[1].At.Equal(secondEventAt) {
 		t.Errorf("second evidence = %+v, want evt-2 at %v", entries[1], secondEventAt)
 	}
-	if string(entries[1].UDM) != "null" {
-		t.Errorf("expired UDM = %s, want null", entries[1].UDM)
+	if string(entries[1].OCSF) != "null" {
+		t.Errorf("expired OCSF = %s, want null", entries[1].OCSF)
 	}
 
 	encoded, err := json.Marshal(entries[1])
 	if err != nil {
 		t.Fatalf("encode evidence entry: %v", err)
 	}
-	if !strings.Contains(string(encoded), `"udm":null`) {
-		t.Errorf("evidence JSON = %s, want udm null", encoded)
+	if !strings.Contains(string(encoded), `"ocsf":null`) {
+		t.Errorf("evidence JSON = %s, want ocsf null", encoded)
+	}
+	legacyKey := `"u` + `dm"`
+	if strings.Contains(string(encoded), legacyKey) {
+		t.Errorf("evidence JSON = %s, want no legacy event key", encoded)
 	}
 	if strings.Contains(string(encoded), `"actor"`) || strings.Contains(string(encoded), `"action"`) {
 		t.Errorf("evidence JSON = %s, want no activity fields", encoded)
 	}
 }
 
-func TestTimelineRedactsUDM(t *testing.T) {
+func TestTimelineRedactsOCSF(t *testing.T) {
 	service, db := newTestService(t, 50)
 	_, alertID, detail := openAlertCase(t, service, db, "brute-force", "Redaction")
 	createTestDataset(t, db, "aaa_logs")
 	eventTime := testNow.Add(-time.Hour)
 	hash := insertEvidence(t, db, alertID, "evt-secret", eventTime)
 	insertDatasetEvent(t, db, "aaa_logs", eventTime, hash,
-		`{"additional":{"api_key":"s1","private-key":"s2","user":"u1"},`+
-			`"network":{"session_id":"sess-abc","http":{"Authorization":"Bearer s3"}}}`)
+		`{"class_uid":3002,"unmapped":{"api_key":"s1","private-key":"s2","host":"web01"},`+
+			`"actor":{"session":{"uid":"sess-abc"}},"session":{"uid":"sess-abc"}}`)
 
 	entries := timelineAll(t, service, detail.ID, KindEvidence, 50)
 	if len(entries) != 1 {
 		t.Fatalf("evidence entries = %d, want 1", len(entries))
 	}
-	var udm map[string]any
-	if err := json.Unmarshal(entries[0].UDM, &udm); err != nil {
-		t.Fatalf("decode redacted UDM: %v", err)
+	var event map[string]any
+	if err := json.Unmarshal(entries[0].OCSF, &event); err != nil {
+		t.Fatalf("decode redacted OCSF: %v", err)
 	}
-	additional, ok := udm["additional"].(map[string]any)
+	unmapped, ok := event["unmapped"].(map[string]any)
 	if !ok {
-		t.Fatalf("UDM additional = %T, want an object", udm["additional"])
+		t.Fatalf("OCSF unmapped = %T, want an object", event["unmapped"])
 	}
-	if additional["api_key"] != "[REDACTED]" || additional["private-key"] != "[REDACTED]" {
-		t.Errorf("UDM additional = %v, want both secrets redacted", additional)
+	if unmapped["api_key"] != "[REDACTED]" || unmapped["private-key"] != "[REDACTED]" {
+		t.Errorf("OCSF unmapped = %v, want both secrets redacted", unmapped)
 	}
-	if additional["user"] != "u1" {
-		t.Errorf("UDM additional.user = %v, want u1", additional["user"])
+	if unmapped["host"] != "web01" {
+		t.Errorf("OCSF unmapped.host = %v, want web01", unmapped["host"])
 	}
-	network, ok := udm["network"].(map[string]any)
-	if !ok {
-		t.Fatalf("UDM network = %T, want an object", udm["network"])
-	}
-	if network["session_id"] != "[REDACTED]" {
-		t.Errorf("UDM network.session_id = %v, want redacted", network["session_id"])
-	}
-	httpFields, ok := network["http"].(map[string]any)
-	if !ok {
-		t.Fatalf("UDM network.http = %T, want an object", network["http"])
-	}
-	if httpFields["Authorization"] != "[REDACTED]" {
-		t.Errorf("UDM network.http.Authorization = %v, want redacted", httpFields["Authorization"])
-	}
-
 	encoded, err := json.Marshal(entries)
 	if err != nil {
 		t.Fatalf("encode evidence page: %v", err)
 	}
-	for _, secret := range []string{"s1", "s2", "s3"} {
+	for _, secret := range []string{"s1", "s2", "sess-abc"} {
 		if strings.Contains(string(encoded), secret) {
 			t.Errorf("evidence page contains the secret %q: %s", secret, encoded)
 		}
 	}
 }
 
-func TestTimelineNonObjectUDMIsNull(t *testing.T) {
+func TestTimelineNonObjectOCSFIsNull(t *testing.T) {
 	service, db := newTestService(t, 50)
 	_, alertID, detail := openAlertCase(t, service, db, "brute-force", "Non-object")
 	createTestDataset(t, db, "aaa_logs")
@@ -2396,8 +2386,8 @@ func TestTimelineNonObjectUDMIsNull(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("evidence entries = %d, want 1", len(entries))
 	}
-	if string(entries[0].UDM) != "null" {
-		t.Errorf("non-object UDM = %s, want null", entries[0].UDM)
+	if string(entries[0].OCSF) != "null" {
+		t.Errorf("non-object OCSF = %s, want null", entries[0].OCSF)
 	}
 }
 
@@ -2456,7 +2446,7 @@ func TestTimelineActivityOnly(t *testing.T) {
 	if !strings.Contains(string(encoded), `"details":{}`) {
 		t.Errorf("system activity JSON = %s, want empty details", encoded)
 	}
-	if strings.Contains(string(encoded), `"udm"`) || strings.Contains(string(encoded), `"sourceId"`) {
+	if strings.Contains(string(encoded), `"ocsf"`) || strings.Contains(string(encoded), `"sourceId"`) {
 		t.Errorf("activity JSON = %s, want no evidence fields", encoded)
 	}
 }
@@ -3531,6 +3521,11 @@ func ensureEnabledRuntime(t *testing.T, db *gorm.DB, detectionID string) {
 // alertProposal builds one proposal the way the detection runner does.
 func alertProposal(runID, detectionID, identityHash, documentID string, eventTime time.Time) alerts.Proposal {
 	userName := "alice"
+	subject := ocsf.NewAuthentication(eventTime, ocsf.ActivityLogon)
+	auth, _ := subject.AsAuthentication()
+	auth.User.Name = "alice"
+	auth.DstEndpoint.Hostname = "web01"
+	auth.StatusID = ocsf.StatusFailure
 	return alerts.Proposal{
 		DetectionID:           detectionID,
 		DetectionVersion:      "2026.11.15",
@@ -3538,7 +3533,7 @@ func alertProposal(runID, detectionID, identityHash, documentID string, eventTim
 		IdentityHash:          identityHash,
 		IdentitySchemaVersion: 1,
 		Identity:              map[string]*string{"user.name": &userName},
-		Subject:               udm.Event{Metadata: udm.Metadata{EventTimestamp: eventTime, VendorName: "linux"}},
+		Subject:               subject,
 		Summary:               "Brute force",
 		Details:               map[string]string{},
 		Severity:              alerts.SeverityHigh,

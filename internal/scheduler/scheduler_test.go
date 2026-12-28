@@ -32,9 +32,13 @@ match:
   - field: event.category
     equals: authentication
 constants:
-  metadata.event_type: GENERIC_EVENT
+  class_uid: 0
+  activity_id: 0
+  severity_id: 1
+  metadata.product.vendor_name: TestVendor
+  metadata.product.name: Test
 fields:
-  - to: metadata.event_timestamp
+  - to: time
     from: ["@timestamp"]
 `
 )
@@ -106,15 +110,15 @@ func schedulerFiles(t *testing.T) config.Files {
 				},
 			}},
 			Processors: []config.Processor{{
-				ID:       "to-udm",
+				ID:       "to-ocsf",
 				Type:     "converter",
 				From:     "auth.records",
 				Mappings: []string{"mappings/auth.yaml"},
-				Output:   "udm.auth_events",
+				Output:   "ocsf.auth_events",
 			}},
 			Outputs: map[string]config.Output{
 				schedulerDataset: {
-					From:            "udm.auth_events",
+					From:            "ocsf.auth_events",
 					Retention:       &retention,
 					AllowedLateness: &lateness,
 				},
@@ -443,7 +447,7 @@ severity: HIGH
 initialStatus: %s
 inputs:
   - dataset: %s
-    eventTypes: [USER_LOGIN]
+    typeUids: [300201]
 window:
   size: 15m
   every: 5m
@@ -456,7 +460,7 @@ alerting:
   mode: MERGE
   identitySchemaVersion: 1
   identityFields:
-    - path: target.hostname
+    - path: dst_endpoint.hostname
       required: true
   coalesceWindow: 1h
   maxAlertSpan: 2h
@@ -597,14 +601,14 @@ func addExtraScheduledPipelines(count int) func(*config.Files) {
 				},
 			}}
 			extra.Processors = []config.Processor{{
-				ID:       pipelineID + "-to-udm",
+				ID:       pipelineID + "-to-ocsf",
 				Type:     "converter",
 				From:     pipelineID + "-auth.records",
 				Mappings: base.Processors[0].Mappings,
-				Output:   "udm." + datasetName,
+				Output:   "ocsf." + datasetName,
 			}}
 			output := base.Outputs[schedulerDataset]
-			output.From = "udm." + datasetName
+			output.From = "ocsf." + datasetName
 			extra.Outputs = map[string]config.Output{datasetName: output}
 			files.Pipelines = append(files.Pipelines, extra)
 		}

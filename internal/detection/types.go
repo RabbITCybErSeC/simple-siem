@@ -1,4 +1,4 @@
-// Package detection evaluates windows of UDM records into alert proposals.
+// Package detection evaluates windows of OCSF records into alert proposals.
 package detection
 
 import (
@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 )
 
 // Detection holds the logic of one detection. It must be deterministic for a
@@ -26,14 +26,14 @@ type Window struct {
 	Revision int
 
 	reader windowReader
-	inputs map[string][]udm.EventType
+	inputs map[string][]ocsf.TypeUID
 	budget *rowBudget
 }
 
 // Proposal is "this should be an alert". The runner decides whether it becomes
 // a new alert, merges into an open one, or is a no-op.
 type Proposal struct {
-	Subject  udm.Event
+	Subject  ocsf.Event
 	Summary  string
 	Details  map[string]string
 	Severity Severity
@@ -205,11 +205,11 @@ type fixtureWindow struct {
 	End   time.Time `json:"end"`
 }
 
-// fixtureRecord is one input record. The event's metadata timestamp is also
-// the record's event time, so the file never repeats it.
+// fixtureRecord is one input record. The event's time is also the record's
+// event time, so the file never repeats it.
 type fixtureRecord struct {
 	SourceKey dataset.SourceKey `json:"sourceKey"`
-	Event     udm.Event         `json:"event"`
+	Event     ocsf.Event        `json:"event"`
 }
 
 // windowReader is the boundary between the runner and its two data sources:
@@ -297,7 +297,7 @@ type proposalRow struct {
 	DetectionRunID string             `gorm:"column:detection_run_id"`
 	IdentityHash   string             `gorm:"column:identity_hash"`
 	Identity       map[string]*string `gorm:"column:identity;serializer:json"`
-	Subject        udm.Event          `gorm:"column:subject;serializer:json"`
+	Subject        ocsf.Event         `gorm:"column:subject;serializer:json"`
 	Summary        string             `gorm:"column:summary"`
 	Details        map[string]string  `gorm:"column:details;serializer:json"`
 	Severity       string             `gorm:"column:severity"`

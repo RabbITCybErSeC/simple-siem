@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 )
 
 // ErrIdentityMissing reports a required identity value the subject does not
@@ -20,7 +20,7 @@ var ErrIdentityMissing = errors.New("identity value is missing")
 // subject. Values are read in manifest order, so the hash is stable for one
 // identity schema and changes when the fields or their order change. The
 // detection version is deliberately not part of it: an upgrade keeps merging.
-func ComputeIdentity(detectionID string, alerting config.DetectionAlerting, subject udm.Event) (Identity, error) {
+func ComputeIdentity(detectionID string, alerting config.DetectionAlerting, subject ocsf.Event) (Identity, error) {
 	values := make(map[string]*string, len(alerting.IdentityFields))
 	fields := make([][2]any, 0, len(alerting.IdentityFields))
 	hasValue := false
@@ -73,10 +73,10 @@ func ComputeIdentity(detectionID string, alerting config.DetectionAlerting, subj
 
 // identityValue reads one catalog path. The catalog has already normalized the
 // stored value; the trim guards against a hand-built subject.
-func identityValue(path string, subject udm.Event) (string, bool, error) {
-	field, ok := udm.Lookup(path)
+func identityValue(path string, subject ocsf.Event) (string, bool, error) {
+	field, ok := ocsf.Lookup(subject.ClassUID(), path)
 	if !ok {
-		return "", false, fmt.Errorf("identity path %q is not in the UDM catalog", path)
+		return "", false, fmt.Errorf("identity path %q is not in the OCSF catalog", path)
 	}
 	value, found := field.Get(&subject)
 	value = strings.TrimSpace(value)

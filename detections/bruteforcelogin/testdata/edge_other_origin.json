@@ -12,38 +12,35 @@
           "documentId": "1"
         },
         "event": {
+          "time": 1778493660000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:01:00Z",
-            "ingested_timestamp": "2026-05-11T10:01:03Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493663000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52300
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -54,38 +51,35 @@
           "documentId": "2"
         },
         "event": {
+          "time": 1778493690000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:01:30Z",
-            "ingested_timestamp": "2026-05-11T10:01:33Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493693000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52301
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -96,38 +90,35 @@
           "documentId": "3"
         },
         "event": {
+          "time": 1778493720000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:02:00Z",
-            "ingested_timestamp": "2026-05-11T10:02:03Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493723000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52302
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -138,38 +129,35 @@
           "documentId": "4"
         },
         "event": {
+          "time": 1778493750000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:02:30Z",
-            "ingested_timestamp": "2026-05-11T10:02:33Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493753000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52303
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -180,38 +168,35 @@
           "documentId": "5"
         },
         "event": {
+          "time": 1778493780000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:03:00Z",
-            "ingested_timestamp": "2026-05-11T10:03:03Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493783000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52304
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -222,38 +207,35 @@
           "documentId": "6"
         },
         "event": {
+          "time": 1778493810000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:03:30Z",
-            "ingested_timestamp": "2026-05-11T10:03:33Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493813000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52305
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -264,38 +246,35 @@
           "documentId": "7"
         },
         "event": {
+          "time": 1778493840000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:04:00Z",
-            "ingested_timestamp": "2026-05-11T10:04:03Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493843000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52306
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -306,38 +285,35 @@
           "documentId": "8"
         },
         "event": {
+          "time": 1778493870000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:04:30Z",
-            "ingested_timestamp": "2026-05-11T10:04:33Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493873000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52307
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -348,38 +324,35 @@
           "documentId": "9"
         },
         "event": {
+          "time": 1778493900000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:05:00Z",
-            "ingested_timestamp": "2026-05-11T10:05:03Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493903000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52308
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -390,38 +363,35 @@
           "documentId": "10"
         },
         "event": {
+          "time": 1778493930000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:05:30Z",
-            "ingested_timestamp": "2026-05-11T10:05:33Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493933000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52309
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -432,38 +402,35 @@
           "documentId": "11"
         },
         "event": {
+          "time": 1778493960000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:06:00Z",
-            "ingested_timestamp": "2026-05-11T10:06:03Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493963000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52310
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -474,38 +441,35 @@
           "documentId": "12"
         },
         "event": {
+          "time": 1778493990000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:06:30Z",
-            "ingested_timestamp": "2026-05-11T10:06:33Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_failed_password",
-            "description": "Failed password for alice from 203.0.113.50"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778493993000,
+            "event_code": "sshd_failed_password"
           },
-          "principal": {
-            "ip": [
-              "203.0.113.50"
-            ],
+          "message": "Failed password for alice from 203.0.113.50",
+          "status_id": 2,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "203.0.113.50",
             "port": 52311
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "BLOCK"
+          "service": {
+            "name": "sshd"
           }
         }
       },
@@ -516,38 +480,35 @@
           "documentId": "13"
         },
         "event": {
+          "time": 1778494020000,
+          "class_uid": 3002,
+          "category_uid": 3,
+          "activity_id": 1,
+          "type_uid": 300201,
+          "severity_id": 1,
           "metadata": {
-            "event_timestamp": "2026-05-11T10:07:00Z",
-            "ingested_timestamp": "2026-05-11T10:07:03Z",
-            "event_type": "USER_LOGIN",
-            "vendor_name": "OpenSSH",
-            "product_name": "sshd",
-            "product_event_type": "sshd_accepted_password",
-            "description": "Accepted password for alice from 198.51.100.77"
+            "version": "1.9.0",
+            "product": {
+              "vendor_name": "OpenSSH",
+              "name": "sshd"
+            },
+            "logged_time": 1778494023000,
+            "event_code": "sshd_accepted_password"
           },
-          "principal": {
-            "ip": [
-              "198.51.100.77"
-            ],
+          "message": "Accepted password for alice from 198.51.100.77",
+          "status_id": 1,
+          "user": {
+            "name": "alice"
+          },
+          "dst_endpoint": {
+            "hostname": "web01"
+          },
+          "src_endpoint": {
+            "ip": "198.51.100.77",
             "port": 52350
           },
-          "target": {
-            "user": {
-              "userid": "alice"
-            },
-            "hostname": "web01",
-            "application": "sshd"
-          },
-          "network": {
-            "application_protocol": "SSH"
-          },
-          "extensions": {
-            "auth": {
-              "mechanism": "USERNAME_PASSWORD"
-            }
-          },
-          "security_result": {
-            "action": "ALLOW"
+          "service": {
+            "name": "sshd"
           }
         }
       }

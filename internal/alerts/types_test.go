@@ -9,7 +9,6 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"gorm.io/gorm"
 )
 
@@ -29,10 +28,9 @@ func TestRowModelsRoundTrip(t *testing.T) {
 
 	userName := "alice"
 	identity := map[string]*string{"user.name": &userName, "host.name": nil}
-	subject := udm.Event{
-		Metadata:  udm.Metadata{EventTimestamp: testEventTime, VendorName: "linux"},
-		Principal: udm.Noun{Hostname: "web01"},
-	}
+	subject := testEventSubject(testEventTime, "web01", "", nil)
+	subjectAuth, _ := subject.AsAuthentication()
+	subjectAuth.Metadata.Product.VendorName = "linux"
 	alert := alertRow{
 		DetectionID:           "detection-round-trip",
 		DetectionVersion:      "2026.11.14",
@@ -265,7 +263,7 @@ func newAlertRow(detectionID, identityHash string) alertRow {
 		IdentityHash:          identityHash,
 		IdentitySchemaVersion: 1,
 		Identity:              map[string]*string{},
-		Subject:               udm.Event{},
+		Subject:               testEventSubject(testEventTime, "web01", "", nil),
 		Summary:               "test alert",
 		Details:               map[string]string{},
 		Severity:              "LOW",

@@ -9,47 +9,49 @@ match:
     in: [4624, 4625]
 
 constants:
-  metadata.event_type: USER_LOGIN
-  metadata.vendor_name: Microsoft
-  metadata.product_name: Windows
+  class_uid: 3002
+  activity_id: 1
+  severity_id: 1
+  metadata.product.vendor_name: Microsoft
+  metadata.product.name: Windows
 
 fields:
-  - to: metadata.event_timestamp
+  - to: time
     from: "@timestamp"
-  - to: metadata.ingested_timestamp
+  - to: metadata.logged_time
     from: event.ingested
-  - to: metadata.product_event_type
+  - to: metadata.event_code
     from: winlog.event_id
-  - to: metadata.product_log_id
+  - to: metadata.uid
     from: winlog.record_id
-  - to: target.user.userid
+  - to: user.name
     from: winlog.event_data.TargetUserName
     transforms: [dash_as_empty]
-  - to: target.user.windows_sid
+  - to: user.uid
     from: winlog.event_data.TargetUserSid
     transforms: [dash_as_empty]
-  - to: target.hostname
+  - to: dst_endpoint.hostname
     from: host.name
-  - to: principal.ip
+  - to: src_endpoint.ip
     from: winlog.event_data.IpAddress
     transforms: [dash_as_empty]
-  - to: principal.port
+  - to: src_endpoint.port
     from: winlog.event_data.IpPort
     transforms: [dash_as_empty]
-  - to: principal.hostname
+  - to: src_endpoint.hostname
     from: winlog.event_data.WorkstationName
     transforms: [dash_as_empty]
-  - to: extensions.auth.mechanism
+  - to: logon_type_id
     from: winlog.event_data.LogonType
     transforms: [windows_logon_type]
-  - to: security_result.action
+  - to: status_id
     from: event.outcome
-    values: { success: ALLOW, failure: BLOCK }
-    default: UNKNOWN_ACTION
-  - to: security_result.description
+    values: { success: 1, failure: 2 }
+    default: 0
+  - to: status_detail
     from: winlog.logon.failure.reason
 
-additional:
+unmapped:
   - key: target_domain
     from: winlog.event_data.TargetDomainName
     transforms: [dash_as_empty]

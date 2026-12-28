@@ -15,6 +15,13 @@ func ReconcileMigrationAuditEventsForTest(ctx context.Context, db *gorm.DB) erro
 	return reconcileMigrationAuditEvents(ctx, db)
 }
 
+// MigrationProviderForTest exposes the goose provider so migration tests can
+// apply Down and Up steps directly.
+func MigrationProviderForTest(ctx context.Context, db *gorm.DB) (*goose.Provider, error) {
+	provider, _, _, err := newMigrationProvider(ctx, db)
+	return provider, err
+}
+
 // EmbeddedMigrationVersionsForTest lists the versions of the embedded
 // migrations in ascending order, so tests never hard-code the count.
 func EmbeddedMigrationVersionsForTest() ([]int64, error) {

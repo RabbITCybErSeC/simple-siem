@@ -9,7 +9,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 )
 
 const (
@@ -27,8 +27,8 @@ type seedDetection struct {
 }
 
 // incidentDetection turns the seed's events into one proposal per incident.
-// The incident marker is metadata.product_log_id; the detection only reads
-// events whose metadata.product_event_type names it.
+// The incident marker is metadata.uid; the detection only reads events whose
+// metadata.event_code names it.
 type incidentDetection struct {
 	detection seedDetection
 }
@@ -88,7 +88,7 @@ initialStatus: ENABLED
 
 inputs:
   - dataset: %s
-    eventTypes: [GENERIC_EVENT]
+    typeUids: [99]
     onStalledInput: wait
 
 window:
@@ -105,7 +105,7 @@ alerting:
   mode: ALWAYS_NEW
   identitySchemaVersion: 1
   identityFields:
-    - path: metadata.product_log_id
+    - path: metadata.uid
       required: true
   maxAlertSpan: 24h
 `, seed.ID, seed.Name, seed.Severity, seed.Dataset)
@@ -117,10 +117,11 @@ func (logic incidentDetection) Evaluate(ctx context.Context, window detection.Wi
 		if err != nil {
 			return nil, err
 		}
-		if record.Event.Metadata.ProductEventType != logic.detection.ID {
+		base, ok := record.Event.AsBaseEvent()
+		if !ok || base.Metadata.EventCode != logic.detection.ID {
 			continue
 		}
-		marker := record.Event.Metadata.ProductLogID
+		marker := base.Metadata.UID
 		if marker == "" {
 			continue
 		}
@@ -146,27 +147,40 @@ func (logic incidentDetection) Evaluate(ctx context.Context, window detection.Wi
 		})
 	}
 	slices.SortFunc(proposals, func(left, right detection.Proposal) int {
-		if order := left.Subject.Metadata.EventTimestamp.Compare(right.Subject.Metadata.EventTimestamp); order != 0 {
+		if order := left.Subject.EventTime().Compare(right.Subject.EventTime()); order != 0 {
 			return order
 		}
-		return cmp.Compare(left.Subject.Metadata.ProductLogID, right.Subject.Metadata.ProductLogID)
+		return cmp.Compare(incidentUID(left.Subject), incidentUID(right.Subject))
 	})
 	return proposals, nil
 }
 
-func incidentTitle(event udm.Event) string {
-	if title := event.SecurityResult.Summary; title != "" {
-		return title
+func incidentTitle(event ocsf.Event) string {
+	base, ok := event.AsBaseEvent()
+	if ok && base.Message != "" {
+		return base.Message
 	}
 	return "Seeded incident"
 }
 
+func incidentUID(event ocsf.Event) string {
+	base, ok := event.AsBaseEvent()
+	if !ok {
+		return ""
+	}
+	return base.Metadata.UID
+}
+
 // incidentSeverity reads the severity the seed stored in the event's
-// additional fields, falling back to the detection manifest's severity when
+// unmapped fields, falling back to the detection manifest's severity when
 // the event has none. A value outside the enum is an error, not a silent
 // downgrade.
-func incidentSeverity(event udm.Event, fallback string) (detection.Severity, error) {
-	value := event.Additional["e2e_severity"]
+func incidentSeverity(event ocsf.Event, fallback string) (detection.Severity, error) {
+	base, ok := event.AsBaseEvent()
+	if !ok {
+		return detection.Severity(fallback), nil
+	}
+	value, _ := base.Unmapped["e2e_severity"].(string)
 	if value == "" {
 		return detection.Severity(fallback), nil
 	}
@@ -175,7 +189,7 @@ func incidentSeverity(event udm.Event, fallback string) (detection.Severity, err
 	case detection.SeverityLow, detection.SeverityMedium, detection.SeverityHigh:
 		return severity, nil
 	default:
-		return "", fmt.Errorf("incident %q has invalid severity %q", event.Metadata.ProductLogID, value)
+		return "", fmt.Errorf("incident %q has invalid severity %q", base.Metadata.UID, value)
 	}
 }
 

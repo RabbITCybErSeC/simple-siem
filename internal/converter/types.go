@@ -3,7 +3,7 @@ package converter
 import (
 	"time"
 
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 )
 
 // Mapping is one parsed converter mapping file.
@@ -14,7 +14,7 @@ type Mapping struct {
 	Match       []Condition
 	Constants   map[string]string
 	Fields      []FieldMapping
-	Additional  []AdditionalMapping
+	Unmapped    []UnmappedMapping
 }
 
 // Condition is one match condition. Exactly one of Equals and In is set.
@@ -24,7 +24,7 @@ type Condition struct {
 	In     []string
 }
 
-// FieldMapping maps source paths to one UDM field.
+// FieldMapping maps source paths to one OCSF field.
 type FieldMapping struct {
 	To         string
 	From       []string
@@ -33,8 +33,8 @@ type FieldMapping struct {
 	Default    *string
 }
 
-// AdditionalMapping maps a source path to one additional key.
-type AdditionalMapping struct {
+// UnmappedMapping maps source paths to one unmapped.<key> field.
+type UnmappedMapping struct {
 	Key        string
 	From       []string
 	Transforms []string
@@ -52,11 +52,11 @@ const (
 
 // Result is the conversion decision for one source record.
 type Result struct {
-	Outcome        Outcome               `json:"outcome"`
-	Event          udm.Event             `json:"event,omitzero"`
-	MappingID      string                `json:"mapping_id,omitempty"`
-	MappingVersion int                   `json:"mapping_version,omitempty"`
-	Errors         []udm.ValidationError `json:"errors,omitempty"`
+	Outcome        Outcome                `json:"outcome"`
+	Event          ocsf.Event             `json:"event,omitzero"`
+	MappingID      string                 `json:"mapping_id,omitempty"`
+	MappingVersion int                    `json:"mapping_version,omitempty"`
+	Errors         []ocsf.ValidationError `json:"errors,omitempty"`
 }
 
 // Counts is the per-outcome tally of a batch.

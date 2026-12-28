@@ -5,27 +5,73 @@
       "at": "2026-01-01T00:00:00Z",
       "id": "ev_id",
       "kind": "EVIDENCE",
-      "sourceId": "doc-1",
-      "udm": {
+      "ocsf": {
+        "activity_id": 1,
+        "activity_name": "Logon",
+        "category_name": "Identity \u0026 Access Management",
+        "category_uid": 3,
+        "class_name": "Authentication",
+        "class_uid": 3002,
+        "dst_endpoint": {
+          "hostname": "bastion-01"
+        },
         "metadata": {
-          "event_timestamp": "2026-01-01T00:00:00Z",
-          "event_type": "USER_LOGIN"
+          "product": {
+            "name": "simple-siem",
+            "vendor_name": "simple-siem"
+          },
+          "version": "1.9.0"
         },
-        "principal": {
-          "ip": [
-            "198.51.100.42"
-          ]
-        },
-        "security_result": {
-          "action": "BLOCK"
-        },
-        "target": {
-          "hostname": "bastion-01",
-          "user": {
-            "userid": "alice"
+        "observables": [
+          {
+            "name": "dst_endpoint",
+            "type": "Endpoint",
+            "type_id": 20
+          },
+          {
+            "name": "dst_endpoint.hostname",
+            "type": "Hostname",
+            "type_id": 1,
+            "value": "bastion-01"
+          },
+          {
+            "name": "src_endpoint",
+            "type": "Endpoint",
+            "type_id": 20
+          },
+          {
+            "name": "src_endpoint.ip",
+            "type": "IP Address",
+            "type_id": 2,
+            "value": "198.51.100.42"
+          },
+          {
+            "name": "user",
+            "type": "User",
+            "type_id": 21
+          },
+          {
+            "name": "user.name",
+            "type": "User Name",
+            "type_id": 4,
+            "value": "alice"
           }
+        ],
+        "severity": "Informational",
+        "severity_id": 1,
+        "src_endpoint": {
+          "ip": "198.51.100.42"
+        },
+        "status": "Failure",
+        "status_id": 2,
+        "time": 0,
+        "type_name": "Authentication: Logon",
+        "type_uid": 300201,
+        "user": {
+          "name": "alice"
         }
-      }
+      },
+      "sourceId": "doc-1"
     },
     {
       "action": "CASE_CREATED",

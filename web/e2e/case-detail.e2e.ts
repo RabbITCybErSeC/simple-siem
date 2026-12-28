@@ -349,7 +349,7 @@ test("renders the seeded markup value as text", async ({ page }) => {
   await expect(
     detail.getByText("<img src=x onerror=alert(1)>", { exact: true }).first(),
   ).toBeVisible();
-  await expect(detail.getByText("target.user.userid")).toBeVisible();
+  await expect(detail.getByText("actor.user.name")).toBeVisible();
   await expect(detail.locator("img")).toHaveCount(0);
 });
 

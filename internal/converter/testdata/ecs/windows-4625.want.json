@@ -1,41 +1,94 @@
 {
   "outcome": "CONVERTED",
   "event": {
+    "time": 1778493720000,
+    "class_uid": 3002,
+    "class_name": "Authentication",
+    "category_uid": 3,
+    "category_name": "Identity \u0026 Access Management",
+    "activity_id": 1,
+    "activity_name": "Logon",
+    "type_uid": 300201,
+    "type_name": "Authentication: Logon",
+    "severity_id": 1,
+    "severity": "Informational",
+    "status_id": 2,
+    "status": "Failure",
+    "status_detail": "Unknown user name or bad password.",
     "metadata": {
-      "event_timestamp": "2026-05-11T10:02:00Z",
-      "event_type": "USER_LOGIN",
-      "ingested_timestamp": "2026-05-11T10:02:03Z",
-      "vendor_name": "Microsoft",
-      "product_name": "Windows",
-      "product_event_type": "4625",
-      "product_log_id": "918273"
+      "version": "1.9.0",
+      "product": {
+        "vendor_name": "Microsoft",
+        "name": "Windows"
+      },
+      "logged_time": 1778493723000,
+      "event_code": "4625",
+      "uid": "918273"
     },
-    "principal": {
-      "ip": [
-        "203.0.113.20"
-      ],
-      "port": 50211
-    },
-    "target": {
-      "hostname": "dc01",
-      "user": {
-        "userid": "bob",
-        "windows_sid": "S-1-0-0"
-      }
-    },
-    "extensions": {
-      "auth": {
-        "mechanism": "NETWORK"
-      }
-    },
-    "security_result": {
-      "action": "BLOCK",
-      "description": "Unknown user name or bad password."
-    },
-    "additional": {
+    "unmapped": {
       "logon_type": "3",
       "target_domain": "CORP"
-    }
+    },
+    "observables": [
+      {
+        "name": "dst_endpoint",
+        "type": "Endpoint",
+        "type_id": 20
+      },
+      {
+        "name": "dst_endpoint.hostname",
+        "type": "Hostname",
+        "type_id": 1,
+        "value": "dc01"
+      },
+      {
+        "name": "src_endpoint",
+        "type": "Endpoint",
+        "type_id": 20
+      },
+      {
+        "name": "src_endpoint.ip",
+        "type": "IP Address",
+        "type_id": 2,
+        "value": "203.0.113.20"
+      },
+      {
+        "name": "src_endpoint.port",
+        "type": "Port",
+        "type_id": 11,
+        "value": "50211"
+      },
+      {
+        "name": "user",
+        "type": "User",
+        "type_id": 21
+      },
+      {
+        "name": "user.name",
+        "type": "User Name",
+        "type_id": 4,
+        "value": "bob"
+      },
+      {
+        "name": "user.uid",
+        "type": "User Object: uid",
+        "type_id": 31,
+        "value": "S-1-0-0"
+      }
+    ],
+    "user": {
+      "name": "bob",
+      "uid": "S-1-0-0"
+    },
+    "src_endpoint": {
+      "ip": "203.0.113.20",
+      "port": 50211
+    },
+    "dst_endpoint": {
+      "hostname": "dc01"
+    },
+    "logon_type_id": 3,
+    "logon_type": "Network"
   },
   "mapping_id": "ecs-windows-logon",
   "mapping_version": 1

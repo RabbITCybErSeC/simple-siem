@@ -373,9 +373,9 @@ func TestCaseRoutes(t *testing.T) {
 		t.Run("evidence entry", func(t *testing.T) {
 			item := caseDataItem(t, get(router,
 				"/api/v1/cases/"+caseID+"/timeline?kind=EVIDENCE", "", bearer(analystToken)))
-			assertJSONKeys(t, item, []string{"alertId", "at", "id", "kind", "sourceId", "udm"})
-			if item["udm"] != nil {
-				t.Errorf("udm = %v, want null for evidence without a cached event", item["udm"])
+			assertJSONKeys(t, item, []string{"alertId", "at", "id", "kind", "ocsf", "sourceId"})
+			if item["ocsf"] != nil {
+				t.Errorf("ocsf = %v, want null for evidence without a cached event", item["ocsf"])
 			}
 		})
 
@@ -707,11 +707,11 @@ func TestCaseCloseRoutes(t *testing.T) {
 		assertErrorCode(t, response, "FORBIDDEN", "permission denied")
 	})
 
-	t.Run("timeline redacts sensitive UDM", func(t *testing.T) {
+	t.Run("timeline redacts sensitive OCSF", func(t *testing.T) {
 		caseID, _ := insertCaseRow(t, database, caseSeed{Title: "Redaction"})
 		alertID := insertCaseAlert(t, database, caseID)
 		insertCaseCachedEvidence(t, database, alertID,
-			`{"additional":{"api_key":"s1","user":"u1"}}`)
+			`{"class_uid":3002,"unmapped":{"api_key":"s1","user":"u1","host":"web01"}}`)
 		response := get(router, "/api/v1/cases/"+caseID+"/timeline?kind=EVIDENCE", "",
 			bearer(analystToken))
 		if response.Code != http.StatusOK {
@@ -722,6 +722,10 @@ func TestCaseCloseRoutes(t *testing.T) {
 			t.Errorf("timeline body = %s, want a redacted value", body)
 		}
 		assertNoLeak(t, body, "s1")
+		legacyKey := `"u` + `dm"`
+		if !strings.Contains(body, `"ocsf"`) || strings.Contains(body, legacyKey) {
+			t.Errorf("timeline body = %s, want ocsf evidence and no legacy event key", body)
+		}
 	})
 }
 
@@ -863,7 +867,7 @@ func insertCaseEvidence(t *testing.T, db *gorm.DB, alertID string) {
 }
 
 // insertCaseCachedEvidence stores evidence whose dataset event is still cached,
-// so the timeline returns the event's UDM.
+// so the timeline returns the event's OCSF payload.
 func insertCaseCachedEvidence(t *testing.T, db *gorm.DB, alertID, event string) {
 	t.Helper()
 	insertCaseEvidence(t, db, alertID)
@@ -882,9 +886,10 @@ func insertCaseCachedEvidence(t *testing.T, db *gorm.DB, alertID, event string) 
 	}
 	err = db.Exec(`
 		INSERT INTO dataset_events (dataset, event_time, source_key_hash, fetcher_instance_id,
-		                            source_index, document_id, event_type, event, pipeline_run_id)
+		                            source_index, document_id, class_uid, activity_id, type_uid,
+		                            event, pipeline_run_id)
 		SELECT 'api_events', event_time, source_key_hash, 'fetcher-1', 'auth', 'doc-1',
-		       'USER_LOGIN', ?, 'run-1'
+		       3002, 1, 300201, ?, 'run-1'
 		FROM alert_evidence WHERE alert_id = ?`, []byte(event), alertID).Error
 	if err != nil {
 		t.Fatalf("insert cached dataset event: %v", err)

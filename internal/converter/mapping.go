@@ -10,8 +10,9 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/goccy/go-yaml"
 )
 
@@ -22,13 +23,13 @@ var mappingIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 // The raw types keep scalar values untyped so wrong YAML types fail with the
 // mapping id and key path instead of the decoder's field name.
 type rawMapping struct {
-	ID          any                    `yaml:"id"`
-	Version     any                    `yaml:"version"`
-	Description any                    `yaml:"description"`
-	Match       []rawCondition         `yaml:"match"`
-	Constants   yaml.MapSlice          `yaml:"constants"`
-	Fields      []rawFieldMapping      `yaml:"fields"`
-	Additional  []rawAdditionalMapping `yaml:"additional"`
+	ID          any                  `yaml:"id"`
+	Version     any                  `yaml:"version"`
+	Description any                  `yaml:"description"`
+	Match       []rawCondition       `yaml:"match"`
+	Constants   yaml.MapSlice        `yaml:"constants"`
+	Fields      []rawFieldMapping    `yaml:"fields"`
+	Unmapped    []rawUnmappedMapping `yaml:"unmapped"`
 }
 
 type rawCondition struct {
@@ -45,7 +46,7 @@ type rawFieldMapping struct {
 	Default    any           `yaml:"default"`
 }
 
-type rawAdditionalMapping struct {
+type rawUnmappedMapping struct {
 	Key        any `yaml:"key"`
 	From       any `yaml:"from"`
 	Transforms any `yaml:"transforms"`
@@ -113,7 +114,7 @@ func (raw rawMapping) mapping() (Mapping, error) {
 		Match:       make([]Condition, 0, len(raw.Match)),
 		Constants:   make(map[string]string, len(raw.Constants)),
 		Fields:      make([]FieldMapping, 0, len(raw.Fields)),
-		Additional:  make([]AdditionalMapping, 0, len(raw.Additional)),
+		Unmapped:    make([]UnmappedMapping, 0, len(raw.Unmapped)),
 	}
 	for index, condition := range raw.Match {
 		path := fmt.Sprintf("match[%d]", index)
@@ -172,14 +173,14 @@ func (raw rawMapping) mapping() (Mapping, error) {
 			if err != nil {
 				return Mapping{}, wrap(err)
 			}
-			convertedValue, err := stringValue(item.Value, fmt.Sprintf(`%s.values[%q]`, path, key))
+			convertedValue, err := scalarText(item.Value, fmt.Sprintf(`%s.values[%q]`, path, key))
 			if err != nil {
 				return Mapping{}, wrap(err)
 			}
 			converted.Values[key] = convertedValue
 		}
 		if field.Default != nil {
-			value, err := stringValue(field.Default, path+".default")
+			value, err := scalarText(field.Default, path+".default")
 			if err != nil {
 				return Mapping{}, wrap(err)
 			}
@@ -188,22 +189,22 @@ func (raw rawMapping) mapping() (Mapping, error) {
 		mapping.Fields = append(mapping.Fields, converted)
 	}
 
-	for index, additional := range raw.Additional {
-		path := fmt.Sprintf("additional[%d]", index)
-		converted := AdditionalMapping{}
-		converted.Key, err = stringValue(additional.Key, path+".key")
+	for index, unmapped := range raw.Unmapped {
+		path := fmt.Sprintf("unmapped[%d]", index)
+		converted := UnmappedMapping{}
+		converted.Key, err = stringValue(unmapped.Key, path+".key")
 		if err != nil {
 			return Mapping{}, wrap(err)
 		}
-		converted.From, err = stringList(additional.From, path+".from")
+		converted.From, err = stringList(unmapped.From, path+".from")
 		if err != nil {
 			return Mapping{}, wrap(err)
 		}
-		converted.Transforms, err = stringSlice(additional.Transforms, path+".transforms")
+		converted.Transforms, err = stringSlice(unmapped.Transforms, path+".transforms")
 		if err != nil {
 			return Mapping{}, wrap(err)
 		}
-		mapping.Additional = append(mapping.Additional, converted)
+		mapping.Unmapped = append(mapping.Unmapped, converted)
 	}
 	return mapping, nil
 }
@@ -232,9 +233,18 @@ func validateMapping(mapping Mapping) error {
 		}
 	}
 
-	setPaths := make(map[string]struct{}, len(mapping.Constants)+len(mapping.Fields)+len(mapping.Additional))
+	rawClassUID, hasClassUID := mapping.Constants["class_uid"]
+	if !hasClassUID {
+		return fail("class_uid", "must be set by a constant")
+	}
+	classUID, err := parseClassUID(rawClassUID)
+	if err != nil {
+		return fail("constants.class_uid", err.Error())
+	}
+
+	setPaths := make(map[string]struct{}, len(mapping.Constants)+len(mapping.Fields)+len(mapping.Unmapped))
 	for _, key := range sortedKeys(mapping.Constants) {
-		if _, ok := udm.Lookup(key); !ok {
+		if _, ok := ocsf.Lookup(classUID, key); !ok {
 			return fail("constants."+key, fmt.Sprintf("unknown field %q", key))
 		}
 		if _, duplicate := setPaths[key]; duplicate {
@@ -244,7 +254,7 @@ func validateMapping(mapping Mapping) error {
 	}
 	for index, field := range mapping.Fields {
 		path := fmt.Sprintf("fields[%d]", index)
-		if _, ok := udm.Lookup(field.To); !ok {
+		if _, ok := ocsf.Lookup(classUID, field.To); !ok {
 			return fail(path+".to", fmt.Sprintf("unknown field %q", field.To))
 		}
 		if _, duplicate := setPaths[field.To]; duplicate {
@@ -261,35 +271,35 @@ func validateMapping(mapping Mapping) error {
 		}
 	}
 
-	for index, additional := range mapping.Additional {
-		path := fmt.Sprintf("additional[%d]", index)
-		additionalPath := "additional." + additional.Key
-		if _, ok := udm.Lookup(additionalPath); !ok {
-			return fail(path+".key", fmt.Sprintf("invalid key %q", additional.Key))
+	for index, unmapped := range mapping.Unmapped {
+		path := fmt.Sprintf("unmapped[%d]", index)
+		unmappedPath := "unmapped." + unmapped.Key
+		if _, ok := ocsf.Lookup(classUID, unmappedPath); !ok {
+			return fail(path+".key", fmt.Sprintf("invalid key %q", unmapped.Key))
 		}
-		if _, duplicate := setPaths[additionalPath]; duplicate {
-			return fail(path+".key", fmt.Sprintf("%s is set more than once", additionalPath))
+		if _, duplicate := setPaths[unmappedPath]; duplicate {
+			return fail(path+".key", fmt.Sprintf("%s is set more than once", unmappedPath))
 		}
-		setPaths[additionalPath] = struct{}{}
-		if err := validateSources(additional.From); err != nil {
+		setPaths[unmappedPath] = struct{}{}
+		if err := validateSources(unmapped.From); err != nil {
 			return fail(path+".from", err.Error())
 		}
-		for _, transform := range additional.Transforms {
+		for _, transform := range unmapped.Transforms {
 			if _, ok := transforms[transform]; !ok {
 				return fail(path+".transforms", fmt.Sprintf("unknown transform %q", transform))
 			}
 		}
 	}
 
-	var scratch udm.Event
+	var scratch ocsf.Event
 	for _, key := range sortedKeys(mapping.Constants) {
-		field, _ := udm.Lookup(key)
+		field, _ := ocsf.Lookup(classUID, key)
 		if err := field.Set(&scratch, mapping.Constants[key]); err != nil {
 			return fail("constants."+key, err.Error())
 		}
 	}
 	for index, fieldMapping := range mapping.Fields {
-		field, _ := udm.Lookup(fieldMapping.To)
+		field, _ := ocsf.Lookup(classUID, fieldMapping.To)
 		path := fmt.Sprintf("fields[%d]", index)
 		for _, key := range sortedKeys(fieldMapping.Values) {
 			if err := field.Set(&scratch, fieldMapping.Values[key]); err != nil {
@@ -303,13 +313,23 @@ func validateMapping(mapping Mapping) error {
 		}
 	}
 
-	if _, ok := setPaths["metadata.event_type"]; !ok {
-		return fail("metadata.event_type", "must be set by a constant or a field")
-	}
-	if _, ok := setPaths["metadata.event_timestamp"]; !ok {
-		return fail("metadata.event_timestamp", "must be set by a constant or a field")
+	if _, ok := setPaths["time"]; !ok {
+		return fail("time", "must be set by a constant or a field")
 	}
 	return nil
+}
+
+func parseClassUID(raw string) (ocsf.ClassUID, error) {
+	value := strings.TrimSpace(raw)
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("must be a valid class_uid, got %s", strconv.Quote(value))
+	}
+	classUID := ocsf.ClassUID(parsed)
+	if !classUID.Valid() {
+		return 0, fmt.Errorf("must be a valid class_uid, got %s", strconv.Quote(value))
+	}
+	return classUID, nil
 }
 
 func validateSources(sources []string) error {

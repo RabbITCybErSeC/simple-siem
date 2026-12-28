@@ -17,7 +17,7 @@ owner: secops
 severity: HIGH
 inputs:
   - dataset: auth_events
-    eventTypes: [USER_LOGIN]
+    typeUids: [300201]
 window:
   size: 15m
   every: 5m
@@ -30,10 +30,10 @@ alerting:
   mode: MERGE
   identitySchemaVersion: 1
   identityFields:
-    - path: target.user.userid
+    - path: user.name
       required: true
-    - path: target.hostname
-      fallback: target.ip
+    - path: dst_endpoint.hostname
+      fallback: dst_endpoint.ip
   coalesceWindow: 2h
   maxAlertSpan: 24h
 `
@@ -74,7 +74,7 @@ func configFilesWriting(datasetNames ...string) config.Files {
 	retention := config.Duration(72 * time.Hour)
 	outputs := make(map[string]config.Output, len(datasetNames))
 	for _, name := range datasetNames {
-		outputs[name] = config.Output{From: "udm." + name, Retention: &retention}
+		outputs[name] = config.Output{From: "ocsf." + name, Retention: &retention}
 	}
 	return config.Files{Pipelines: []config.Pipeline{{ID: "auth-events", Outputs: outputs}}}
 }
@@ -83,14 +83,14 @@ func configFilesWithRetention(datasetName string, retention time.Duration) confi
 	value := config.Duration(retention)
 	return config.Files{Pipelines: []config.Pipeline{{
 		ID:      "auth-events",
-		Outputs: map[string]config.Output{datasetName: {From: "udm." + datasetName, Retention: &value}},
+		Outputs: map[string]config.Output{datasetName: {From: "ocsf." + datasetName, Retention: &value}},
 	}}}
 }
 
 func TestValidateRegistrations(t *testing.T) {
 	twoInputs := [2]string{
-		"inputs:\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n",
-		"inputs:\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n  - dataset: edr_events\n    eventTypes: [USER_LOGIN]\n",
+		"inputs:\n  - dataset: auth_events\n    typeUids: [300201]\n",
+		"inputs:\n  - dataset: auth_events\n    typeUids: [300201]\n  - dataset: edr_events\n    typeUids: [300201]\n",
 	}
 
 	tests := []struct {
@@ -143,34 +143,42 @@ func TestValidateRegistrations(t *testing.T) {
 		{
 			name: "unknown identity path",
 			registrations: []Registration{registrationFor(t,
-				[2]string{"path: target.user.userid", "path: target.user.email"},
+				[2]string{"path: user.name", "path: target.user.email"},
 			)},
 			files:      configFilesWriting("auth_events"),
-			wantErrors: []string{"brute-force-then-success", "target.user.email", "UDM catalog"},
+			wantErrors: []string{"brute-force-then-success", "target.user.email", "OCSF catalog"},
 		},
 		{
 			name: "unknown identity fallback",
 			registrations: []Registration{registrationFor(t,
-				[2]string{"fallback: target.ip", "fallback: target.domain"},
+				[2]string{"fallback: dst_endpoint.ip", "fallback: target.domain"},
 			)},
 			files:      configFilesWriting("auth_events"),
-			wantErrors: []string{"brute-force-then-success", "target.domain", "UDM catalog"},
+			wantErrors: []string{"brute-force-then-success", "target.domain", "OCSF catalog"},
 		},
 		{
-			name: "invalid input event type",
+			name: "invalid input type uid",
 			registrations: []Registration{registrationFor(t,
-				[2]string{"eventTypes: [USER_LOGIN]", "eventTypes: [USER_LOGON]"},
+				[2]string{"typeUids: [300201]", "typeUids: [300999]"},
 			)},
 			files:      configFilesWriting("auth_events"),
-			wantErrors: []string{"brute-force-then-success", "inputs[0].eventTypes[0]", "USER_LOGON"},
+			wantErrors: []string{"brute-force-then-success", "inputs[0].typeUids[0]", "300999"},
 		},
 		{
 			name: "catalog errors stay hard for an inactive detection",
 			registrations: []Registration{registrationFor(t,
-				[2]string{"eventTypes: [USER_LOGIN]", "eventTypes: [USER_LOGON]"},
+				[2]string{"typeUids: [300201]", "typeUids: [300999]"},
 			)},
 			files:      config.Files{},
-			wantErrors: []string{"brute-force-then-success", "USER_LOGON"},
+			wantErrors: []string{"brute-force-then-success", "300999"},
+		},
+		{
+			name: "legacy identity path is rejected",
+			registrations: []Registration{registrationFor(t,
+				[2]string{"path: user.name", "path: target.user.userid"},
+			)},
+			files:      configFilesWriting("auth_events"),
+			wantErrors: []string{"brute-force-then-success", "target.user.userid", "OCSF catalog"},
 		},
 		{
 			name: "nil logic",
@@ -203,21 +211,18 @@ func TestValidateRegistrations(t *testing.T) {
 			registrations: []Registration{
 				registrationFor(t),
 				registrationFor(t,
-					[2]string{"path: target.user.userid", "path: target.user.email"},
+					[2]string{"path: user.name", "path: target.user.email"},
 				),
 				registrationFor(t, [2]string{
 					"id: brute-force-then-success",
 					"id: suspicious-login",
 				}, [2]string{
-					"eventTypes: [USER_LOGIN]",
-					"eventTypes: [USER_LOGON]",
-				}, [2]string{
-					"path: target.user.userid",
+					"path: user.name",
 					"path: target.user.email",
 				}),
 			},
 			files:      configFilesWriting("auth_events"),
-			wantErrors: []string{"duplicate detection id", "target.user.email", "USER_LOGON"},
+			wantErrors: []string{"duplicate detection id", "target.user.email"},
 		},
 	}
 
@@ -279,8 +284,8 @@ func TestRegistryConsumers(t *testing.T) {
 		"id: brute-force-then-success",
 		"id: alpha",
 	}, [2]string{
-		"inputs:\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n",
-		"inputs:\n  - dataset: auth_events\n    eventTypes: [USER_LOGIN]\n  - dataset: edr_events\n    eventTypes: [USER_LOGIN]\n",
+		"inputs:\n  - dataset: auth_events\n    typeUids: [300201]\n",
+		"inputs:\n  - dataset: auth_events\n    typeUids: [300201]\n  - dataset: edr_events\n    typeUids: [300201]\n",
 	})
 	inactive := registrationFor(t, [2]string{
 		"id: brute-force-then-success",

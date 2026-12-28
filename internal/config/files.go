@@ -990,9 +990,9 @@ func validatePipelineProcessors(pipeline *Pipeline, resolvedDirectory string, st
 			processor.Mappings[mappingIndex] = cleaned
 		}
 
-		dataset, isUDM := strings.CutPrefix(processor.Output, "udm.")
-		if !isUDM || !datasetPattern.MatchString(dataset) {
-			problems = append(problems, fileError(pipeline.File, prefix+"output", `must be "udm.<dataset name>"`))
+		dataset, isOCSF := strings.CutPrefix(processor.Output, "ocsf.")
+		if !isOCSF || !datasetPattern.MatchString(dataset) {
+			problems = append(problems, fileError(pipeline.File, prefix+"output", `must be "ocsf.<dataset name>"`))
 		}
 		processorOutputs[processor.Output] = true
 	}
@@ -1016,8 +1016,8 @@ func validatePipelineOutputs(pipeline *Pipeline, system System, processorOutputs
 			problems = append(problems, fileError(pipeline.File, path, "invalid dataset name"))
 			continue
 		}
-		if output.From != "udm."+name {
-			problems = append(problems, fileError(pipeline.File, path+".from", fmt.Sprintf("must be %q", "udm."+name)))
+		if output.From != "ocsf."+name {
+			problems = append(problems, fileError(pipeline.File, path+".from", fmt.Sprintf("must be %q", "ocsf."+name)))
 		} else if !processorOutputs[output.From] {
 			problems = append(problems, fileError(pipeline.File, path+".from",
 				fmt.Sprintf("%q is not produced by a processor", output.From)))

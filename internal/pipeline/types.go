@@ -1,5 +1,5 @@
 // Package pipeline runs one configured pipeline window by window: it fetches
-// source records, converts them to UDM, and writes batches into a dataset,
+// source records, converts them to OCSF, and writes batches into a dataset,
 // leaving one run record behind.
 package pipeline
 

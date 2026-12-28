@@ -11,7 +11,7 @@ initialStatus: SHADOW
 
 inputs:
   - dataset: auth_events
-    eventTypes: [USER_LOGIN]
+    typeUids: [300201]
     onStalledInput: wait
 
 window:
@@ -28,9 +28,9 @@ alerting:
   mode: MERGE
   identitySchemaVersion: 1
   identityFields:
-    - path: target.user.userid
+    - path: user.name
       required: true
-    - path: target.hostname
-      fallback: target.ip
+    - path: dst_endpoint.hostname
+      fallback: dst_endpoint.ip
   coalesceWindow: 2h
   maxAlertSpan: 24h

@@ -234,6 +234,106 @@ func TestMigration16AddsAlertOccurrenceDetectionRunIndex(t *testing.T) {
 	}
 }
 
+// TestMigration17DatasetEventsOCSF pins migration 00017: Up truncates the
+// ephemeral cache and replaces the legacy columns with OCSF columns, and Down
+// restores the previous shape.
+func TestMigration17DatasetEventsOCSF(t *testing.T) {
+	db := databasetest.New(t)
+	provider, err := database.MigrationProviderForTest(context.Background(), db)
+	if err != nil {
+		t.Fatalf("MigrationProviderForTest: %v", err)
+	}
+	columnTypes := func() map[string]string {
+		t.Helper()
+		var rows []struct {
+			Name string
+			Type string
+		}
+		if err := db.Raw(`
+			SELECT column_name AS name, data_type AS type
+			FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = 'dataset_events'`).Scan(&rows).Error; err != nil {
+			t.Fatalf("read dataset_events columns: %v", err)
+		}
+		columns := make(map[string]string, len(rows))
+		for _, row := range rows {
+			columns[row.Name] = row.Type
+		}
+		return columns
+	}
+
+	checkOCSFColumns := func() {
+		t.Helper()
+		columns := columnTypes()
+		want := map[string]string{
+			"class_uid": "integer", "activity_id": "integer", "type_uid": "integer",
+			"user_name": "text", "dst_host": "text", "src_ip": "text",
+		}
+		for name, wantType := range want {
+			if got := columns[name]; got != wantType {
+				t.Errorf("column %s type = %q, want %q", name, got, wantType)
+			}
+		}
+		if _, present := columns["event_type"]; present {
+			t.Error("column event_type is still present")
+		}
+	}
+	checkOldColumns := func() {
+		t.Helper()
+		columns := columnTypes()
+		want := map[string]string{
+			"event_type": "text", "target_user": "text", "target_host": "text", "principal_ip": "text",
+		}
+		for name, wantType := range want {
+			if got := columns[name]; got != wantType {
+				t.Errorf("column %s type = %q, want %q", name, got, wantType)
+			}
+		}
+		for _, name := range []string{"class_uid", "activity_id", "type_uid", "user_name", "dst_host", "src_ip"} {
+			if _, present := columns[name]; present {
+				t.Errorf("column %s is still present after down", name)
+			}
+		}
+	}
+
+	checkOCSFColumns()
+	if _, err := provider.DownTo(context.Background(), 16); err != nil {
+		t.Fatalf("DownTo 16: %v", err)
+	}
+	checkOldColumns()
+
+	if err := db.Exec(`
+		INSERT INTO datasets (name, pipeline_id, retention, allowed_lateness)
+		VALUES ('legacy_events', 'legacy', interval '30 days', interval '5 minutes')`).Error; err != nil {
+		t.Fatalf("insert legacy dataset: %v", err)
+	}
+	if err := db.Exec(`
+		CREATE TABLE legacy_events_partition PARTITION OF dataset_events
+		FOR VALUES IN ('legacy_events')`).Error; err != nil {
+		t.Fatalf("create legacy partition: %v", err)
+	}
+	if err := db.Exec(`
+		INSERT INTO dataset_events
+			(dataset, event_time, source_key_hash, fetcher_instance_id, source_index,
+			 document_id, event_type, event, pipeline_run_id)
+		VALUES ('legacy_events', now(), decode('00', 'hex'), 'fetcher', 'idx', 'doc-1',
+		        'USER_LOGIN', '{}'::jsonb, 'run-1')`).Error; err != nil {
+		t.Fatalf("insert legacy event: %v", err)
+	}
+
+	if _, err := provider.UpTo(context.Background(), 17); err != nil {
+		t.Fatalf("UpTo 17: %v", err)
+	}
+	checkOCSFColumns()
+	var rows int64
+	if err := db.Raw("SELECT count(*) FROM dataset_events").Scan(&rows).Error; err != nil {
+		t.Fatalf("count dataset_events: %v", err)
+	}
+	if rows != 0 {
+		t.Errorf("dataset_events holds %d rows after migration 00017, want truncated", rows)
+	}
+}
+
 func TestDatabaseNameResolvesTheLibpqSetting(t *testing.T) {
 	tests := []struct {
 		name    string

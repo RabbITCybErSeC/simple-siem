@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/jackc/pgx/v5/pgtype"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -150,8 +151,8 @@ func (store *PostgresStore) WriteBatch(ctx context.Context, transaction *gorm.DB
 				{Name: "dataset"}, {Name: "event_time"}, {Name: "source_key_hash"},
 			},
 			DoUpdates: clause.AssignmentColumns([]string{
-				"event", "event_type", "target_user", "target_host",
-				"principal_ip", "pipeline_run_id", "written_at",
+				"event", "class_uid", "activity_id", "type_uid", "user_name",
+				"dst_host", "src_ip", "pipeline_run_id", "written_at",
 			}),
 		}).CreateInBatches(&rows, 1000).Error
 		if err != nil {
@@ -275,17 +276,31 @@ func eventRowFromRecord(datasetName string, record Record, writtenAt time.Time) 
 		FetcherInstanceID: record.Key.FetcherInstanceID,
 		SourceIndex:       record.Key.Index,
 		DocumentID:        record.Key.DocumentID,
-		EventType:         string(record.Event.Metadata.EventType),
-		TargetUser:        OptionalText(record.Event.Target.User.UserID),
-		TargetHost:        OptionalText(record.Event.Target.Hostname),
+		ClassUID:          int(record.Event.ClassUID()),
+		ActivityID:        eventActivityID(record.Event),
+		TypeUID:           int(record.Event.TypeUID()),
 		Event:             record.Event,
 		PipelineRunID:     record.RunID,
 		WrittenAt:         writtenAt,
 	}
-	if len(record.Event.Principal.IP) > 0 {
-		row.PrincipalIP = OptionalText(record.Event.Principal.IP[0])
+	if auth, ok := record.Event.AsAuthentication(); ok {
+		row.UserName = OptionalText(auth.User.Name)
+		row.DstHost = OptionalText(auth.DstEndpoint.Hostname)
+		row.SrcIP = OptionalText(auth.SrcEndpoint.IP)
+	} else if base, ok := record.Event.AsBaseEvent(); ok {
+		row.UserName = OptionalText(base.Actor.User.Name)
 	}
 	return row
+}
+
+func eventActivityID(event ocsf.Event) int {
+	if auth, ok := event.AsAuthentication(); ok {
+		return int(auth.ActivityID)
+	}
+	if base, ok := event.AsBaseEvent(); ok {
+		return int(base.ActivityID)
+	}
+	return 0
 }
 
 func quarantineRowFromRecord(datasetName, runID string, record QuarantinedRecord) quarantineRow {
@@ -501,9 +516,9 @@ func (store *PostgresStore) ReadWindow(ctx context.Context, datasetName string, 
 			return
 		}
 
-		eventTypes := make([]string, len(filter.EventTypes))
-		for index, eventType := range filter.EventTypes {
-			eventTypes[index] = string(eventType)
+		typeUIDs := make([]int, len(filter.TypeUIDs))
+		for index, typeUID := range filter.TypeUIDs {
+			typeUIDs[index] = int(typeUID)
 		}
 
 		var cursorTime time.Time
@@ -516,8 +531,8 @@ func (store *PostgresStore) ReadWindow(ctx context.Context, datasetName string, 
 			}
 			query := database.Model(&eventRow{}).
 				Where("dataset = ? AND event_time >= ? AND event_time < ?", datasetName, start, end)
-			if len(eventTypes) > 0 {
-				query = query.Where("event_type IN ?", eventTypes)
+			if len(typeUIDs) > 0 {
+				query = query.Where("type_uid IN ?", typeUIDs)
 			}
 			if !firstPage {
 				query = query.Where("(event_time, source_key_hash) > (?, ?)", cursorTime, cursorHash)

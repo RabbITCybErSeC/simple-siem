@@ -17,7 +17,7 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 )
 
 const (
@@ -32,7 +32,7 @@ const (
 var ErrFixtureInvalid = errors.New("invalid fixture")
 
 // LoadFixture decodes and validates one fixture file. Every event must pass
-// UDM validation; a fixture with an invalid event is a broken test, not a test
+// OCSF validation; a fixture with an invalid event is a broken test, not a test
 // failure to compare.
 func LoadFixture(path string) (Fixture, error) {
 	data, err := os.ReadFile(path)
@@ -72,7 +72,7 @@ func ParseFixture(data []byte) (Fixture, error) {
 		fileRecords := file.Datasets[datasetName]
 		records := make([]dataset.Record, len(fileRecords))
 		for index, fileRecord := range fileRecords {
-			problems := udm.Validate(fileRecord.Event)
+			problems := ocsf.Validate(fileRecord.Event)
 			if len(problems) > 0 {
 				messages := make([]string, len(problems))
 				for problemIndex, problem := range problems {
@@ -83,7 +83,7 @@ func ParseFixture(data []byte) (Fixture, error) {
 			}
 			records[index] = dataset.Record{
 				Key:       fileRecord.SourceKey,
-				EventTime: fileRecord.Event.Metadata.EventTimestamp,
+				EventTime: fileRecord.Event.EventTime(),
 				Event:     fileRecord.Event,
 			}
 		}

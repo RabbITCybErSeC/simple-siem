@@ -16,60 +16,111 @@ import (
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
+	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
 	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
-	"github.com/RabbITCybErSeC/simple-siem/internal/udm"
 	"gorm.io/gorm"
 )
 
-func TestRedact(t *testing.T) {
-	event := udm.Event{
-		Principal: udm.Noun{Hostname: "web01"},
-		Network:   udm.Network{SessionID: "sess-abc"},
-		Additional: map[string]string{
-			"session_token":         "abc",
-			"apiKey":                "key",
-			"api-key":               "hyphen",
-			"private-key":           "pem",
-			"X-Api-Key":             "mixed",
-			"headers.authorization": "Bearer abc",
-			"password":              "pw",
-			"user":                  "alice",
-			"host":                  "web01",
-			"hostname":              "web01.example",
-		},
+func testEventSubject(eventTime time.Time, hostname, sessionID string, unmapped map[string]any) ocsf.Event {
+	event := ocsf.NewAuthentication(eventTime, ocsf.ActivityLogon)
+	auth, _ := event.AsAuthentication()
+	auth.User.Name = "alice"
+	auth.DstEndpoint.Hostname = hostname
+	auth.StatusID = ocsf.StatusFailure
+	if sessionID != "" {
+		auth.Actor.Session.UID = sessionID
+		auth.Session.UID = sessionID
 	}
-	original := maps.Clone(event.Additional)
+	auth.Unmapped = unmapped
+	return event
+}
+
+func TestRedact(t *testing.T) {
+	event := testEventSubject(time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC), "web01", "sess-abc", map[string]any{
+		"session_token":         "abc",
+		"apiKey":                "key",
+		"api-key":               "hyphen",
+		"private-key":           "pem",
+		"X-Api-Key":             "mixed",
+		"headers.authorization": "Bearer abc",
+		"password":              "pw",
+		"user":                  "alice",
+		"host":                  "web01",
+		"hostname":              "web01.example",
+	})
+	auth, _ := event.AsAuthentication()
+	original := maps.Clone(auth.Unmapped)
 
 	redacted := Redact(event)
+	redactedAuth, ok := redacted.AsAuthentication()
+	if !ok {
+		t.Fatal("Redact returned a non-Authentication event")
+	}
 
 	for _, key := range []string{
 		"session_token", "apiKey", "api-key", "private-key", "X-Api-Key",
 		"headers.authorization", "password",
 	} {
-		if got := redacted.Additional[key]; got != redactedValue {
-			t.Errorf("additional[%q] = %q, want %q", key, got, redactedValue)
+		if got := redactedAuth.Unmapped[key]; got != redactedValue {
+			t.Errorf("unmapped[%q] = %v, want %q", key, got, redactedValue)
 		}
 	}
 	for _, key := range []string{"user", "host", "hostname"} {
-		if got := redacted.Additional[key]; got != event.Additional[key] {
-			t.Errorf("additional[%q] = %q, want %q kept", key, got, event.Additional[key])
+		if got := redactedAuth.Unmapped[key]; got != auth.Unmapped[key] {
+			t.Errorf("unmapped[%q] = %v, want %v kept", key, got, auth.Unmapped[key])
 		}
 	}
-	if redacted.Principal.Hostname != "web01" {
-		t.Errorf("principal hostname = %q, want web01", redacted.Principal.Hostname)
+	if redactedAuth.DstEndpoint.Hostname != "web01" {
+		t.Errorf("dst endpoint hostname = %q, want web01", redactedAuth.DstEndpoint.Hostname)
 	}
-	if redacted.Network.SessionID != redactedValue {
-		t.Errorf("network session id = %q, want %q", redacted.Network.SessionID, redactedValue)
+	if redactedAuth.Actor.Session.UID != redactedValue || redactedAuth.Session.UID != redactedValue {
+		t.Errorf("session ids = %q/%q, want both %q",
+			redactedAuth.Actor.Session.UID, redactedAuth.Session.UID, redactedValue)
 	}
-	if event.Network.SessionID != "sess-abc" {
-		t.Errorf("Redact changed the input session id to %q", event.Network.SessionID)
+	if auth.Actor.Session.UID != "sess-abc" || auth.Session.UID != "sess-abc" {
+		t.Errorf("Redact changed the input session ids to %q/%q", auth.Actor.Session.UID, auth.Session.UID)
 	}
-	if !maps.Equal(event.Additional, original) {
-		t.Error("Redact changed the input event's additional map")
+	if !maps.Equal(auth.Unmapped, original) {
+		t.Error("Redact changed the input event's unmapped map")
 	}
-	redacted.Additional["user"] = "bob"
-	if event.Additional["user"] != "alice" {
+	redactedAuth.Unmapped["user"] = "bob"
+	if auth.Unmapped["user"] != "alice" {
 		t.Error("Redact returned the input map, want a copy")
+	}
+}
+
+func TestRedactOCSFJSON(t *testing.T) {
+	event := testEventSubject(time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC), "bastion-01", "sess-abc", map[string]any{
+		"api_key": "secret123",
+		"host":    "web01",
+	})
+	encoded, err := json.Marshal(event)
+	if err != nil {
+		t.Fatalf("marshal event: %v", err)
+	}
+	redactedBytes, err := RedactOCSFJSON(encoded)
+	if err != nil {
+		t.Fatalf("RedactOCSFJSON: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(redactedBytes, &decoded); err != nil {
+		t.Fatalf("decode redacted JSON: %v; raw = %s", err, redactedBytes)
+	}
+	unmapped, ok := decoded["unmapped"].(map[string]any)
+	if !ok {
+		t.Fatalf("unmapped = %#v, want an object", decoded["unmapped"])
+	}
+	if unmapped["api_key"] != redactedValue {
+		t.Errorf("unmapped.api_key = %v, want %q", unmapped["api_key"], redactedValue)
+	}
+	if unmapped["host"] != "web01" {
+		t.Errorf("unmapped.host = %v, want web01", unmapped["host"])
+	}
+	if strings.Contains(string(redactedBytes), "secret123") || strings.Contains(string(redactedBytes), "sess-abc") {
+		t.Errorf("redacted JSON still contains a secret: %s", redactedBytes)
+	}
+	if decoded["dst_endpoint"].(map[string]any)["hostname"] != "bastion-01" {
+		t.Errorf("dst_endpoint.hostname changed: %s", redactedBytes)
 	}
 }
 
@@ -386,16 +437,12 @@ func TestGetAlert(t *testing.T) {
 	reader := &Reader{Database: db}
 	userName := "alice"
 	sessionToken := "s3cr3t"
-	subject := udm.Event{
-		Principal: udm.Noun{Hostname: "web01"},
-		Network:   udm.Network{SessionID: "sess-abc"},
-		Additional: map[string]string{
-			"api-key":               "key",
-			"X-Api-Key":             "mixed",
-			"headers.authorization": "Bearer abc",
-			"user":                  "alice",
-		},
-	}
+	subject := testEventSubject(testEventTime, "web01", "sess-abc", map[string]any{
+		"api-key":               "key",
+		"X-Api-Key":             "mixed",
+		"headers.authorization": "Bearer abc",
+		"user":                  "alice",
+	})
 	alertID := insertReadAlert(t, db, readAlertFixture{
 		DetectionID:  "detection-a",
 		Summary:      "Detailed alert",
@@ -468,20 +515,24 @@ func TestGetAlert(t *testing.T) {
 		if !reflect.DeepEqual(detail.Identity, wantIdentity) {
 			t.Errorf("identity = %v, want %v", detail.Identity, wantIdentity)
 		}
-		if detail.Subject.Principal.Hostname != "web01" {
-			t.Errorf("subject hostname = %q, want web01", detail.Subject.Principal.Hostname)
+		detailAuth, ok := detail.Subject.AsAuthentication()
+		if !ok {
+			t.Fatal("subject is not an OCSF Authentication event")
 		}
-		if detail.Subject.Network.SessionID != redactedValue {
-			t.Errorf("subject network session id = %q, want %q",
-				detail.Subject.Network.SessionID, redactedValue)
+		if detailAuth.DstEndpoint.Hostname != "web01" {
+			t.Errorf("subject hostname = %q, want web01", detailAuth.DstEndpoint.Hostname)
+		}
+		if detailAuth.Actor.Session.UID != redactedValue || detailAuth.Session.UID != redactedValue {
+			t.Errorf("subject session ids = %q/%q, want both %q",
+				detailAuth.Actor.Session.UID, detailAuth.Session.UID, redactedValue)
 		}
 		for _, key := range []string{"api-key", "X-Api-Key", "headers.authorization"} {
-			if got := detail.Subject.Additional[key]; got != redactedValue {
-				t.Errorf("subject additional[%q] = %q, want %q", key, got, redactedValue)
+			if got := detailAuth.Unmapped[key]; got != redactedValue {
+				t.Errorf("subject unmapped[%q] = %v, want %q", key, got, redactedValue)
 			}
 		}
-		if detail.Subject.Additional["user"] != "alice" {
-			t.Errorf("subject additional[user] = %q, want alice", detail.Subject.Additional["user"])
+		if detailAuth.Unmapped["user"] != "alice" {
+			t.Errorf("subject unmapped[user] = %v, want alice", detailAuth.Unmapped["user"])
 		}
 		if detail.Details["apiKey"] != redactedValue || detail.Details["host"] != "web01" {
 			t.Errorf("details = %v, want apiKey redacted and host kept", detail.Details)
@@ -500,8 +551,12 @@ func TestGetAlert(t *testing.T) {
 		}
 
 		stored := loadAlert(t, db, alertID)
-		if stored.Subject.Additional["api-key"] != "key" {
-			t.Errorf("stored subject api-key = %q, want the secret unchanged", stored.Subject.Additional["api-key"])
+		storedAuth, ok := stored.Subject.AsAuthentication()
+		if !ok {
+			t.Fatal("stored subject is not an OCSF Authentication event")
+		}
+		if storedAuth.Unmapped["api-key"] != "key" {
+			t.Errorf("stored subject api-key = %v, want the secret unchanged", storedAuth.Unmapped["api-key"])
 		}
 		if stored.Details["apiKey"] != "key" {
 			t.Errorf("stored details apiKey = %q, want the secret unchanged", stored.Details["apiKey"])
@@ -641,24 +696,19 @@ func TestAlertEvidence(t *testing.T) {
 	cachedTime := testEventTime.Add(time.Hour)
 	insertReadEvidence(t, db, alertID, missingKey, testEventTime, testEventTime.Add(time.Minute))
 	insertReadEvidence(t, db, alertID, cachedKey, cachedTime, cachedTime.Add(time.Minute))
-	cachedUDM := udm.Event{
-		Metadata:  udm.Metadata{EventTimestamp: cachedTime, EventType: udm.EventTypeUserLogin},
-		Principal: udm.Noun{Hostname: "web01"},
-		Network:   udm.Network{SessionID: "sess-abc"},
-		Additional: map[string]string{
-			"api-key":               "key",
-			"X-Api-Key":             "mixed",
-			"headers.authorization": "Bearer abc",
-			"user":                  "alice",
-		},
-	}
+	cachedEvent := testEventSubject(cachedTime, "web01", "sess-abc", map[string]any{
+		"api-key":               "key",
+		"X-Api-Key":             "mixed",
+		"headers.authorization": "Bearer abc",
+		"user":                  "alice",
+	})
 	store := dataset.NewPostgresStore(db)
 	storeContext := context.Background()
 	if err := db.Transaction(func(transaction *gorm.DB) error {
 		return store.RegisterDataset(storeContext, transaction, dataset.Dataset{
 			Name:            "auth",
 			PipelineID:      "read-pipeline",
-			Retention:       30 * 24 * time.Hour,
+			Retention:       365 * 24 * time.Hour,
 			AllowedLateness: 0,
 		})
 	}); err != nil {
@@ -670,7 +720,7 @@ func TestAlertEvidence(t *testing.T) {
 			Records: []dataset.Record{{
 				Key:       cachedKey,
 				EventTime: cachedTime,
-				Event:     cachedUDM,
+				Event:     cachedEvent,
 				RunID:     "read-run",
 			}},
 			FetchWatermark: cachedTime,
@@ -697,8 +747,8 @@ func TestAlertEvidence(t *testing.T) {
 	if !expired.EventTime.Equal(testEventTime) || expired.EventTime.Location() != time.UTC {
 		t.Errorf("expired event time = %v, want %v in UTC", expired.EventTime, testEventTime)
 	}
-	if expired.Dataset != nil || expired.UDM != nil {
-		t.Errorf("expired dataset/udm = %v/%v, want both nil", expired.Dataset, expired.UDM)
+	if expired.Dataset != nil || expired.OCSF != nil {
+		t.Errorf("expired dataset/ocsf = %v/%v, want both nil", expired.Dataset, expired.OCSF)
 	}
 
 	cached := page.Items[1]
@@ -708,28 +758,32 @@ func TestAlertEvidence(t *testing.T) {
 	if cached.Dataset == nil || *cached.Dataset != "auth" {
 		t.Errorf("cached dataset = %v, want auth", cached.Dataset)
 	}
-	if cached.UDM == nil {
-		t.Fatal("cached udm = nil, want the dataset event")
+	if cached.OCSF == nil {
+		t.Fatal("cached ocsf = nil, want the dataset event")
 	}
-	if cached.UDM.Principal.Hostname != "web01" {
-		t.Errorf("cached hostname = %q, want web01", cached.UDM.Principal.Hostname)
+	cachedAuth, ok := cached.OCSF.AsAuthentication()
+	if !ok {
+		t.Fatal("cached event is not an OCSF Authentication event")
 	}
-	if cached.UDM.Network.SessionID != redactedValue {
-		t.Errorf("cached network session id = %q, want %q",
-			cached.UDM.Network.SessionID, redactedValue)
+	if cachedAuth.DstEndpoint.Hostname != "web01" {
+		t.Errorf("cached hostname = %q, want web01", cachedAuth.DstEndpoint.Hostname)
+	}
+	if cachedAuth.Actor.Session.UID != redactedValue || cachedAuth.Session.UID != redactedValue {
+		t.Errorf("cached session ids = %q/%q, want both %q",
+			cachedAuth.Actor.Session.UID, cachedAuth.Session.UID, redactedValue)
 	}
 	for _, key := range []string{"api-key", "X-Api-Key", "headers.authorization"} {
-		if got := cached.UDM.Additional[key]; got != redactedValue {
-			t.Errorf("cached additional[%q] = %q, want %q", key, got, redactedValue)
+		if got := cachedAuth.Unmapped[key]; got != redactedValue {
+			t.Errorf("cached unmapped[%q] = %v, want %q", key, got, redactedValue)
 		}
 	}
-	if cached.UDM.Additional["user"] != "alice" {
-		t.Errorf("cached additional[user] = %q, want alice", cached.UDM.Additional["user"])
+	if cachedAuth.Unmapped["user"] != "alice" {
+		t.Errorf("cached unmapped[user] = %v, want alice", cachedAuth.Unmapped["user"])
 	}
 
 	var storedAPIKey string
 	if err := db.Raw(`
-		SELECT event->'additional'->>'api-key' FROM dataset_events
+		SELECT event->'unmapped'->>'api-key' FROM dataset_events
 		WHERE dataset = 'auth' AND event_time = ? AND source_key_hash = ?`,
 		cachedTime, cachedKey.Hash(),
 	).Scan(&storedAPIKey).Error; err != nil {
@@ -788,7 +842,7 @@ type readAlertFixture struct {
 	FirstEventAt    time.Time
 	LastEventAt     time.Time
 	CreatedAt       time.Time
-	Subject         udm.Event
+	Subject         ocsf.Event
 	Details         map[string]string
 	Identity        map[string]*string
 	Coalescing      bool
