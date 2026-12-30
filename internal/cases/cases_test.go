@@ -3113,7 +3113,128 @@ func TestCountsScopeFollowsTab(t *testing.T) {
 	expectValidationError(t, err, "status")
 }
 
-func TestCountsArePerUserWithinCacheWindow(t *testing.T) {
+func TestCountsAfterConcurrentCommit(t *testing.T) {
+	writer, db := newTestService(t, 50)
+	reader := NewService(db, testPublicURL, 50)
+	actor := createUser(t, db, "actor@example.com", "ANALYST")
+	alertID := insertAlert(t, db, "brute-force", "Brute force", alerts.SeverityHigh)
+
+	tx := db.Begin()
+	if tx.Error != nil {
+		t.Fatalf("begin alert transaction: %v", tx.Error)
+	}
+	committed := false
+	t.Cleanup(func() {
+		if !committed {
+			tx.Rollback()
+		}
+	})
+	if _, err := writer.AlertCreated(context.Background(), tx, newAlert(alertID, "brute-force", "Brute force")); err != nil {
+		t.Fatalf("AlertCreated in the pending transaction: %v", err)
+	}
+
+	before, err := reader.Counts(context.Background(), actor, ListFilter{}, "")
+	if err != nil {
+		t.Fatalf("Counts while the creation is pending: %v", err)
+	}
+	if before.Status.Open != 0 || before.Scope.All != 0 {
+		t.Fatalf("pending counts = %+v, want the uncommitted case invisible", before)
+	}
+
+	if err := tx.Commit().Error; err != nil {
+		t.Fatalf("commit alert transaction: %v", err)
+	}
+	committed = true
+
+	after, err := reader.Counts(context.Background(), actor, ListFilter{}, "")
+	if err != nil {
+		t.Fatalf("Counts after commit: %v", err)
+	}
+	if after.Status.Open != 1 || after.Status.All != 1 || after.Scope.All != 1 {
+		t.Errorf("after commit counts = %+v, want 1 open / 1 all", after)
+	}
+}
+
+func TestCountsAfterEvidenceAdded(t *testing.T) {
+	service, db := newTestService(t, 50)
+	actor := createUser(t, db, "actor@example.com", "ANALYST")
+	oldEvent := testNow.Add(-30 * 24 * time.Hour)
+	oldCase := insertCase(t, db, caseFixture{Title: "Old evidence", LastEventAt: oldEvent})
+	alertID := insertAlertRecord(t, db, alertFixture{
+		DetectionID: "brute-force", Summary: "Old evidence",
+		FirstEventAt: oldEvent, LastEventAt: oldEvent,
+	})
+	linkCaseAlert(t, db, oldCase.ID, alertID)
+	filter := ListFilter{
+		From: timePointer(testNow.Add(-24 * time.Hour)), To: timePointer(testNow),
+		TimeField: TimeFieldLastEventAt,
+	}
+
+	before, err := service.Counts(context.Background(), actor, filter, "")
+	if err != nil {
+		t.Fatalf("Counts before evidence: %v", err)
+	}
+	if before.Status.All != 0 || before.Scope.All != 0 {
+		t.Fatalf("before evidence counts = %+v, want the old case outside the range", before)
+	}
+
+	runEvidenceAdded(t, service, db, alertID, testNow.Add(-time.Hour), 1)
+
+	after, err := service.Counts(context.Background(), actor, filter, "")
+	if err != nil {
+		t.Fatalf("Counts after evidence: %v", err)
+	}
+	page, err := service.List(context.Background(), actor, filter)
+	if err != nil {
+		t.Fatalf("List after evidence: %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != oldCase.ID {
+		t.Fatalf("filtered list = %+v, want only the moved case %q", page.Items, oldCase.ID)
+	}
+	if after.Status.All != int64(len(page.Items)) || after.Scope.All != int64(len(page.Items)) {
+		t.Errorf("after evidence counts = %+v, want the %d listed case counted", after, len(page.Items))
+	}
+}
+
+func TestCountsAfterRolledBackCreation(t *testing.T) {
+	writer, db := newTestService(t, 50)
+	reader := NewService(db, testPublicURL, 50)
+	actor := createUser(t, db, "actor@example.com", "ANALYST")
+	alertID := insertAlert(t, db, "brute-force", "Brute force", alerts.SeverityHigh)
+	rollback := errors.New("roll back the case creation")
+
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if _, err := writer.AlertCreated(context.Background(), tx, newAlert(alertID, "brute-force", "Brute force")); err != nil {
+			return err
+		}
+		if _, err := reader.Counts(context.Background(), actor, ListFilter{}, ""); err != nil {
+			return err
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatalf("transaction error = %v, want %v", err, rollback)
+	}
+
+	replicas := []struct {
+		name    string
+		service *Service
+	}{
+		{"writer", writer},
+		{"reader", reader},
+	}
+	for _, replica := range replicas {
+		counts, err := replica.service.Counts(context.Background(), actor, ListFilter{}, "")
+		if err != nil {
+			t.Fatalf("%s Counts after rollback: %v", replica.name, err)
+		}
+		if counts.Status.Open != 0 || counts.Status.All != 0 || counts.Scope.All != 0 {
+			t.Errorf("%s counts after rollback = %+v, want the rolled-back case invisible", replica.name, counts)
+		}
+	}
+}
+
+func TestCountsArePerUser(t *testing.T) {
 	service, db := newTestService(t, 50)
 	alice := createUser(t, db, "alice@example.com", "ANALYST")
 	bob := createUser(t, db, "bob@example.com", "ANALYST")
@@ -3138,7 +3259,7 @@ func TestCountsArePerUserWithinCacheWindow(t *testing.T) {
 	}
 }
 
-func TestCountsCacheExpires(t *testing.T) {
+func TestCountsReflectDirectCommit(t *testing.T) {
 	service, db := newTestService(t, 50)
 	actor := createUser(t, db, "actor@example.com", "ANALYST")
 	insertCase(t, db, caseFixture{Title: "First"})
@@ -3150,27 +3271,18 @@ func TestCountsCacheExpires(t *testing.T) {
 	if first.Scope.All != 1 {
 		t.Fatalf("all = %d, want 1", first.Scope.All)
 	}
+
 	insertCase(t, db, caseFixture{Title: "Second"})
-
-	stale, err := service.Counts(context.Background(), actor, ListFilter{}, "")
-	if err != nil {
-		t.Fatalf("Counts inside the window: %v", err)
-	}
-	if stale.Scope.All != 1 {
-		t.Errorf("cached all = %d, want the stale 1", stale.Scope.All)
-	}
-
-	service.now = func() time.Time { return testNow.Add(countsCacheTTL + time.Second) }
 	fresh, err := service.Counts(context.Background(), actor, ListFilter{}, "")
 	if err != nil {
-		t.Fatalf("Counts after the window: %v", err)
+		t.Fatalf("Counts after the insert: %v", err)
 	}
 	if fresh.Scope.All != 2 {
-		t.Errorf("fresh all = %d, want 2", fresh.Scope.All)
+		t.Errorf("all = %d, want the committed second case counted immediately", fresh.Scope.All)
 	}
 }
 
-func TestCountsCacheInvalidatesOnMutations(t *testing.T) {
+func TestCountsFollowMutations(t *testing.T) {
 	service, db := newTestService(t, 50)
 	analystID := createUser(t, db, "analyst-cache@example.com", "ANALYST")
 	actor := Actor{
@@ -3254,54 +3366,35 @@ func TestCountsCacheInvalidatesOnMutations(t *testing.T) {
 	}
 }
 
-func TestCountsCacheUsesRelativeExpressions(t *testing.T) {
+func TestCountsUseResolvedTimeRange(t *testing.T) {
 	service, db := newTestService(t, 50)
 	actor := createUser(t, db, "actor@example.com", "ANALYST")
-	insertCase(t, db, caseFixture{Title: "First"})
+	insertCase(t, db, caseFixture{Title: "Recent", LastEventAt: testNow.Add(-30 * time.Minute)})
+	insertCase(t, db, caseFixture{Title: "Edge", LastEventAt: testNow.Add(-23 * time.Hour)})
 
-	from := testNow.Add(-24 * time.Hour)
-	filter := ListFilter{
+	firstFrom := testNow.Add(-24 * time.Hour)
+	firstFilter := ListFilter{
 		FromExpression: "now-24h", ToExpression: "now",
-		From: &from, To: timePointer(testNow),
+		From: &firstFrom, To: timePointer(testNow), TimeField: TimeFieldLastEventAt,
 	}
-	first, err := service.Counts(context.Background(), actor, filter, "")
+	first, err := service.Counts(context.Background(), actor, firstFilter, "")
 	if err != nil {
 		t.Fatalf("Counts first call: %v", err)
 	}
-	if first.Scope.All != 1 {
-		t.Fatalf("first all = %d, want 1", first.Scope.All)
+	if first.Scope.All != 2 {
+		t.Fatalf("first all = %d, want 2", first.Scope.All)
 	}
 
-	insertCase(t, db, caseFixture{Title: "Second"})
-	filter.From = timePointer(from.Add(time.Second))
-	filter.To = timePointer(testNow.Add(time.Second))
-	second, err := service.Counts(context.Background(), actor, filter, "")
+	secondFilter := firstFilter
+	secondFrom := firstFrom.Add(2 * time.Hour)
+	secondFilter.From = &secondFrom
+	secondFilter.To = timePointer(testNow.Add(2 * time.Hour))
+	second, err := service.Counts(context.Background(), actor, secondFilter, "")
 	if err != nil {
 		t.Fatalf("Counts second call: %v", err)
 	}
-	if second.Scope.All != first.Scope.All {
-		t.Errorf("second all = %d, want the cached %d for the same expressions",
-			second.Scope.All, first.Scope.All)
-	}
-}
-
-func TestCountsCacheEntryCap(t *testing.T) {
-	service := &Service{
-		now:         func() time.Time { return testNow },
-		countsCache: make(map[string]countsCacheEntry),
-	}
-	for index := 0; index < maxCountsCacheEntries; index++ {
-		service.storeCounts(strconv.Itoa(index), Counts{})
-	}
-	if len(service.countsCache) != maxCountsCacheEntries {
-		t.Fatalf("cache holds %d entries, want %d", len(service.countsCache), maxCountsCacheEntries)
-	}
-	service.storeCounts("overflow", Counts{})
-	if len(service.countsCache) != 1 {
-		t.Errorf("cache holds %d entries after the cap, want it cleared", len(service.countsCache))
-	}
-	if _, ok := service.countsCache["overflow"]; !ok {
-		t.Errorf("the new entry is missing after the cap")
+	if second.Scope.All != 1 {
+		t.Errorf("second all = %d, want 1 for the request's resolved range", second.Scope.All)
 	}
 }
 

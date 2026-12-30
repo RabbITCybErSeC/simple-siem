@@ -34,14 +34,13 @@ const (
 	volumeApplyBudget       = 50 * time.Millisecond
 )
 
-// volumeShape is one case read the console sends, with its p95 budget and the
-// service factory its samples use: counts need a fresh service so the cache is
-// cold, the other shapes share one.
+// volumeShape is one case read the console sends, with its p95 budget. Every
+// sample runs through one service because every read, counts included, queries
+// PostgreSQL without a cache.
 type volumeShape struct {
-	name       string
-	budget     time.Duration
-	call       func(ctx context.Context, service *Service) error
-	newService func() *Service
+	name   string
+	budget time.Duration
+	call   func(ctx context.Context, service *Service) error
 }
 
 // volumeResult is one measured row of the budget table.
@@ -127,11 +126,11 @@ func TestVolumeBudgets(t *testing.T) {
 	}
 
 	service := NewService(volumeDatabase, volumePublicURL, volumeMaxCasesPerHour)
-	shapes := volumeReadShapes(t, ctx, volumeDatabase, service, now, mineActorID)
+	shapes := volumeReadShapes(t, ctx, service, now, mineActorID)
 
 	results := make([]volumeResult, 0, len(shapes)+1)
 	for _, shape := range shapes {
-		shapeP95 := measureShape(t, ctx, shape)
+		shapeP95 := measureShape(t, ctx, service, shape)
 		results = append(results, volumeResult{name: shape.name, p95: shapeP95, budget: shape.budget})
 		explainShape(t, ctx, volumeDatabase, shape)
 	}
@@ -206,7 +205,7 @@ func logCaseIndexSizes(t *testing.T, ctx context.Context, volumeDatabase *gorm.D
 // volumeReadShapes builds every list, counts, and histogram shape the console
 // sends.
 func volumeReadShapes(
-	t *testing.T, ctx context.Context, volumeDatabase *gorm.DB, service *Service,
+	t *testing.T, ctx context.Context, service *Service,
 	now time.Time, actorID string,
 ) []volumeShape {
 	t.Helper()
@@ -219,7 +218,6 @@ func volumeReadShapes(
 				_, err := service.List(ctx, actorID, filter)
 				return err
 			},
-			newService: func() *Service { return service },
 		}
 	}
 	counts := func(name string, filter ListFilter, status string) volumeShape {
@@ -229,9 +227,6 @@ func volumeReadShapes(
 			call: func(ctx context.Context, service *Service) error {
 				_, err := service.Counts(ctx, actorID, filter, status)
 				return err
-			},
-			newService: func() *Service {
-				return NewService(volumeDatabase, volumePublicURL, volumeMaxCasesPerHour)
 			},
 		}
 	}
@@ -243,7 +238,6 @@ func volumeReadShapes(
 				_, err := service.Histogram(ctx, actorID, filter)
 				return err
 			},
-			newService: func() *Service { return service },
 		}
 	}
 	nextCursor := func(filter ListFilter) string {
@@ -359,16 +353,15 @@ func newVolumeFilter(t *testing.T, now time.Time, query volumeQuery) ListFilter 
 
 // measureShape runs five warm-up calls, then fifty timed calls, and returns
 // the nearest-rank p95. Any service error fails the test.
-func measureShape(t *testing.T, ctx context.Context, shape volumeShape) time.Duration {
+func measureShape(t *testing.T, ctx context.Context, service *Service, shape volumeShape) time.Duration {
 	t.Helper()
 	for range volumeWarmupRuns {
-		if err := shape.call(ctx, shape.newService()); err != nil {
+		if err := shape.call(ctx, service); err != nil {
 			t.Fatalf("%s warm-up: %v", shape.name, err)
 		}
 	}
 	durations := make([]time.Duration, 0, volumeTimedRuns)
 	for range volumeTimedRuns {
-		service := shape.newService()
 		start := time.Now()
 		err := shape.call(ctx, service)
 		durations = append(durations, time.Since(start))
