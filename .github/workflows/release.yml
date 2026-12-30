@@ -47,6 +47,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     env:
       VERSION: ${{ github.ref_name }}
     steps:
@@ -68,6 +69,16 @@ jobs:
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
           echo "COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+        with:
+          version: v0.77.0
+
       - name: Log in to GHCR
         shell: bash
         env:
@@ -79,9 +90,8 @@ jobs:
         run: |
           docker buildx create --use
           # A failed check must leave no tag on an unverified image; push by digest only.
-          # shortcut: no SBOM, provenance, or signature yet; add them before the first public release.
           docker buildx build --target runtime --platform linux/amd64,linux/arm64 \
-            --build-arg VERSION --build-arg COMMIT --provenance=false --sbom=false \
+            --build-arg VERSION --build-arg COMMIT --provenance=mode=max --sbom=true \
             --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
             --metadata-file metadata.json .
 
@@ -99,9 +109,76 @@ jobs:
           fi
           echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
 
+      - name: Verify image digest, SBOM and provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          index_file=$(mktemp)
+          trap 'rm -f "$index_file"' EXIT
+          docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" > "$index_file"
+          actual_digest="sha256:$(sha256sum "$index_file" | awk '{print $1}')"
+          if [ "$actual_digest" != "$DIGEST" ]; then
+            echo "manifest digest mismatch: got $actual_digest, expected $DIGEST" >&2
+            exit 1
+          fi
+          for platform in linux/amd64 linux/arm64; do
+            architecture="${platform#linux/}"
+            count=$(jq -r --arg os linux --arg arch "$architecture" \
+              '[.manifests[] | select(.platform.os == $os and .platform.architecture == $arch)] | length' "$index_file")
+            if [ "$count" -ne 1 ]; then
+              echo "expected one $platform manifest, found $count" >&2
+              exit 1
+            fi
+            manifest_digest=$(jq -er --arg os linux --arg arch "$architecture" \
+              '.manifests[] | select(.platform.os == $os and .platform.architecture == $arch) | .digest' "$index_file")
+            attestation_count=$(jq -r --arg digest "$manifest_digest" \
+              '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $digest)] | length' "$index_file")
+            if [ "$attestation_count" -ne 1 ]; then
+              echo "expected one attestation manifest for $platform, found $attestation_count" >&2
+              exit 1
+            fi
+            docker buildx imagetools inspect "$IMAGE@$DIGEST" \
+              --format "{{ json (index .SBOM \"$platform\").SPDX }}" \
+              | jq -e '.spdxVersion != null and (.packages | type == "array" and length > 0)' >/dev/null
+            docker buildx imagetools inspect "$IMAGE@$DIGEST" \
+              --format "{{ json (index .Provenance \"$platform\") }}" \
+              | jq -e '.SLSA.buildDefinition != null and .SLSA.runDetails != null' >/dev/null
+            case "$platform" in
+              linux/amd64) echo "AMD64_DIGEST=$manifest_digest" >> "$GITHUB_ENV" ;;
+              linux/arm64) echo "ARM64_DIGEST=$manifest_digest" >> "$GITHUB_ENV" ;;
+            esac
+          done
+
+      - name: Scan both platform images
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Unfixed findings have no release fix; fixed HIGH/CRITICAL findings block promotion.
+          for platform_digest in "$AMD64_DIGEST" "$ARM64_DIGEST"; do
+            trivy image --image-src remote --scanners vuln \
+              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress \
+              "$IMAGE@$platform_digest"
+          done
+
+      - name: Sign the candidate digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$IMAGE@$DIGEST"
+
+      - name: Verify the candidate signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign verify \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$IMAGE@$DIGEST"
+
       - name: Promote the checked digest
         shell: bash
         run: |
+          set -euo pipefail
           release_version="${VERSION#v}"
           release_minor="${release_version%.*}"
           tags=(--tag "$IMAGE:$release_version")

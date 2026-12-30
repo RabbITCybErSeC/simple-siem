@@ -13,6 +13,8 @@ import type { TimelineEvidenceEntry } from "./types";
 
 const AT = "2026-11-09T10:04:02Z";
 const LATER_AT = "2026-11-09T10:06:00Z";
+const THIRD_AT = "2026-11-09T10:08:00Z";
+const FOURTH_AT = "2026-11-09T10:10:00Z";
 const NOW = new Date("2026-11-09T12:00:00Z");
 
 const OCSF: Record<string, unknown> = {
@@ -68,6 +70,10 @@ function rowAt(container: HTMLElement, at: string): HTMLElement {
     throw new Error(`no evidence row with time ${at}`);
   }
   return row;
+}
+
+function summaryCells(container: HTMLElement, at: string): HTMLElement[] {
+  return within(rowAt(container, at)).getAllByRole("cell").slice(1);
 }
 
 function showFieldsButton(row: HTMLElement): HTMLElement {
@@ -190,17 +196,134 @@ describe("EventViewer", () => {
     });
     const { container } = renderViewer([sshLogin, windowsLogon]);
 
-    const sshCells = within(rowAt(container, AT))
-      .getAllByRole("cell")
-      .slice(1)
-      .map((cell) => cell.textContent);
-    expect(sshCells).toEqual(["alice", "bastion-01", "Failure", "203.0.113.9"]);
+    const sshCells = summaryCells(container, AT);
+    expect(within(sshCells[0]).getByText("alice").parentElement).toHaveTextContent(
+      "alice user",
+    );
+    expect(
+      within(sshCells[1]).getByText("bastion-01").parentElement,
+    ).toHaveTextContent("bastion-01 dst");
+    expect(within(sshCells[2]).getByText("Failure").parentElement).toHaveTextContent(
+      "Failure status",
+    );
+    expect(
+      within(sshCells[3]).getByText("203.0.113.9").parentElement,
+    ).toHaveTextContent("203.0.113.9 src");
 
-    const winCells = within(rowAt(container, LATER_AT))
-      .getAllByRole("cell")
-      .slice(1)
-      .map((cell) => cell.textContent);
-    expect(winCells).toEqual(["bob", "dc-01", "Logon", "192.0.2.55"]);
+    const winCells = summaryCells(container, LATER_AT);
+    expect(within(winCells[0]).getByText("bob").parentElement).toHaveTextContent(
+      "bob actor.user",
+    );
+    expect(within(winCells[1]).getByText("dc-01").parentElement).toHaveTextContent(
+      "dc-01 src",
+    );
+    expect(within(winCells[2]).getByText("Logon").parentElement).toHaveTextContent(
+      "Logon activity",
+    );
+    expect(
+      within(winCells[3]).getByText("192.0.2.55").parentElement,
+    ).toHaveTextContent("192.0.2.55 src");
+  });
+
+  it("distinguishes OCSF user from actor.user for primary, fallback, both, and missing", () => {
+    const primary = entryAt("tl_user_primary", AT, { user: { name: "alice" } });
+    const fallback = entryAt("tl_user_actor", LATER_AT, {
+      actor: { user: { name: "bob" } },
+    });
+    const both = entryAt("tl_user_both", THIRD_AT, {
+      user: { name: "alice" },
+      actor: { user: { name: "bob" } },
+    });
+    const missing = entryAt("tl_user_missing", FOURTH_AT, {});
+    const { container } = renderViewer([primary, fallback, both, missing]);
+
+    const primaryCell = summaryCells(container, AT)[0];
+    expect(within(primaryCell).getByText("alice").parentElement).toHaveTextContent(
+      "alice user",
+    );
+    expect(
+      within(primaryCell).queryByText("actor.user"),
+    ).not.toBeInTheDocument();
+
+    const fallbackCell = summaryCells(container, LATER_AT)[0];
+    expect(within(fallbackCell).getByText("bob").parentElement).toHaveTextContent(
+      "bob actor.user",
+    );
+    expect(within(fallbackCell).queryByText("user")).not.toBeInTheDocument();
+
+    const bothCell = summaryCells(container, THIRD_AT)[0];
+    expect(within(bothCell).getByText("alice").parentElement).toHaveTextContent(
+      "alice user",
+    );
+    expect(within(bothCell).getByText("bob").parentElement).toHaveTextContent(
+      "bob actor.user",
+    );
+
+    const missingCell = summaryCells(container, FOURTH_AT)[0];
+    expect(missingCell).toHaveTextContent("—");
+    expect(within(missingCell).queryByText(/user/)).not.toBeInTheDocument();
+  });
+
+  it("distinguishes dst and src hostnames for primary, fallback, both, and missing", () => {
+    const destinationOnly = entryAt("tl_host_dst", AT, {
+      dst_endpoint: { hostname: "web-01" },
+    });
+    const sourceOnly = entryAt("tl_host_src", LATER_AT, {
+      src_endpoint: { hostname: "dc-01" },
+    });
+    const both = entryAt("tl_host_both", THIRD_AT, {
+      dst_endpoint: { hostname: "web-01" },
+      src_endpoint: { hostname: "dc-01" },
+    });
+    const missing = entryAt("tl_host_missing", FOURTH_AT, {
+      dst_endpoint: {},
+    });
+    const { container } = renderViewer([
+      destinationOnly,
+      sourceOnly,
+      both,
+      missing,
+    ]);
+
+    const destinationCell = summaryCells(container, AT)[1];
+    expect(
+      within(destinationCell).getByText("web-01").parentElement,
+    ).toHaveTextContent("web-01 dst");
+    expect(
+      within(destinationCell).queryByText("src"),
+    ).not.toBeInTheDocument();
+
+    const sourceCell = summaryCells(container, LATER_AT)[1];
+    expect(within(sourceCell).getByText("dc-01").parentElement).toHaveTextContent(
+      "dc-01 src",
+    );
+    expect(within(sourceCell).queryByText("dst")).not.toBeInTheDocument();
+
+    const bothCell = summaryCells(container, THIRD_AT)[1];
+    expect(within(bothCell).getByText("web-01").parentElement).toHaveTextContent(
+      "web-01 dst",
+    );
+    expect(within(bothCell).getByText("dc-01").parentElement).toHaveTextContent(
+      "dc-01 src",
+    );
+
+    const missingCell = summaryCells(container, FOURTH_AT)[1];
+    expect(missingCell).toHaveTextContent("—");
+    expect(
+      within(missingCell).queryByText(/dst|src/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("labels a destination IP when Source IP falls back to it", () => {
+    const { container } = renderViewer([
+      entryAt("tl_dst_ip", AT, { dst_endpoint: { ip: "198.51.100.7" } }),
+    ]);
+
+    const cell = summaryCells(container, AT)[3];
+    expect(
+      within(cell).getByText("198.51.100.7").parentElement,
+    ).toHaveTextContent("198.51.100.7 dst");
+    expect(within(cell).queryByText("src")).not.toBeInTheDocument();
   });
 
   it("keeps the time, alert, and source id for an event no longer cached", () => {

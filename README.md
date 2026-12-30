@@ -28,6 +28,9 @@ release will be v0.1.0.
 Nothing else is installed on the host: Go, the linters, and PostgreSQL run in
 containers.
 
+For a standalone Docker Compose install with PostgreSQL, Elasticsearch demo
+data, and optional Traefik, follow [INSTALL.md](INSTALL.md).
+
 ## Quick start
 
 ```bash
@@ -131,6 +134,7 @@ filesystem. Run it behind a reverse proxy that terminates TLS, and set
 
 ## Project
 
+- [INSTALL.md](INSTALL.md): install with Docker Compose and try the demo data.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to propose a change and what a pull
   request must pass.
 - [SECURITY.md](SECURITY.md): how to report a vulnerability privately.

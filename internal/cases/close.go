@@ -47,7 +47,6 @@ func (service *Service) Close(ctx context.Context, actor Actor, caseID string, r
 	if err != nil {
 		return CaseDetail{}, err
 	}
-	service.clearCountsCache()
 	return detail, nil
 }
 
@@ -63,13 +62,6 @@ func (service *Service) BulkClose(ctx context.Context, actor Actor, request Bulk
 	}
 	request.Conclusion = conclusion
 
-	closedAny := false
-	defer func() {
-		if closedAny {
-			service.clearCountsCache()
-		}
-	}()
-
 	results := make([]BulkCloseResult, 0, len(bulkCases))
 	for _, bulkCase := range bulkCases {
 		result := BulkCloseResult{CaseID: bulkCase.ID}
@@ -84,7 +76,6 @@ func (service *Service) BulkClose(ctx context.Context, actor Actor, request Bulk
 		})
 		switch {
 		case closeErr == nil:
-			closedAny = true
 			result.Status = BulkStatusClosed
 			summary, summaryErr := service.bulkCaseSummary(ctx, bulkCase.ID)
 			if summaryErr != nil {

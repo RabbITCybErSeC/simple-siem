@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
@@ -106,12 +105,6 @@ const (
 	// alert-driven outbox event.
 	detectionEngineActorID = "detection-engine"
 
-	// countsCacheTTL is how long a counts response is reused.
-	countsCacheTTL = 15 * time.Second
-
-	// maxCountsCacheEntries bounds the per-process counts cache.
-	maxCountsCacheEntries = 1000
-
 	// maxCursorIDBytes bounds the opaque timeline id a cursor may carry.
 	maxCursorIDBytes = 200
 
@@ -192,9 +185,8 @@ type Actor struct {
 
 // ListFilter is the parsed filter of a case list. From and To are the resolved
 // UTC times; FromExpression and ToExpression are the raw time expressions
-// exactly as sent, empty when absent. The cursor hash and counts cache key
-// cover the expressions, never the resolved instants, so a relative range
-// pages and caches alike on every request.
+// exactly as sent, empty when absent. The cursor hash covers the expressions,
+// never the resolved instants.
 type ListFilter struct {
 	Statuses       []string
 	Scope          string
@@ -489,12 +481,6 @@ type histogramCountRow struct {
 	Count       int64     `gorm:"column:count"`
 }
 
-// countsCacheEntry is one cached counts response and its expiry.
-type countsCacheEntry struct {
-	value     Counts
-	expiresAt time.Time
-}
-
 // Service writes cases inside the caller's transaction and serves the case
 // reads. It implements alerts.CaseHooks.
 type Service struct {
@@ -502,12 +488,6 @@ type Service struct {
 	publicURL       string
 	maxCasesPerHour int
 	now             func() time.Time
-
-	countsLock  sync.Mutex
-	countsCache map[string]countsCacheEntry
-	// shortcut: per-process cache; cold counts p95 was at most 10 ms against
-	// 300 ms (case-volume measurement), so a shared cache or case_counts table
-	// follows only when replicas' counts visibly disagree, or at Phase 7.
 }
 
 // caseRow is one cases row. The database supplies ID, CaseNumber, the
@@ -577,6 +557,5 @@ func NewService(database *gorm.DB, publicURL string, maxCasesPerHour int) *Servi
 		publicURL:       strings.TrimSuffix(publicURL, "/"),
 		maxCasesPerHour: maxCasesPerHour,
 		now:             time.Now,
-		countsCache:     make(map[string]countsCacheEntry),
 	}
 }

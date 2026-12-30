@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database/databasetest"
 	"golang.org/x/crypto/argon2"
 	"gorm.io/gorm"
@@ -29,6 +30,8 @@ import (
 const (
 	testEmail    = "admin@example.com"
 	testPassword = "correct horse battery"
+
+	lockoutAuditEventName = "simple_siem.auth.login_lockout"
 )
 
 type testService struct {
@@ -509,8 +512,12 @@ func TestLoginRateLimitPerEmail(t *testing.T) {
 	if got := countRows(t, test.database, "login_attempts"); got != attemptsBefore {
 		t.Errorf("login attempts = %d after a rate-limited login, want %d", got, attemptsBefore)
 	}
-	if got := countRows(t, test.database, "audit_events"); got != eventsBefore {
-		t.Errorf("audit events = %d after a rate-limited login, want %d", got, eventsBefore)
+	if got := countRows(t, test.database, "audit_events"); got != eventsBefore+1 {
+		t.Errorf("audit events = %d after a rate-limited login, want %d (one first lockout event)",
+			got, eventsBefore+1)
+	}
+	if events := loginLockoutEvents(t, test.database); len(events) != 1 {
+		t.Errorf("login lockout events = %d, want 1", len(events))
 	}
 	logged := test.logs.String()
 	if !strings.Contains(logged, "login rate limited") {
@@ -676,6 +683,487 @@ func TestLoginRateLimitWindowExpires(t *testing.T) {
 	if result.Token == "" {
 		t.Error("Login after the rate-limit window returned no token")
 	}
+}
+
+func TestLoginLockoutAudit(t *testing.T) {
+	t.Run("both windows record one event each and count repeats", func(t *testing.T) {
+		test := newTestService(t)
+		test.createAdmin(t, testEmail)
+		const clientIP = "198.51.100.7"
+		seedEmailFailures(t, test.database, testEmail, 10, time.Now().Add(-time.Minute))
+		for attempt := 0; attempt < addressFailureLimit; attempt++ {
+			insertFailedAttempt(
+				t, test.database,
+				fmt.Sprintf("address-%d@example.com", attempt),
+				clientIP,
+				time.Now().Add(-time.Minute),
+			)
+		}
+		attemptsBefore := countRows(t, test.database, "login_attempts")
+		replica, err := NewService(
+			context.Background(), test.database, test.service.settings, test.service.logger,
+		)
+		if err != nil {
+			t.Fatalf("replica NewService: %v", err)
+		}
+		login := func(service *Service, requestID string) (LoginResult, error) {
+			return loginFrom(service, testEmail, testPassword, clientIP, requestID)
+		}
+
+		firstResult, firstErr := login(test.service, "lockout-first")
+		firstRetryAfter := requireRateLimited(t, firstErr, "first blocked login")
+		if firstResult.Token != "" {
+			t.Errorf("first blocked login returned a token: %+v", firstResult)
+		}
+		assertBlockedAttemptState(t, test.database, attemptsBefore, 0, "blocked login")
+
+		events := loginLockoutEvents(t, test.database)
+		if len(events) != 2 {
+			t.Fatalf("first lockout wrote %d events, want 2", len(events))
+		}
+		emailEvent := loginLockoutEventFor(t, test.database, "EMAIL_HASH", hex.EncodeToString(emailHash(testEmail)))
+		addressEvent := loginLockoutEventFor(t, test.database, "IP", clientIP)
+		assertLoginLockoutEvent(t, emailEvent, "EMAIL_HASH", hex.EncodeToString(emailHash(testEmail)),
+			"lockout-first", clientIP, 1)
+		assertLoginLockoutEvent(t, addressEvent, "IP", clientIP, "lockout-first", clientIP, 1)
+		beforeRepeat := map[string]storedRowVersion{
+			emailEvent.ID:   readRowVersion(t, test.database, emailEvent.ID),
+			addressEvent.ID: readRowVersion(t, test.database, addressEvent.ID),
+		}
+
+		_, secondErr := login(replica, "lockout-second")
+		secondRetryAfter := requireRateLimited(t, secondErr, "second blocked login")
+		if secondRetryAfter > firstRetryAfter {
+			t.Errorf("second Retry-After = %v, want not longer than %v",
+				secondRetryAfter, firstRetryAfter)
+		}
+		assertBlockedAttemptState(t, test.database, attemptsBefore, 0, "repeated blocked login")
+
+		events = loginLockoutEvents(t, test.database)
+		if len(events) != 2 {
+			t.Fatalf("repeated lockout wrote %d events, want 2", len(events))
+		}
+		emailEvent = loginLockoutEventFor(t, test.database, "EMAIL_HASH", hex.EncodeToString(emailHash(testEmail)))
+		addressEvent = loginLockoutEventFor(t, test.database, "IP", clientIP)
+		assertLoginLockoutEvent(t, emailEvent, "EMAIL_HASH", hex.EncodeToString(emailHash(testEmail)),
+			"lockout-first", clientIP, 2)
+		assertLoginLockoutEvent(t, addressEvent, "IP", clientIP, "lockout-first", clientIP, 2)
+		for _, event := range []audit.Event{emailEvent, addressEvent} {
+			after := assertRowUnchanged(t, test.database, event.ID, beforeRepeat[event.ID])
+			var stored map[string]any
+			if err := json.Unmarshal(after.Changes, &stored); err != nil {
+				t.Fatalf("decode stored lockout changes: %v", err)
+			}
+			if _, ok := stored["count"]; ok {
+				t.Errorf("stored lockout changes contain count; the reader adds it: %s", after.Changes)
+			}
+		}
+		var auditText string
+		if err := test.database.Raw(
+			"SELECT COALESCE(string_agg(target_id || ' ' || COALESCE(changes::text, ''), ' '), '') "+
+				"FROM audit_events WHERE event_name = ?", lockoutAuditEventName,
+		).Scan(&auditText).Error; err != nil {
+			t.Fatalf("read lockout audit text: %v", err)
+		}
+		for _, secret := range []string{testEmail, testPassword} {
+			if strings.Contains(auditText, secret) {
+				t.Errorf("lockout audit contains %q: %s", secret, auditText)
+			}
+			if strings.Contains(test.logs.String(), secret) {
+				t.Errorf("lockout logs contain %q: %s", secret, test.logs.String())
+			}
+		}
+	})
+
+	t.Run("tripped address window records only the address event", func(t *testing.T) {
+		test := newTestService(t)
+		test.createAdmin(t, testEmail)
+		for attempt := 0; attempt < addressFailureLimit; attempt++ {
+			insertFailedAttempt(
+				t, test.database,
+				fmt.Sprintf("user-%d@example.com", attempt),
+				"192.0.2.7",
+				time.Now().Add(-time.Minute),
+			)
+		}
+		attemptsBefore := countRows(t, test.database, "login_attempts")
+
+		_, err := loginFrom(test.service, "other@example.com", "the wrong password", "192.0.2.7", "request-1")
+		requireRateLimited(t, err, "address-limited login")
+		assertBlockedAttemptState(t, test.database, attemptsBefore, 0, "address lockout")
+		events := loginLockoutEvents(t, test.database)
+		if len(events) != 1 {
+			t.Fatalf("address lockout wrote %d events, want 1", len(events))
+		}
+		assertLoginLockoutEvent(t, events[0], "IP", "192.0.2.7", "request-1", "192.0.2.7", 1)
+	})
+
+	t.Run("oldest failure expiry starts a new bucket", func(t *testing.T) {
+		test := newTestService(t)
+		test.createAdmin(t, testEmail)
+		now := time.Now()
+		for attempt := 0; attempt < emailFailureLimit; attempt++ {
+			insertFailedAttempt(
+				t, test.database, testEmail,
+				fmt.Sprintf("192.0.2.%d", attempt+10),
+				now.Add(-time.Duration(10-attempt)*time.Minute),
+			)
+		}
+		_, err := loginFrom(test.service, testEmail, testPassword, "192.0.2.50", "window-first")
+		requireRateLimited(t, err, "first window lockout")
+		firstEvents := loginLockoutEvents(t, test.database)
+		if len(firstEvents) != 1 {
+			t.Fatalf("first window lockout wrote %d events, want 1", len(firstEvents))
+		}
+		firstEvent := firstEvents[0]
+		assertLoginLockoutEvent(t, firstEvent, "EMAIL_HASH", hex.EncodeToString(emailHash(testEmail)),
+			"window-first", "192.0.2.50", 1)
+		beforeExpiry := readRowVersion(t, test.database, firstEvent.ID)
+
+		if err := test.database.Exec(`
+			UPDATE login_attempts
+			SET created_at = now() - interval '16 minutes'
+			WHERE id = (
+				SELECT id FROM login_attempts
+				WHERE email_hash = decode(?, 'hex') AND NOT succeeded
+				ORDER BY created_at ASC, id ASC
+				LIMIT 1
+			)`, hex.EncodeToString(emailHash(testEmail))).Error; err != nil {
+			t.Fatalf("expire the oldest failure: %v", err)
+		}
+
+		reopened, err := loginFrom(test.service, testEmail, testPassword, "192.0.2.50", "window-reopened")
+		if err != nil {
+			t.Fatalf("login after the oldest failure expired = %v, want nil", err)
+		}
+		if reopened.Token == "" {
+			t.Error("login after the oldest failure expired returned no token")
+		}
+		_, err = loginFrom(test.service, testEmail, "the wrong password", "192.0.2.50", "window-refill")
+		if !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("login with the refilled window = %v, want ErrInvalidCredentials", err)
+		}
+		_, err = loginFrom(test.service, testEmail, testPassword, "192.0.2.50", "window-second")
+		requireRateLimited(t, err, "second window lockout")
+		events := loginLockoutEvents(t, test.database)
+		if len(events) != 2 {
+			t.Fatalf("new window wrote %d lockout events, want 2", len(events))
+		}
+		for _, event := range events {
+			if event.ID == firstEvent.ID && eventChangeCount(t, event) != 1 {
+				t.Errorf("first window event count = %d after new window, want 1", eventChangeCount(t, event))
+			}
+		}
+		assertLoginLockoutEvent(t, otherLockoutEvent(t, events, firstEvent.ID),
+			"EMAIL_HASH", hex.EncodeToString(emailHash(testEmail)), "window-second", "192.0.2.50", 1)
+		assertRowUnchanged(t, test.database, firstEvent.ID, beforeExpiry)
+	})
+
+	t.Run("expired window allows login and a later lockout starts a new event", func(t *testing.T) {
+		test := newTestService(t)
+		test.createAdmin(t, testEmail)
+		seedEmailFailures(t, test.database, testEmail, emailFailureLimit, time.Now().Add(-time.Minute))
+		_, err := loginFrom(test.service, testEmail, testPassword, "192.0.2.50", "expired-first")
+		requireRateLimited(t, err, "first expired-window lockout")
+		firstEvents := loginLockoutEvents(t, test.database)
+		if len(firstEvents) != 1 {
+			t.Fatalf("first expired-window lockout wrote %d events, want 1", len(firstEvents))
+		}
+		firstEvent := firstEvents[0]
+		if err := test.database.Exec(`
+			UPDATE login_attempts SET created_at = now() - interval '16 minutes'
+			WHERE email_hash = decode(?, 'hex') AND NOT succeeded`,
+			hex.EncodeToString(emailHash(testEmail))).Error; err != nil {
+			t.Fatalf("expire all failed attempts: %v", err)
+		}
+
+		result, err := loginFrom(test.service, testEmail, testPassword, "192.0.2.50", "window-passed")
+		if err != nil {
+			t.Fatalf("login after the window passed = %v, want nil", err)
+		}
+		if result.Token == "" {
+			t.Error("login after the window passed returned no token")
+		}
+
+		seedEmailFailures(t, test.database, testEmail, emailFailureLimit, time.Now().Add(-time.Minute))
+		_, err = loginFrom(test.service, testEmail, testPassword, "192.0.2.50", "expired-second")
+		requireRateLimited(t, err, "later lockout after window passed")
+		events := loginLockoutEvents(t, test.database)
+		if len(events) != 2 {
+			t.Fatalf("lockout after window passed wrote %d events, want 2", len(events))
+		}
+		for _, event := range events {
+			if event.ID == firstEvent.ID && eventChangeCount(t, event) != 1 {
+				t.Errorf("old window event count = %d after later lockout, want 1", eventChangeCount(t, event))
+			}
+		}
+		assertLoginLockoutEvent(t, otherLockoutEvent(t, events, firstEvent.ID),
+			"EMAIL_HASH", hex.EncodeToString(emailHash(testEmail)), "expired-second", "192.0.2.50", 1)
+	})
+
+	t.Run("lock contention records no lockout", func(t *testing.T) {
+		test := newTestService(t)
+		test.createAdmin(t, testEmail)
+		seedEmailFailures(t, test.database, testEmail, emailFailureLimit, time.Now().Add(-time.Minute))
+		attemptsBefore := countRows(t, test.database, "login_attempts")
+
+		var loginErr error
+		err := test.database.WithContext(context.Background()).Transaction(func(tx *gorm.DB) error {
+			key := loginLockKey("login-email:", hex.EncodeToString(emailHash(testEmail)))
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", key).Error; err != nil {
+				return fmt.Errorf("hold the lock: %w", err)
+			}
+			loginContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, loginErr = test.service.Login(
+				loginContext,
+				LoginRequest{Email: testEmail, Password: testPassword},
+				ClientInfo{IP: net.ParseIP("192.0.2.50"), UserAgent: "test-agent", RequestID: "contended"},
+			)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("hold lock transaction: %v", err)
+		}
+		retryAfter := requireRateLimited(t, loginErr, "login while the lock is held")
+		if retryAfter != time.Second {
+			t.Errorf("contended RetryAfter = %v, want 1s", retryAfter)
+		}
+		assertBlockedAttemptState(t, test.database, attemptsBefore, 0, "contention")
+		if events := loginLockoutEvents(t, test.database); len(events) != 0 {
+			t.Errorf("contention wrote %d lockout events, want 0", len(events))
+		}
+		if got := countLoginLockoutCounters(t, test.database); got != 0 {
+			t.Errorf("contention wrote %d lockout counters, want 0", got)
+		}
+		if !strings.Contains(test.logs.String(), "login rate limited") {
+			t.Errorf("logs do not contain the rate-limit warning: %s", test.logs.String())
+		}
+	})
+
+	for _, failure := range []struct {
+		name    string
+		table   string
+		trigger string
+	}{
+		{"audit insert failure", "audit_events", "reject_login_lockout_event"},
+		{"counter insert failure", "audit_event_counters", "reject_login_lockout_counter"},
+	} {
+		t.Run(failure.name+" keeps rate limit and rolls back", func(t *testing.T) {
+			test := newTestService(t)
+			test.createAdmin(t, testEmail)
+			seedEmailFailures(t, test.database, testEmail, emailFailureLimit, time.Now().Add(-time.Minute))
+			attemptsBefore := countRows(t, test.database, "login_attempts")
+			if err := test.database.Exec(`
+				CREATE FUNCTION reject_login_lockout_write() RETURNS trigger AS $$
+				BEGIN
+					RAISE EXCEPTION 'audit write rejected';
+				END
+				$$ LANGUAGE plpgsql`).Error; err != nil {
+				t.Fatalf("create audit rejection function: %v", err)
+			}
+			if err := test.database.Exec(fmt.Sprintf(
+				`CREATE TRIGGER %s BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION reject_login_lockout_write()`,
+				failure.trigger, failure.table,
+			)).Error; err != nil {
+				t.Fatalf("create %s rejection trigger: %v", failure.name, err)
+			}
+			blocked := func(requestID string) error {
+				_, err := loginFrom(test.service, testEmail, testPassword, "192.0.2.50", requestID)
+				return err
+			}
+			requireRateLimited(t, blocked("failed-lockout-audit"), "login during "+failure.name)
+			assertBlockedAttemptState(t, test.database, attemptsBefore, 0, failure.name)
+			if events := loginLockoutEvents(t, test.database); len(events) != 0 {
+				t.Errorf("lockout events = %d after %s, want 0", len(events), failure.name)
+			}
+			if got := countLoginLockoutCounters(t, test.database); got != 0 {
+				t.Errorf("lockout counters = %d after %s, want 0", got, failure.name)
+			}
+			logged := test.logs.String()
+			if !strings.Contains(logged, "record login lockout failed") ||
+				!strings.Contains(logged, `"request_id":"failed-lockout-audit"`) {
+				t.Errorf("failure log missing event or request id: %s", logged)
+			}
+			for _, secret := range []string{testEmail, testPassword} {
+				if strings.Contains(logged, secret) {
+					t.Errorf("failure log contains %q: %s", secret, logged)
+				}
+			}
+
+			if err := test.database.Exec(fmt.Sprintf(
+				"DROP TRIGGER %s ON %s", failure.trigger, failure.table,
+			)).Error; err != nil {
+				t.Fatalf("drop %s rejection trigger: %v", failure.name, err)
+			}
+			requireRateLimited(t, blocked("retried-lockout-audit"), "retry after "+failure.name)
+			assertBlockedAttemptState(t, test.database, attemptsBefore, 0, failure.name+" retry")
+			events := loginLockoutEvents(t, test.database)
+			if len(events) != 1 {
+				t.Fatalf("lockout events after %s retry = %d, want 1", failure.name, len(events))
+			}
+			assertLoginLockoutEvent(t, events[0], "EMAIL_HASH", hex.EncodeToString(emailHash(testEmail)),
+				"retried-lockout-audit", "192.0.2.50", 1)
+		})
+	}
+
+	t.Run("rate-limited password change records no lockout", func(t *testing.T) {
+		test := newTestService(t)
+		test.createAdmin(t, testEmail)
+		login := test.login(t, testEmail, testPassword)
+		actor, err := test.service.Authenticate(context.Background(), login.Token)
+		if err != nil {
+			t.Fatalf("Authenticate: %v", err)
+		}
+		seedEmailFailures(t, test.database, testEmail, emailFailureLimit, time.Now().Add(-time.Minute))
+		attemptsBefore := countRows(t, test.database, "login_attempts")
+		eventsBefore := countRows(t, test.database, "audit_events")
+		sessionsBefore := countRows(t, test.database, "sessions")
+
+		revoked, err := test.service.ChangePassword(
+			context.Background(), actor, testClient(), testPassword, "a whole new password",
+		)
+		requireRateLimited(t, err, "rate-limited ChangePassword")
+		if revoked != 0 {
+			t.Errorf("rate-limited ChangePassword revoked %d sessions, want 0", revoked)
+		}
+		if got := countRows(t, test.database, "audit_events"); got != eventsBefore {
+			t.Errorf("audit events = %d after rate-limited change, want %d", got, eventsBefore)
+		}
+		assertBlockedAttemptState(t, test.database, attemptsBefore, sessionsBefore, "rate-limited change")
+		if events := loginLockoutEvents(t, test.database); len(events) != 0 {
+			t.Errorf("rate-limited change wrote %d lockout events, want 0", len(events))
+		}
+
+		_, err = loginFrom(test.service, testEmail, testPassword, "192.0.2.50", "login-after-change")
+		requireRateLimited(t, err, "login after rate-limited change")
+		events := loginLockoutEvents(t, test.database)
+		if len(events) != 1 {
+			t.Fatalf("login after rate-limited change wrote %d lockout events, want 1", len(events))
+		}
+		assertLoginLockoutEvent(t, events[0], "EMAIL_HASH", hex.EncodeToString(emailHash(testEmail)),
+			"login-after-change", "192.0.2.50", 1)
+		assertBlockedAttemptState(t, test.database, attemptsBefore, sessionsBefore, "login lockout")
+	})
+}
+
+func loginFrom(service *Service, email, password, clientIP, requestID string) (LoginResult, error) {
+	return service.Login(
+		context.Background(),
+		LoginRequest{Email: email, Password: password},
+		ClientInfo{IP: net.ParseIP(clientIP), UserAgent: "test-agent", RequestID: requestID},
+	)
+}
+
+func requireRateLimited(t *testing.T, err error, situation string) time.Duration {
+	t.Helper()
+	var rateLimited RateLimitedError
+	if !errors.As(err, &rateLimited) {
+		t.Fatalf("%s = %v, want RateLimitedError", situation, err)
+	}
+	if rateLimited.RetryAfter <= 0 || rateLimited.RetryAfter > failureWindowDuration {
+		t.Errorf("%s RetryAfter = %v, want a bounded positive duration", situation, rateLimited.RetryAfter)
+	}
+	return rateLimited.RetryAfter
+}
+
+func assertBlockedAttemptState(t *testing.T, db *gorm.DB, attempts, sessions int64, situation string) {
+	t.Helper()
+	if got := countRows(t, db, "login_attempts"); got != attempts {
+		t.Errorf("login attempts = %d after %s, want %d", got, situation, attempts)
+	}
+	if got := countRows(t, db, "sessions"); got != sessions {
+		t.Errorf("sessions = %d after %s, want %d", got, situation, sessions)
+	}
+}
+
+func assertRowUnchanged(t *testing.T, db *gorm.DB, id string, before storedRowVersion) storedRowVersion {
+	t.Helper()
+	after := readRowVersion(t, db, id)
+	if after.Xmin != before.Xmin || string(after.Changes) != string(before.Changes) {
+		t.Errorf("first audit event changed: xmin %s -> %s, changes %s -> %s",
+			before.Xmin, after.Xmin, before.Changes, after.Changes)
+	}
+	return after
+}
+
+func otherLockoutEvent(t *testing.T, events []audit.Event, firstID string) audit.Event {
+	t.Helper()
+	for _, event := range events {
+		if event.ID != firstID {
+			return event
+		}
+	}
+	t.Fatal("new window did not write a second lockout event")
+	return audit.Event{}
+}
+
+func seedEmailFailures(t *testing.T, db *gorm.DB, email string, count int, createdAt time.Time) {
+	t.Helper()
+	for attempt := 0; attempt < count; attempt++ {
+		insertFailedAttempt(t, db, email, fmt.Sprintf("192.0.2.%d", attempt+10), createdAt)
+	}
+}
+
+func loginLockoutEvents(t *testing.T, db *gorm.DB) []audit.Event {
+	t.Helper()
+	events, _, err := audit.List(context.Background(), db, audit.Filter{
+		EventName: lockoutAuditEventName,
+	}, 1, 100)
+	if err != nil {
+		t.Fatalf("list login lockout events: %v", err)
+	}
+	return events
+}
+
+func loginLockoutEventFor(t *testing.T, db *gorm.DB, targetType, targetID string) audit.Event {
+	t.Helper()
+	events, _, err := audit.List(context.Background(), db, audit.Filter{
+		EventName:  lockoutAuditEventName,
+		TargetType: targetType,
+		TargetID:   targetID,
+	}, 1, 10)
+	if err != nil {
+		t.Fatalf("list login lockout events for %s/%s: %v", targetType, targetID, err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("login lockout events for %s/%s = %d, want 1", targetType, targetID, len(events))
+	}
+	return events[0]
+}
+
+func assertLoginLockoutEvent(t *testing.T, event audit.Event, targetType, targetID, requestID, sourceIP string, count int64) {
+	t.Helper()
+	if event.EventName != lockoutAuditEventName || event.EventCategory != "AUTHENTICATION" ||
+		event.EventOutcome != "DENIED" || event.ActorType != "ANONYMOUS" ||
+		event.ActorID != nil || event.ActorSessionID != nil || event.Action != "login" {
+		t.Errorf("lockout event = %q/%q/%q actor %q action %q, want %s/AUTHENTICATION/DENIED anonymous login",
+			event.EventName, event.EventCategory, event.EventOutcome, event.ActorType, event.Action, lockoutAuditEventName)
+	}
+	if event.TargetType != targetType || event.TargetID != targetID {
+		t.Errorf("lockout target = %q/%q, want %s/%s", event.TargetType, event.TargetID, targetType, targetID)
+	}
+	if event.RequestID != requestID || event.SourceIP == nil || event.SourceIP.String() != sourceIP {
+		t.Errorf("lockout attribution = request %q source %v, want %q/%s",
+			event.RequestID, event.SourceIP, requestID, sourceIP)
+	}
+	if got := eventChangeCount(t, event); got != count {
+		t.Errorf("lockout count = %d, want %d", got, count)
+	}
+	if event.Changes["reason"] != "rate_limited" {
+		t.Errorf("lockout reason = %v, want rate_limited", event.Changes["reason"])
+	}
+}
+
+func countLoginLockoutCounters(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	var count int64
+	if err := db.Raw(
+		"SELECT count(*) FROM audit_event_counters WHERE event_name = ?", lockoutAuditEventName,
+	).Scan(&count).Error; err != nil {
+		t.Fatalf("count login lockout counters: %v", err)
+	}
+	return count
 }
 
 func insertFailedAttempt(t *testing.T, db *gorm.DB, email, address string, createdAt time.Time) {
@@ -1095,6 +1583,248 @@ func TestRecordPermissionDenied(t *testing.T) {
 	storedRequired, ok := storedChanges(t, event)["required"].([]any)
 	if !ok || !slices.Equal(storedRequired, []any{"user:read", "role:assign"}) {
 		t.Errorf("denial audit required = %v, want [user:read role:assign]", storedRequired)
+	}
+}
+
+func TestPermissionDenialsAcrossReplicas(t *testing.T) {
+	test := newTestService(t)
+	user := test.createAdmin(t, testEmail)
+	login := test.login(t, testEmail, testPassword)
+	actor, err := test.service.Authenticate(context.Background(), login.Token)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	const burst = 3
+	const maxAttempts = 5
+	// Buckets use PostgreSQL's UTC minute. A retry uses a fresh route so a
+	// wall-clock minute rollover between calls cannot fail a same-minute
+	// assertion.
+	var route string
+	var event audit.Event
+	for attempt := 1; ; attempt++ {
+		if attempt > maxAttempts {
+			t.Fatal("could not complete permission denial burst within one UTC minute")
+		}
+		route = fmt.Sprintf("/api/v1/users/%d", attempt)
+		minute := postgresMinute(t, test.database)
+
+		requestIDs := make([]string, burst)
+		errs := make([]error, burst)
+		var wait sync.WaitGroup
+		start := make(chan struct{})
+		for index := range burst {
+			requestIDs[index] = fmt.Sprintf("burst-%d", index)
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				<-start
+				errs[index] = test.service.RecordPermissionDenied(
+					context.Background(), actor,
+					ClientInfo{
+						IP:        net.ParseIP(fmt.Sprintf("192.0.2.%d", 20+index)),
+						UserAgent: "test-agent",
+						RequestID: requestIDs[index],
+					},
+					route, http.MethodGet, []string{"user:read"},
+				)
+			}()
+		}
+		close(start)
+		wait.Wait()
+		for index, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent RecordPermissionDenied %d: %v", index, err)
+			}
+		}
+		if postgresMinute(t, test.database) != minute {
+			continue
+		}
+
+		events := permissionDenialEvents(t, test.database, actor.UserID, route, http.MethodGet)
+		if len(events) != 1 {
+			t.Fatalf("concurrent permission denials wrote %d events, want 1", len(events))
+		}
+		event = events[0]
+		if got := eventChangeCount(t, event); got != burst {
+			t.Errorf("denial count = %d, want %d", got, burst)
+		}
+		if !slices.Contains(requestIDs, event.RequestID) {
+			t.Errorf("denial request id = %q, want one of %v", event.RequestID, requestIDs)
+		}
+		originalRequestID := event.RequestID
+		beforeRepeat := readRowVersion(t, test.database, event.ID)
+
+		err = test.service.RecordPermissionDenied(
+			context.Background(), actor,
+			ClientInfo{
+				IP:        net.ParseIP("198.51.100.9"),
+				UserAgent: "later-agent",
+				RequestID: "after-burst",
+			},
+			route, http.MethodGet, []string{"user:read"},
+		)
+		if err != nil {
+			t.Fatalf("repeat RecordPermissionDenied: %v", err)
+		}
+		if postgresMinute(t, test.database) != minute {
+			continue
+		}
+		events = permissionDenialEvents(t, test.database, actor.UserID, route, http.MethodGet)
+		if len(events) != 1 {
+			t.Fatalf("repeated permission denial wrote %d events, want 1", len(events))
+		}
+		if got := eventChangeCount(t, events[0]); got != burst+1 {
+			t.Errorf("denial count after repeat = %d, want %d", got, burst+1)
+		}
+		if events[0].RequestID != originalRequestID {
+			t.Errorf("denial request id = %q after repeat, want original %q", events[0].RequestID, originalRequestID)
+		}
+		afterRepeat := readRowVersion(t, test.database, event.ID)
+		if afterRepeat.Xmin != beforeRepeat.Xmin || string(afterRepeat.Changes) != string(beforeRepeat.Changes) {
+			t.Errorf("first audit event changed on repeat: xmin %s -> %s, changes %s -> %s",
+				beforeRepeat.Xmin, afterRepeat.Xmin, beforeRepeat.Changes, afterRepeat.Changes)
+		}
+		var rawChanges map[string]any
+		if err := json.Unmarshal(afterRepeat.Changes, &rawChanges); err != nil {
+			t.Fatalf("decode stored denial changes: %v", err)
+		}
+		if _, ok := rawChanges["count"]; ok {
+			t.Errorf("stored audit changes contain count; the reader adds it: %s", afterRepeat.Changes)
+		}
+		break
+	}
+
+	t.Run("distinct keys start separate counts", func(t *testing.T) {
+		otherActor := Actor{
+			UserID:    "0190f8dc-6f43-7f0a-8b2f-9c8c0a2d3e4f",
+			SessionID: "0190f8dc-6f43-7f0a-8b2f-9c8c0a2d3e4f",
+		}
+		keys := []struct {
+			actor  Actor
+			route  string
+			method string
+		}{
+			{actor, route, http.MethodPost},
+			{actor, "/api/v1/roles", http.MethodGet},
+			{otherActor, route, http.MethodGet},
+		}
+		for _, key := range keys {
+			if err := test.service.RecordPermissionDenied(
+				context.Background(), key.actor, testClient(),
+				key.route, key.method, []string{"user:read"},
+			); err != nil {
+				t.Fatalf("RecordPermissionDenied(%s %s): %v", key.method, key.route, err)
+			}
+			events := permissionDenialEvents(t, test.database, key.actor.UserID, key.route, key.method)
+			if len(events) != 1 {
+				t.Fatalf("%s %s denial events = %d, want 1", key.method, key.route, len(events))
+			}
+			if got := eventChangeCount(t, events[0]); got != 1 {
+				t.Errorf("%s %s denial count = %d, want 1", key.method, key.route, got)
+			}
+		}
+		mainEvents := permissionDenialEvents(t, test.database, actor.UserID, route, http.MethodGet)
+		if len(mainEvents) != 1 {
+			t.Fatalf("original denial events = %d after distinct keys, want 1", len(mainEvents))
+		}
+		if got := eventChangeCount(t, mainEvents[0]); got != burst+1 {
+			t.Errorf("original denial count = %d after distinct keys, want %d", got, burst+1)
+		}
+	})
+
+	t.Run("minute rollover starts a new bucket", func(t *testing.T) {
+		if err := test.database.Exec(`
+			UPDATE audit_event_counters
+			SET bucket_key = replace(
+				bucket_key,
+				to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI'),
+				to_char(now() AT TIME ZONE 'UTC' - interval '1 minute', 'YYYY-MM-DD"T"HH24:MI')
+			)
+			WHERE audit_event_id = ?`, event.ID).Error; err != nil {
+			t.Fatalf("move denial counter to the previous minute: %v", err)
+		}
+		if err := test.service.RecordPermissionDenied(
+			context.Background(), actor, testClient(),
+			route, http.MethodGet, []string{"user:read"},
+		); err != nil {
+			t.Fatalf("RecordPermissionDenied after rollover: %v", err)
+		}
+		events := permissionDenialEvents(t, test.database, actor.UserID, route, http.MethodGet)
+		if len(events) != 2 {
+			t.Fatalf("denials after rollover = %d events, want 2", len(events))
+		}
+		newCount := int64(0)
+		for _, listed := range events {
+			if listed.ID == event.ID {
+				if got := eventChangeCount(t, listed); got != burst+1 {
+					t.Errorf("older denial count = %d, want %d", got, burst+1)
+				}
+				continue
+			}
+			newCount = eventChangeCount(t, listed)
+		}
+		if newCount != 1 {
+			t.Errorf("new-minute denial count = %d, want 1", newCount)
+		}
+	})
+
+	for _, failure := range []struct {
+		name    string
+		table   string
+		trigger string
+	}{
+		{"audit insert failure", "audit_events", "reject_permission_denial_audit"},
+		{"counter insert failure", "audit_event_counters", "reject_audit_counter_insert"},
+	} {
+		t.Run(failure.name+" rolls back and retries", func(t *testing.T) {
+			failureTest := newTestService(t)
+			if err := failureTest.database.Exec(`
+				CREATE FUNCTION reject_audit_write() RETURNS trigger AS $$
+				BEGIN
+					RAISE EXCEPTION 'audit write rejected';
+				END
+				$$ LANGUAGE plpgsql`).Error; err != nil {
+				t.Fatalf("create audit rejection function: %v", err)
+			}
+			if err := failureTest.database.Exec(fmt.Sprintf(
+				`CREATE TRIGGER %s BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION reject_audit_write()`,
+				failure.trigger, failure.table,
+			)).Error; err != nil {
+				t.Fatalf("create %s rejection trigger: %v", failure.name, err)
+			}
+			deny := func() error {
+				return failureTest.service.RecordPermissionDenied(
+					context.Background(),
+					Actor{UserID: user.ID, SessionID: actor.SessionID},
+					testClient(), route, http.MethodGet, []string{"user:read"},
+				)
+			}
+			if err := deny(); err == nil {
+				t.Fatalf("RecordPermissionDenied succeeded during %s", failure.name)
+			}
+			if got := countDenialEvents(t, failureTest.database); got != 0 {
+				t.Errorf("permission denial events = %d after failed insert, want 0", got)
+			}
+			if got := countRows(t, failureTest.database, "audit_event_counters"); got != 0 {
+				t.Errorf("audit event counters = %d after failed insert, want 0", got)
+			}
+			if err := failureTest.database.Exec(fmt.Sprintf(
+				"DROP TRIGGER %s ON %s", failure.trigger, failure.table,
+			)).Error; err != nil {
+				t.Fatalf("drop %s rejection trigger: %v", failure.name, err)
+			}
+			if err := deny(); err != nil {
+				t.Fatalf("RecordPermissionDenied retry after %s: %v", failure.name, err)
+			}
+			events := permissionDenialEvents(t, failureTest.database, actor.UserID, route, http.MethodGet)
+			if len(events) != 1 {
+				t.Fatalf("permission denial events after retry = %d, want 1", len(events))
+			}
+			if got := eventChangeCount(t, events[0]); got != 1 {
+				t.Errorf("retried denial count = %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -3318,6 +4048,41 @@ func storedChanges(t *testing.T, event storedAuditEvent) map[string]any {
 	return changes
 }
 
+func permissionDenialEvents(t *testing.T, db *gorm.DB, actorID, targetID, action string) []audit.Event {
+	t.Helper()
+	events, _, err := audit.List(context.Background(), db, audit.Filter{
+		EventName: "simple_siem.auth.permission_denied",
+		ActorID:   actorID,
+		TargetID:  targetID,
+		Action:    action,
+	}, 1, 50)
+	if err != nil {
+		t.Fatalf("list permission denial events: %v", err)
+	}
+	return events
+}
+
+func eventChangeCount(t *testing.T, event audit.Event) int64 {
+	t.Helper()
+	count, ok := event.Changes["count"].(int64)
+	if !ok {
+		t.Fatalf("denial event count = %v (%T), want int64", event.Changes["count"], event.Changes["count"])
+	}
+	return count
+}
+
+func countDenialEvents(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	var count int64
+	if err := db.Raw(
+		"SELECT count(*) FROM audit_events WHERE event_name = ?",
+		"simple_siem.auth.permission_denied",
+	).Scan(&count).Error; err != nil {
+		t.Fatalf("count permission denial events: %v", err)
+	}
+	return count
+}
+
 func countRows(t *testing.T, db *gorm.DB, table string) int64 {
 	t.Helper()
 	var count int64
@@ -3325,4 +4090,31 @@ func countRows(t *testing.T, db *gorm.DB, table string) int64 {
 		t.Fatalf("count %s rows: %v", table, err)
 	}
 	return count
+}
+
+type storedRowVersion struct {
+	Xmin    string `gorm:"column:xmin"`
+	Changes []byte `gorm:"column:changes"`
+}
+
+func readRowVersion(t *testing.T, db *gorm.DB, id string) storedRowVersion {
+	t.Helper()
+	var row storedRowVersion
+	if err := db.Raw(
+		"SELECT xmin::text AS xmin, changes FROM audit_events WHERE id = ?", id,
+	).Scan(&row).Error; err != nil {
+		t.Fatalf("read audit event version: %v", err)
+	}
+	return row
+}
+
+func postgresMinute(t *testing.T, db *gorm.DB) string {
+	t.Helper()
+	var minute string
+	if err := db.Raw(
+		`SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI')`,
+	).Scan(&minute).Error; err != nil {
+		t.Fatalf("read PostgreSQL UTC minute: %v", err)
+	}
+	return minute
 }

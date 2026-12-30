@@ -31,6 +31,8 @@ const (
 	maxDisplayNameRunes     = 200
 	maxListedSessions       = 100
 	failedLoginAuditTimeout = 5 * time.Second
+
+	loginLockoutEventName = "simple_siem.auth.login_lockout"
 )
 
 type failureWindow struct {
@@ -342,7 +344,7 @@ func (service *Service) Login(ctx context.Context, request LoginRequest, client 
 	}
 	hashedEmail := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(request.Email))))
 
-	attemptID, err := service.reserveAttempt(ctx, hashedEmail, client)
+	attemptID, err := service.reserveAttempt(ctx, hashedEmail, client, true)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -382,7 +384,7 @@ func (service *Service) Login(ctx context.Context, request LoginRequest, client 
 
 // reserveAttempt records a pending failed attempt and refuses it when the
 // account or address is over its limit; see Login for why it runs first.
-func (service *Service) reserveAttempt(ctx context.Context, emailHash [32]byte, client ClientInfo) (attemptID string, err error) {
+func (service *Service) reserveAttempt(ctx context.Context, emailHash [32]byte, client ClientInfo, shouldAuditLockout bool) (attemptID string, err error) {
 	// The attempt is recorded before the count so concurrent logins see each
 	// other's rows. The email lock then the address lock serializes the
 	// decision without holding anything across password hashing; the order is
@@ -391,6 +393,7 @@ func (service *Service) reserveAttempt(ctx context.Context, emailHash [32]byte, 
 	var emailWindow, addressWindow failureWindow
 	limited := false
 	lockBusy := false
+	var lockoutAuditErr error
 	err = service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		lockKeys := []int64{
 			loginLockKey("login-email:", hex.EncodeToString(emailHash[:])),
@@ -427,11 +430,26 @@ func (service *Service) reserveAttempt(ctx context.Context, emailHash [32]byte, 
 			if err := tx.Exec("DELETE FROM login_attempts WHERE id = ?", attemptID).Error; err != nil {
 				return fmt.Errorf("discard rate-limited login attempt: %w", err)
 			}
+			if shouldAuditLockout {
+				if err := recordLoginLockouts(tx, emailHash, client, emailWindow, addressWindow); err != nil {
+					lockoutAuditErr = err
+					return err
+				}
+			}
 		}
 		return nil
 	})
 	if err != nil {
-		return "", err
+		if lockoutAuditErr == nil {
+			return "", err
+		}
+		// The limit decision still stands; the rolled-back attempt leaves no
+		// blocked row and the client gets the same Retry-After as a counted one.
+		service.logger.Error(
+			"record login lockout failed",
+			"request_id", client.RequestID,
+			"error", lockoutAuditErr,
+		)
 	}
 	if lockBusy {
 		service.logRateLimited(client)
@@ -453,6 +471,51 @@ func (service *Service) reserveAttempt(ctx context.Context, emailHash [32]byte, 
 	return attemptID, nil
 }
 
+// recordLoginLockouts writes one counted event per tripped login window. The
+// event bucket includes the oldest counted failure, so repeats in the same
+// rolling window increment one counter and a new window starts a new event.
+func recordLoginLockouts(tx *gorm.DB, emailHash [32]byte, client ClientInfo, emailWindow, addressWindow failureWindow) error {
+	if emailWindow.Attempts > emailFailureLimit {
+		if err := recordLoginLockout(
+			tx, client, "EMAIL_HASH", hex.EncodeToString(emailHash[:]), "email", emailWindow,
+		); err != nil {
+			return fmt.Errorf("record email login lockout: %w", err)
+		}
+	}
+	if addressWindow.Attempts > addressFailureLimit {
+		if err := recordLoginLockout(
+			tx, client, "IP", client.IP.String(), "address", addressWindow,
+		); err != nil {
+			return fmt.Errorf("record address login lockout: %w", err)
+		}
+	}
+	return nil
+}
+
+func recordLoginLockout(tx *gorm.DB, client ClientInfo, targetType, targetID, dimension string, window failureWindow) error {
+	event := audit.Event{
+		EventName:     loginLockoutEventName,
+		EventCategory: "AUTHENTICATION",
+		EventOutcome:  "DENIED",
+		ActorType:     "ANONYMOUS",
+		RequestID:     client.RequestID,
+		SourceIP:      client.IP,
+		TargetType:    targetType,
+		TargetID:      targetID,
+		Action:        "login",
+		Changes:       map[string]any{"reason": "rate_limited"},
+	}
+	return audit.RecordCounted(tx, event, loginLockoutBucket(dimension, targetID, window.Oldest))
+}
+
+func loginLockoutBucket(dimension, key string, oldest *time.Time) string {
+	anchor := ""
+	if oldest != nil {
+		anchor = oldest.UTC().Format(time.RFC3339Nano)
+	}
+	return strings.Join([]string{dimension, key, anchor}, "\n")
+}
+
 // ChangePassword replaces the actor's local password, revokes their other
 // sessions and unused reset tokens, and audits the change.
 func (service *Service) ChangePassword(ctx context.Context, actor Actor, client ClientInfo, currentPassword, newPassword string) (revokedCount int64, err error) {
@@ -464,7 +527,7 @@ func (service *Service) ChangePassword(ctx context.Context, actor Actor, client 
 
 	// The password change shares the login budget, so a stolen session cannot
 	// brute-force the current password.
-	attemptID, err := service.reserveAttempt(ctx, emailHash, client)
+	attemptID, err := service.reserveAttempt(ctx, emailHash, client, false)
 	if err != nil {
 		return 0, err
 	}
@@ -763,13 +826,21 @@ func (service *Service) Logout(ctx context.Context, actor Actor, client ClientIn
 	})
 }
 
-// RecordPermissionDenied audits a request the actor's roles do not allow.
+// RecordPermissionDenied audits a request the actor's roles do not allow. The
+// first denial per actor, method, route template and UTC minute is written;
+// repeats increment its counter without rewriting the event.
 func (service *Service) RecordPermissionDenied(ctx context.Context, actor Actor, client ClientInfo, route, method string, required []string) error {
 	client.IP = normalizedIP(client.IP)
 	return service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var minute string
+		if err := tx.Raw(
+			`SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI')`,
+		).Scan(&minute).Error; err != nil {
+			return fmt.Errorf("read permission denial minute: %w", err)
+		}
 		actorID := actor.UserID
 		sessionID := actor.SessionID
-		return audit.Record(tx, audit.Event{
+		event := audit.Event{
 			EventName:      "simple_siem.auth.permission_denied",
 			EventCategory:  "AUTHORIZATION",
 			EventOutcome:   "DENIED",
@@ -782,8 +853,13 @@ func (service *Service) RecordPermissionDenied(ctx context.Context, actor Actor,
 			TargetID:       route,
 			Action:         method,
 			Changes:        map[string]any{"required": required},
-		})
+		}
+		return audit.RecordCounted(tx, event, permissionDenialBucket(actor.UserID, method, route, minute))
 	})
+}
+
+func permissionDenialBucket(actorID, method, route, minute string) string {
+	return strings.Join([]string{actorID, method, route, minute}, "\n")
 }
 
 func (provider *LocalProvider) Name() string {

@@ -1,0 +1,119 @@
+name: simple-siem
+
+services:
+  postgres:
+    image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-simple_siem}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: ${POSTGRES_DB:-simple_siem}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.1.0@sha256:47f91984aa1065d745f0a7c827bc912ea1ac439c635854902b65b6ed77f62055
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.security.transport.ssl.enabled: "false"
+      node.store.allow_mmap: "false"
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+      ELASTIC_PASSWORD: ${ELASTICSEARCH_PASSWORD:?set ELASTICSEARCH_PASSWORD in deploy/.env}
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS -u "elastic:$${ELASTIC_PASSWORD}"
+          "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s"
+          >/dev/null
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+    restart: unless-stopped
+
+  app:
+    image: ${SIMPLE_SIEM_IMAGE:-ghcr.io/rabbitcybersec/simple-siem:0.1.0}
+    command: ["serve", "--config-dir", "/config"]
+    environment:
+      SIMPLE_SIEM_ENV: ${SIMPLE_SIEM_ENV:-development}
+      SIMPLE_SIEM_DATABASE_URL: "postgres://${POSTGRES_USER:-simple_siem}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/${POSTGRES_DB:-simple_siem}?sslmode=disable"
+      SIMPLE_SIEM_PUBLIC_URL: ${SIMPLE_SIEM_PUBLIC_URL:-http://localhost:8080}
+      SIMPLE_SIEM_TRUSTED_PROXIES: "${SIMPLE_SIEM_TRUSTED_PROXIES:-}"
+      ELASTICSEARCH_USERNAME: elastic
+      ELASTICSEARCH_PASSWORD: ${ELASTICSEARCH_PASSWORD:?set ELASTICSEARCH_PASSWORD in deploy/.env}
+    ports:
+      - "127.0.0.1:${SIMPLE_SIEM_PORT:-8080}:8080"
+    volumes:
+      - ../config:/config:ro
+      - ./fetchers.yaml:/config/fetchers.yaml:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 90s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.simple-siem.rule: 'Host(`${SIMPLE_SIEM_HOST:-localhost}`)'
+      traefik.http.routers.simple-siem.entrypoints: websecure
+      traefik.http.routers.simple-siem.tls: "true"
+      traefik.http.routers.simple-siem.service: simple-siem
+      traefik.http.routers.simple-siem-http.rule: 'Host(`${SIMPLE_SIEM_HOST:-localhost}`)'
+      traefik.http.routers.simple-siem-http.entrypoints: web
+      traefik.http.routers.simple-siem-http.middlewares: redirect-https
+      traefik.http.routers.simple-siem-http.service: simple-siem
+      traefik.http.services.simple-siem.loadbalancer.server.port: "8080"
+      traefik.http.middlewares.redirect-https.redirectscheme.scheme: https
+      traefik.http.middlewares.redirect-https.redirectscheme.port: "${TRAEFIK_HTTPS_PORT:-8443}"
+      traefik.http.middlewares.redirect-https.redirectscheme.permanent: "true"
+    restart: unless-stopped
+
+  seeder:
+    image: golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
+    profiles: ["tools"]
+    working_dir: /src
+    entrypoint: ["go", "run", "./cmd/seed-auth-logs"]
+    environment:
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      ELASTICSEARCH_USERNAME: elastic
+      ELASTICSEARCH_PASSWORD: ${ELASTICSEARCH_PASSWORD:?set ELASTICSEARCH_PASSWORD in deploy/.env}
+    volumes:
+      - ..:/src:ro
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+  traefik:
+    image: traefik:v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09
+    profiles: ["traefik"]
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+    ports:
+      - "127.0.0.1:${TRAEFIK_HTTP_PORT:-8081}:80"
+      - "127.0.0.1:${TRAEFIK_HTTPS_PORT:-8443}:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 10s
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  elasticsearch-data:

@@ -30,22 +30,23 @@ const (
 // database/sql cannot scan into net.IP, so host(source_ip) lands in a string
 // and event() converts it back.
 type storedEvent struct {
-	ID             string         `gorm:"column:id"`
-	EventName      string         `gorm:"column:event_name"`
-	EventCategory  string         `gorm:"column:event_category"`
-	EventOutcome   string         `gorm:"column:event_outcome"`
-	ActorType      string         `gorm:"column:actor_type"`
-	ActorID        *string        `gorm:"column:actor_id"`
-	ActorSessionID *string        `gorm:"column:actor_session_id"`
-	RequestID      string         `gorm:"column:request_id"`
-	TraceID        string         `gorm:"column:trace_id"`
-	SourceIP       *string        `gorm:"column:source_ip"`
-	TargetType     string         `gorm:"column:target_type"`
-	TargetID       string         `gorm:"column:target_id"`
-	Action         string         `gorm:"column:action"`
-	Changes        map[string]any `gorm:"column:changes;serializer:json"`
-	Redactions     []string       `gorm:"column:redactions;serializer:json"`
-	CreatedAt      time.Time      `gorm:"column:created_at"`
+	ID              string         `gorm:"column:id"`
+	EventName       string         `gorm:"column:event_name"`
+	EventCategory   string         `gorm:"column:event_category"`
+	EventOutcome    string         `gorm:"column:event_outcome"`
+	ActorType       string         `gorm:"column:actor_type"`
+	ActorID         *string        `gorm:"column:actor_id"`
+	ActorSessionID  *string        `gorm:"column:actor_session_id"`
+	RequestID       string         `gorm:"column:request_id"`
+	TraceID         string         `gorm:"column:trace_id"`
+	SourceIP        *string        `gorm:"column:source_ip"`
+	TargetType      string         `gorm:"column:target_type"`
+	TargetID        string         `gorm:"column:target_id"`
+	Action          string         `gorm:"column:action"`
+	Changes         map[string]any `gorm:"column:changes;serializer:json"`
+	Redactions      []string       `gorm:"column:redactions;serializer:json"`
+	CreatedAt       time.Time      `gorm:"column:created_at"`
+	OccurrenceCount *int64         `gorm:"column:occurrence_count"`
 }
 
 // ErrInvalidPage is returned when a list request asks for a page outside
@@ -86,7 +87,52 @@ func ValidOutcome(outcome string) bool {
 // Record validates event, redacts sensitive values in a copy of its changes,
 // and inserts it through the caller's transaction.
 func Record(tx *gorm.DB, event Event) error {
-	if err := validate(event); err != nil {
+	if err := prepareEvent(&event); err != nil {
+		return err
+	}
+	return insertEvent(tx, &event)
+}
+
+// RecordCounted keeps one append-only event per event kind and bucket, counts
+// repeats in audit_event_counters, and takes the caller's transaction so the
+// event and counter commit or roll back together.
+func RecordCounted(tx *gorm.DB, event Event, bucket string) error {
+	if bucket == "" {
+		return errors.New("audit event bucket is required")
+	}
+	if err := prepareEvent(&event); err != nil {
+		return err
+	}
+	if err := tx.Exec(
+		"SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+		event.EventName+"\n"+bucket,
+	).Error; err != nil {
+		return fmt.Errorf("lock audit event counter: %w", err)
+	}
+	incremented := tx.Exec(`
+		UPDATE audit_event_counters
+		SET occurrence_count = occurrence_count + 1, updated_at = now()
+		WHERE event_name = ? AND bucket_key = ?`, event.EventName, bucket)
+	if incremented.Error != nil {
+		return fmt.Errorf("increment audit event counter: %w", incremented.Error)
+	}
+	if incremented.RowsAffected > 0 {
+		return nil
+	}
+	if err := insertEvent(tx, &event); err != nil {
+		return err
+	}
+	if err := tx.Exec(
+		"INSERT INTO audit_event_counters (event_name, bucket_key, audit_event_id) VALUES (?, ?, ?)",
+		event.EventName, bucket, event.ID,
+	).Error; err != nil {
+		return fmt.Errorf("create audit event counter: %w", err)
+	}
+	return nil
+}
+
+func prepareEvent(event *Event) error {
+	if err := validate(*event); err != nil {
 		return err
 	}
 	changes, err := normalizeChanges(event.Changes)
@@ -94,6 +140,10 @@ func Record(tx *gorm.DB, event Event) error {
 		return err
 	}
 	event.Changes, event.Redactions = redact(changes, "changes")
+	return nil
+}
+
+func insertEvent(tx *gorm.DB, event *Event) error {
 	// The partial indexes of 00009 cover only rows that carry one of these
 	// ids, so an absent id must be NULL rather than the empty string.
 	omits := make([]string, 0, 2)
@@ -108,7 +158,7 @@ func Record(tx *gorm.DB, event Event) error {
 		// Omit replaces the statement's column list, so both go in one call.
 		insert = insert.Omit(omits...)
 	}
-	if err := insert.Create(&event).Error; err != nil {
+	if err := insert.Create(event).Error; err != nil {
 		return fmt.Errorf("record audit event: %w", err)
 	}
 	return nil
@@ -131,6 +181,12 @@ func (stored storedEvent) event() Event {
 		Changes:        stored.Changes,
 		Redactions:     stored.Redactions,
 		CreatedAt:      stored.CreatedAt,
+	}
+	if stored.OccurrenceCount != nil {
+		if event.Changes == nil {
+			event.Changes = map[string]any{}
+		}
+		event.Changes["count"] = *stored.OccurrenceCount
 	}
 	if stored.SourceIP != nil {
 		event.SourceIP = net.ParseIP(*stored.SourceIP)
@@ -156,7 +212,7 @@ func List(ctx context.Context, db *gorm.DB, filter Filter, page, pageSize int) (
 	}
 
 	var rows []storedEvent
-	if err := pageQuery(database, filter, page, pageSize).Find(&rows).Error; err != nil {
+	if err := listPageQuery(database, filter, page, pageSize).Find(&rows).Error; err != nil {
 		return nil, 0, fmt.Errorf("list audit events: %w", err)
 	}
 	events := make([]Event, 0, len(rows))
@@ -174,6 +230,19 @@ func pageQuery(database *gorm.DB, filter Filter, page, pageSize int) *gorm.DB {
 		Order("created_at DESC, id DESC").
 		Offset((page - 1) * pageSize).
 		Limit(pageSize)
+}
+
+// listPageQuery joins counters only for the selected page, so pagination and
+// its index plan do not change and the rest of the audit history is not read.
+func listPageQuery(database *gorm.DB, filter Filter, page, pageSize int) *gorm.DB {
+	return withCounts(database, pageQuery(database, filter, page, pageSize)).
+		Order("page.created_at DESC, page.id DESC")
+}
+
+func withCounts(database *gorm.DB, selectedPage *gorm.DB) *gorm.DB {
+	return database.Table("(?) AS page", selectedPage).
+		Select("page.*, counter.occurrence_count").
+		Joins("LEFT JOIN audit_event_counters AS counter ON counter.audit_event_id = page.id")
 }
 
 // filterQuery applies the non-zero filter fields to a query over audit_events.
@@ -220,18 +289,18 @@ func Get(ctx context.Context, db *gorm.DB, id string) (Event, error) {
 	if !ValidID(id) {
 		return Event{}, ErrNotFound
 	}
-	var row storedEvent
-	err := db.WithContext(ctx).Model(&Event{}).
+	database := db.WithContext(ctx)
+	selected := database.Model(&Event{}).
 		Select(selectEventColumns).
-		Where("id = ?", id).
-		First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return Event{}, ErrNotFound
-	}
-	if err != nil {
+		Where("id = ?", id)
+	var rows []storedEvent
+	if err := withCounts(database, selected).Limit(1).Find(&rows).Error; err != nil {
 		return Event{}, fmt.Errorf("get audit event: %w", err)
 	}
-	return row.event(), nil
+	if len(rows) == 0 {
+		return Event{}, ErrNotFound
+	}
+	return rows[0].event(), nil
 }
 
 // ValidID reports whether id is in canonical UUID form. The database rejects

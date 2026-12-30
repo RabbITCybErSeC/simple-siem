@@ -1,0 +1,12 @@
+# Fetcher configuration for the Docker Compose example. The shipped
+# config/fetchers.yaml targets the Apple container gateway; Compose reaches
+# Elasticsearch by its service name. Credentials are secret references resolved
+# from the app container environment, never plaintext values.
+fetchers:
+  elastic-dev:
+    type: elasticsearch
+    addresses: [http://elasticsearch:9200]
+    auth:
+      username: ${secret:ELASTICSEARCH_USERNAME}
+      password: ${secret:ELASTICSEARCH_PASSWORD}
+    allowed_indexes: [auth-*]

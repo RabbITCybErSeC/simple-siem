@@ -143,7 +143,6 @@ func (service *Service) AlertCreated(ctx context.Context, tx *gorm.DB, alert ale
 		}
 	}
 
-	service.clearCountsCache()
 	return alerts.CaseOutcome{GuardrailTripped: guardrailTripped}, nil
 }
 
@@ -1223,7 +1222,6 @@ func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, 
 	if err != nil {
 		return CaseDetail{}, err
 	}
-	service.clearCountsCache()
 	return detail, nil
 }
 
@@ -1241,11 +1239,6 @@ func (service *Service) Counts(ctx context.Context, actorUserID string, filter L
 	}
 
 	base := countsBase(filter)
-	cacheKey := countsCacheKey(actorUserID, base, status)
-	if cached, ok := service.cachedCounts(cacheKey); ok {
-		return cached, nil
-	}
-
 	rangeFree := base
 	rangeFree.From, rangeFree.To = nil, nil
 	counts := Counts{Cap: CountsCap}
@@ -1280,7 +1273,6 @@ func (service *Service) Counts(ctx context.Context, actorUserID string, filter L
 	}
 	counts.Scope.All = tabStatusCount(counts.Status, tabStatus)
 
-	service.storeCounts(cacheKey, counts)
 	return counts, nil
 }
 
@@ -1352,50 +1344,6 @@ func countsStatus(status string) (string, error) {
 	default:
 		return "", invalid("status", "status %q is not OPEN, IN_PROGRESS, or CLOSED", status)
 	}
-}
-
-// countsCacheKey holds the user and the base filter the counts depend on.
-func countsCacheKey(actorUserID string, base ListFilter, status string) string {
-	return paging.HashParts("counts", actorUserID, listFilterHash(base, actorUserID), status)
-}
-
-// cachedCounts returns a live cache entry.
-func (service *Service) cachedCounts(key string) (Counts, bool) {
-	service.countsLock.Lock()
-	defer service.countsLock.Unlock()
-	entry, ok := service.countsCache[key]
-	if !ok || !service.now().Before(entry.expiresAt) {
-		return Counts{}, false
-	}
-	return entry.value, true
-}
-
-// storeCounts adds an entry, dropping expired entries and clearing the cache
-// when it is still full.
-func (service *Service) storeCounts(key string, value Counts) {
-	service.countsLock.Lock()
-	defer service.countsLock.Unlock()
-	now := service.now()
-	if service.countsCache == nil {
-		service.countsCache = make(map[string]countsCacheEntry)
-	}
-	for existingKey, entry := range service.countsCache {
-		if !now.Before(entry.expiresAt) {
-			delete(service.countsCache, existingKey)
-		}
-	}
-	if len(service.countsCache) >= maxCountsCacheEntries {
-		clear(service.countsCache)
-	}
-	service.countsCache[key] = countsCacheEntry{value: value, expiresAt: now.Add(countsCacheTTL)}
-}
-
-// clearCountsCache drops cached counts after a write on this process so the
-// next read reflects the change immediately.
-func (service *Service) clearCountsCache() {
-	service.countsLock.Lock()
-	defer service.countsLock.Unlock()
-	clear(service.countsCache)
 }
 
 var histogramIntervals = []histogramInterval{

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
 	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
+	"github.com/goccy/go-yaml"
 	"gorm.io/gorm"
 )
 
@@ -1116,6 +1118,222 @@ func TestReleaseBuildsOnlyTheProductBinary(t *testing.T) {
 			if match[1] != "runtime" {
 				t.Fatalf("release.yml:%d: builds target %s, want only runtime", lineNumber+1, match[1])
 			}
+		}
+	}
+}
+
+type releaseWorkflowStep struct {
+	Name            string `yaml:"name"`
+	Uses            string `yaml:"uses"`
+	Run             string `yaml:"run"`
+	If              string `yaml:"if"`
+	ContinueOnError bool   `yaml:"continue-on-error"`
+	With            struct {
+		PersistCredentials *bool  `yaml:"persist-credentials"`
+		CosignRelease      string `yaml:"cosign-release"`
+		Version            string `yaml:"version"`
+	} `yaml:"with"`
+}
+
+type releaseWorkflowJob struct {
+	Permissions map[string]string     `yaml:"permissions"`
+	Steps       []releaseWorkflowStep `yaml:"steps"`
+}
+
+type releaseWorkflow struct {
+	Permissions map[string]string             `yaml:"permissions"`
+	Jobs        map[string]releaseWorkflowJob `yaml:"jobs"`
+}
+
+func TestReleaseWorkflowVerifiesBeforePromotion(t *testing.T) {
+	data, readErr := os.ReadFile("../../.github/workflows/release.yml")
+	if readErr != nil {
+		t.Fatalf("read release workflow: %v", readErr)
+	}
+	if !strings.Contains(string(data), "\npermissions: {}\n") {
+		t.Errorf("release workflow must set global permissions: {}")
+	}
+	var workflow releaseWorkflow
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatalf("parse release workflow: %v", err)
+	}
+	if len(workflow.Permissions) != 0 {
+		t.Errorf("global permissions = %v, want none", workflow.Permissions)
+	}
+
+	gate, hasGate := workflow.Jobs["gate"]
+	if !hasGate {
+		t.Fatal("release workflow has no gate job")
+	}
+	if want := map[string]string{"contents": "read"}; !maps.Equal(gate.Permissions, want) {
+		t.Errorf("gate permissions = %v, want %v", gate.Permissions, want)
+	}
+	publish, hasPublish := workflow.Jobs["publish"]
+	if !hasPublish {
+		t.Fatal("release workflow has no publish job")
+	}
+	wantPublish := map[string]string{"contents": "read", "packages": "write", "id-token": "write"}
+	if !maps.Equal(publish.Permissions, wantPublish) {
+		t.Errorf("publish permissions = %v, want %v", publish.Permissions, wantPublish)
+	}
+
+	for jobName, job := range workflow.Jobs {
+		for _, step := range job.Steps {
+			if strings.Contains(step.Run, "${{") {
+				t.Errorf("%s step %q has an expression in its run script", jobName, step.Name)
+			}
+			if strings.HasPrefix(step.Uses, "actions/checkout@") &&
+				(step.With.PersistCredentials == nil || *step.With.PersistCredentials) {
+				t.Errorf("%s step %q persists checkout credentials", jobName, step.Name)
+			}
+		}
+	}
+
+	findTool := func(prefix string) (releaseWorkflowStep, bool) {
+		for _, step := range publish.Steps {
+			if strings.HasPrefix(step.Uses, prefix) {
+				return step, true
+			}
+		}
+		return releaseWorkflowStep{}, false
+	}
+	pinPattern := regexp.MustCompile(`@[0-9a-f]{40}$`)
+	cosignInstaller, hasCosignInstaller := findTool("sigstore/cosign-installer@")
+	if !hasCosignInstaller {
+		t.Error("publish job does not install cosign")
+	} else {
+		if !pinPattern.MatchString(cosignInstaller.Uses) {
+			t.Errorf("cosign installer is not pinned to a commit SHA: %s", cosignInstaller.Uses)
+		}
+		if cosignInstaller.With.CosignRelease == "" || cosignInstaller.With.CosignRelease == "main" || cosignInstaller.With.CosignRelease == "latest" {
+			t.Errorf("cosign release is not pinned: %q", cosignInstaller.With.CosignRelease)
+		}
+	}
+	trivyInstaller, hasTrivyInstaller := findTool("aquasecurity/setup-trivy@")
+	if !hasTrivyInstaller {
+		t.Error("publish job does not install Trivy")
+	} else {
+		if !pinPattern.MatchString(trivyInstaller.Uses) {
+			t.Errorf("Trivy installer is not pinned to a commit SHA: %s", trivyInstaller.Uses)
+		}
+		if trivyInstaller.With.Version == "" || trivyInstaller.With.Version == "latest" {
+			t.Errorf("Trivy version is not pinned: %q", trivyInstaller.With.Version)
+		}
+	}
+
+	findRun := func(label, substring string) int {
+		found := -1
+		for index, step := range publish.Steps {
+			if !strings.Contains(step.Run, substring) {
+				continue
+			}
+			if found != -1 {
+				t.Errorf("publish job has more than one %s step", label)
+			}
+			found = index
+		}
+		if found == -1 {
+			t.Errorf("publish job has no %s step", label)
+		}
+		return found
+	}
+
+	buildIndex := findRun("candidate build", "docker buildx build")
+	attestationIndex := findRun("attestation verification", ".SBOM")
+	scanIndex := findRun("image scan", "trivy image")
+	signIndex := findRun("candidate signature", "cosign sign")
+	signatureVerifyIndex := findRun("signature verification", "cosign verify")
+	promoteIndex := findRun("promotion", "docker buildx imagetools create")
+
+	if buildIndex >= 0 {
+		run := publish.Steps[buildIndex].Run
+		for _, required := range []string{"--provenance=mode=max", "--sbom=true", "push-by-digest=true"} {
+			if !strings.Contains(run, required) {
+				t.Errorf("candidate build is missing %s", required)
+			}
+		}
+		for _, forbidden := range []string{"--provenance=false", "--sbom=false"} {
+			if strings.Contains(run, forbidden) {
+				t.Errorf("candidate build disables attestations with %s", forbidden)
+			}
+		}
+	}
+	if attestationIndex >= 0 {
+		run := publish.Steps[attestationIndex].Run
+		for _, required := range []string{
+			"docker buildx imagetools inspect",
+			"sha256sum",
+			".SBOM",
+			".Provenance",
+			"linux/amd64",
+			"linux/arm64",
+			"vnd.docker.reference.type",
+			"vnd.docker.reference.digest",
+			"AMD64_DIGEST",
+			"ARM64_DIGEST",
+		} {
+			if !strings.Contains(run, required) {
+				t.Errorf("attestation verification is missing %s", required)
+			}
+		}
+	}
+	if scanIndex >= 0 {
+		run := publish.Steps[scanIndex].Run
+		for _, required := range []string{"$AMD64_DIGEST", "$ARM64_DIGEST", "--exit-code 1", "--severity HIGH,CRITICAL"} {
+			if !strings.Contains(run, required) {
+				t.Errorf("image scan is missing %s", required)
+			}
+		}
+	}
+	if signIndex >= 0 {
+		run := publish.Steps[signIndex].Run
+		if !strings.Contains(run, "$IMAGE@$DIGEST") || !strings.Contains(run, "--yes") {
+			t.Error("candidate sign step must sign the verified digest with keyless confirmation")
+		}
+		if strings.Contains(run, "--key") {
+			t.Error("candidate sign step must use keyless signing, not a key")
+		}
+	}
+	if signatureVerifyIndex >= 0 {
+		run := publish.Steps[signatureVerifyIndex].Run
+		for _, required := range []string{
+			"--certificate-identity",
+			"https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}",
+			"--certificate-oidc-issuer",
+			"https://token.actions.githubusercontent.com",
+			"$IMAGE@$DIGEST",
+		} {
+			if !strings.Contains(run, required) {
+				t.Errorf("signature verification is missing %s", required)
+			}
+		}
+		if strings.Contains(run, "--key") || strings.Contains(run, "verify-attestation") {
+			t.Error("signature verification must check the keyless image signature")
+		}
+	}
+	if promoteIndex >= 0 {
+		run := publish.Steps[promoteIndex].Run
+		if !strings.Contains(run, `"$IMAGE@$DIGEST"`) {
+			t.Error("promotion must reference the verified digest")
+		}
+	}
+
+	orderedSteps := []int{buildIndex, attestationIndex, scanIndex, signIndex, signatureVerifyIndex, promoteIndex}
+	for index := 0; index+1 < len(orderedSteps); index++ {
+		if orderedSteps[index] >= 0 && orderedSteps[index+1] >= 0 && orderedSteps[index] >= orderedSteps[index+1] {
+			t.Errorf("release steps are out of order: %v", orderedSteps)
+		}
+	}
+	if promoteIndex >= 0 && promoteIndex != len(publish.Steps)-1 {
+		t.Errorf("promotion is not the last publish step, got index %d of %d", promoteIndex, len(publish.Steps))
+	}
+	for _, index := range orderedSteps {
+		if index < 0 {
+			continue
+		}
+		step := publish.Steps[index]
+		if step.If != "" || step.ContinueOnError {
+			t.Errorf("step %q can be skipped or continue on error", step.Name)
 		}
 	}
 }
