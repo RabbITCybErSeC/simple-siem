@@ -194,7 +194,11 @@ export function CloseCaseDialog({
   const showDispositions = detail.alertCount > 1;
   const alertsQuery = useAllCaseAlerts(detail.id, open && showDispositions);
   const alerts = useMemo(() => alertsQuery.data ?? [], [alertsQuery.data]);
-  const dispositionsBlocked = showDispositions && alertsQuery.isError;
+  const alertListFailed = showDispositions && alertsQuery.isError;
+  const hasOverrides = Object.values(overrides).some(
+    (override) => override.outcome !== SAME || override.closureReason !== SAME,
+  );
+  const fallbackBlocked = alertListFailed && hasOverrides;
 
   const changeOverride = useCallback(
     (alertId: string, field: keyof AlertOverride, value: string) => {
@@ -212,8 +216,15 @@ export function CloseCaseDialog({
 
   const submitClose = useCallback(
     async (values: ClosureValues) => {
+      if (fallbackBlocked) {
+        return;
+      }
       setFailure(null);
-      const dispositions = buildDispositions(alerts, overrides, values);
+      // When the list failed, closing is case-wide: omit alertDispositions so
+      // every alert inherits the case outcome.
+      const dispositions = alertListFailed
+        ? []
+        : buildDispositions(alerts, overrides, values);
 
       try {
         const closed = await closeCase.mutateAsync({
@@ -236,7 +247,15 @@ export function CloseCaseDialog({
         setFailure(describeCloseFailure(error));
       }
     },
-    [alerts, closeCase, detail, onOpenChange, overrides],
+    [
+      alertListFailed,
+      alerts,
+      closeCase,
+      detail,
+      fallbackBlocked,
+      onOpenChange,
+      overrides,
+    ],
   );
   const submitHandler = (event: FormEvent<HTMLFormElement>) => {
     void form.handleSubmit(submitClose)(event);
@@ -291,6 +310,11 @@ export function CloseCaseDialog({
                   className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-foreground"
                 >
                   <p>Could not load the case alerts.</p>
+                  <p className="mt-1">
+                    {hasOverrides
+                      ? "Your per-alert overrides are kept. Retry the alert list before closing so they are not lost."
+                      : "You can still close the case. All alerts will inherit the case outcome and closure reason."}
+                  </p>
                   <Button
                     type="button"
                     variant="outline"
@@ -337,10 +361,7 @@ export function CloseCaseDialog({
                 Cancel
               </Button>
             </DialogClose>
-            <Button
-              type="submit"
-              disabled={closeCase.isPending || dispositionsBlocked}
-            >
+            <Button type="submit" disabled={closeCase.isPending || fallbackBlocked}>
               Close case
             </Button>
           </DialogFooter>

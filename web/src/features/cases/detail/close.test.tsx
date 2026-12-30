@@ -639,11 +639,14 @@ describe("close case dialog", () => {
     ).toBeInTheDocument();
     expect(calls).toBeLessThanOrEqual(2);
     expect(
+      within(dialog).getByRole("button", { name: "Retry" }),
+    ).toBeInTheDocument();
+    expect(
       within(dialog).getByRole("button", { name: "Close case" }),
-    ).toBeDisabled();
+    ).toBeEnabled();
   });
 
-  it("retries failed alert loading and re-enables submission", async () => {
+  it("offers retry after failed alert loading and restores the alert list", async () => {
     let attempts = 0;
     renderClose({
       alerts: () => {
@@ -661,16 +664,141 @@ describe("close case dialog", () => {
     ).toBeInTheDocument();
     expect(
       within(dialog).getByRole("button", { name: "Close case" }),
-    ).toBeDisabled();
+    ).toBeEnabled();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
 
     expect(
       await within(dialog).findByRole("list", { name: "Alert dispositions" }),
     ).toBeInTheDocument();
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
     expect(
       within(dialog).getByRole("button", { name: "Close case" }),
     ).toBeEnabled();
+  });
+
+  it("closes case-wide without alertDispositions when the alert list fails", async () => {
+    const { api } = renderClose({
+      alerts: () => errorResponse(500, "INTERNAL_ERROR", "Database error"),
+      close: () => jsonResponse(makeDetail()),
+    });
+    const dialog = await openCloseDialog();
+
+    const notice = await within(dialog).findByRole("alert");
+    expect(notice).toHaveTextContent("Could not load the case alerts.");
+    expect(notice).toHaveTextContent(
+      "You can still close the case. All alerts will inherit the case outcome and closure reason.",
+    );
+    expect(
+      within(notice).getByRole("button", { name: "Retry" }),
+    ).toBeInTheDocument();
+    const closeButton = within(dialog).getByRole("button", {
+      name: "Close case",
+    });
+    expect(closeButton).toBeEnabled();
+
+    await fillClosureFields(dialog, "All alerts are authorized.");
+    fireEvent.click(closeButton);
+
+    await waitFor(() => {
+      expect(closeRequests(api)).toHaveLength(1);
+    });
+    expect(closeRequests(api)[0].body).toEqual({
+      outcome: "ACCEPTED",
+      closureReason: "AUTHORIZED_ACTIVITY",
+      conclusion: "All alerts are authorized.",
+      version: 3,
+    });
+    expect(closeRequests(api)[0].body).not.toHaveProperty(
+      "alertDispositions",
+    );
+  });
+
+  it("keeps overrides and blocks case-wide fallback when alerts fail after loading", async () => {
+    let alertsFail = false;
+    const { api, queryClient } = renderClose({
+      alerts: () =>
+        alertsFail
+          ? errorResponse(500, "INTERNAL_ERROR", "Database error")
+          : pageResponse(ALERTS),
+      close: () => jsonResponse(makeDetail()),
+    });
+    const dialog = await openCloseDialog();
+    const list = await within(dialog).findByRole("list", {
+      name: "Alert dispositions",
+    });
+    const bruteForce = within(list).getByText("Brute force").closest("li");
+    if (bruteForce === null) {
+      throw new Error("the Brute force alert row is missing");
+    }
+    await chooseOption(
+      within(bruteForce).getByRole("combobox", {
+        name: "Outcome for Brute force",
+      }),
+      "Malicious",
+    );
+
+    alertsFail = true;
+    await queryClient.invalidateQueries({
+      queryKey: ["case", "case_312", "alerts", "all"],
+    });
+
+    const notice = await within(dialog).findByRole("alert");
+    expect(notice).toHaveTextContent("Could not load the case alerts.");
+    expect(notice).toHaveTextContent(
+      "Your per-alert overrides are kept. Retry the alert list before closing so they are not lost.",
+    );
+    expect(
+      within(notice).getByRole("button", { name: "Retry" }),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Close case" }),
+    ).toBeDisabled();
+
+    await fillClosureFields(dialog, "Keep my override.");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Close case" }),
+    );
+    expect(closeRequests(api)).toHaveLength(0);
+
+    alertsFail = false;
+    fireEvent.click(within(notice).getByRole("button", { name: "Retry" }));
+
+    const restored = await within(dialog).findByRole("list", {
+      name: "Alert dispositions",
+    });
+    const restoredRow = within(restored).getByText("Brute force").closest("li");
+    if (restoredRow === null) {
+      throw new Error("the Brute force alert row is missing after retry");
+    }
+    expect(
+      within(restoredRow).getByRole("combobox", {
+        name: "Outcome for Brute force",
+      }),
+    ).toHaveTextContent("Malicious");
+    const closeButton = within(dialog).getByRole("button", {
+      name: "Close case",
+    });
+    expect(closeButton).toBeEnabled();
+
+    fireEvent.click(closeButton);
+
+    await waitFor(() => {
+      expect(closeRequests(api)).toHaveLength(1);
+    });
+    expect(closeRequests(api)[0].body).toEqual({
+      outcome: "ACCEPTED",
+      closureReason: "AUTHORIZED_ACTIVITY",
+      conclusion: "Keep my override.",
+      version: 3,
+      alertDispositions: [
+        {
+          alertId: "alert_1",
+          outcome: "MALICIOUS",
+          closureReason: "AUTHORIZED_ACTIVITY",
+        },
+      ],
+    });
   });
 
   it("clears a previous submission failure when reopened", async () => {

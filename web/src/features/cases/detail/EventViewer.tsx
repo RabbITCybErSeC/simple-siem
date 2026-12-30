@@ -27,9 +27,25 @@ export interface OcsfField {
   value: string;
 }
 
+interface SummarySource {
+  path: string;
+  label: string;
+}
+
 interface SummaryColumn {
   header: string;
-  paths: readonly string[];
+  sources: readonly SummarySource[];
+  /** Show every present source instead of only the first match. */
+  showAll?: boolean;
+}
+
+interface SummaryMatch extends SummarySource {
+  value: string;
+}
+
+interface SummaryValueProps {
+  fields: OcsfField[];
+  column: SummaryColumn;
 }
 
 interface EvidenceRowsProps {
@@ -49,13 +65,38 @@ interface FieldTableProps {
 }
 
 const SUMMARY_COLUMNS: SummaryColumn[] = [
-  { header: "User", paths: ["user.name", "actor.user.name"] },
-  { header: "Host", paths: ["dst_endpoint.hostname", "src_endpoint.hostname"] },
+  {
+    header: "User",
+    showAll: true,
+    sources: [
+      { path: "user.name", label: "user" },
+      { path: "actor.user.name", label: "actor.user" },
+    ],
+  },
+  {
+    header: "Host",
+    showAll: true,
+    sources: [
+      { path: "dst_endpoint.hostname", label: "dst" },
+      { path: "src_endpoint.hostname", label: "src" },
+    ],
+  },
   {
     header: "Status",
-    paths: ["status", "activity_name", "status_id", "type_uid"],
+    sources: [
+      { path: "status", label: "status" },
+      { path: "activity_name", label: "activity" },
+      { path: "status_id", label: "status_id" },
+      { path: "type_uid", label: "type_uid" },
+    ],
   },
-  { header: "Source IP", paths: ["src_endpoint.ip", "dst_endpoint.ip"] },
+  {
+    header: "Source IP",
+    sources: [
+      { path: "src_endpoint.ip", label: "src" },
+      { path: "dst_endpoint.ip", label: "dst" },
+    ],
+  },
 ];
 
 const STATUS_MILLISECONDS = 2_000;
@@ -190,8 +231,8 @@ function EvidenceRows({
           <TimeCell value={entry.at} timeZone={timeZone} now={now} />
         </TableCell>
         {SUMMARY_COLUMNS.map((column) => (
-          <TableCell key={column.header} className="font-mono">
-            {fieldValue(fields, column.paths)}
+          <TableCell key={column.header}>
+            <SummaryValue fields={fields} column={column} />
           </TableCell>
         ))}
       </TableRow>
@@ -227,6 +268,46 @@ function EvidenceRows({
       ) : null}
     </>
   );
+}
+
+function SummaryValue({ fields, column }: SummaryValueProps) {
+  const matches = summaryMatches(fields, column);
+  if (matches.length === 0) {
+    return <span className="font-mono">—</span>;
+  }
+  return (
+    <div className="flex flex-col gap-0.5">
+      {matches.map((match) => (
+        <span
+          key={match.path}
+          className="flex flex-wrap items-baseline gap-x-1.5"
+        >
+          <span className="font-mono break-all">{match.value}</span>{" "}
+          <span className="font-sans text-xs text-muted-foreground">
+            {match.label}
+          </span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function summaryMatches(
+  fields: OcsfField[],
+  column: SummaryColumn,
+): SummaryMatch[] {
+  const matches: SummaryMatch[] = [];
+  for (const source of column.sources) {
+    const match = fields.find((field) => field.path === source.path);
+    if (match === undefined || match.value === "") {
+      continue;
+    }
+    matches.push({ ...source, value: match.value });
+    if (column.showAll !== true) {
+      break;
+    }
+  }
+  return matches;
 }
 
 function FieldTable({ fields, onCopy }: FieldTableProps) {
@@ -301,16 +382,6 @@ function appendFields(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-function fieldValue(fields: OcsfField[], paths: readonly string[]): string {
-  for (const path of paths) {
-    const match = fields.find((field) => field.path === path);
-    if (match !== undefined && match.value !== "") {
-      return match.value;
-    }
-  }
-  return "—";
 }
 
 function toggled(current: ReadonlySet<string>, id: string): Set<string> {
