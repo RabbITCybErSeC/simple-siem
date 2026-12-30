@@ -309,6 +309,20 @@ func detectionRunRejected(t *testing.T, db *gorm.DB) (outcome, reason string) {
 	return outcome, reason
 }
 
+// permissionDenialOccurrences sums the collapsed permission-denial counters.
+func permissionDenialOccurrences(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	var count int64
+	err := db.Raw(`
+		SELECT COALESCE(sum(occurrence_count), 0)
+		FROM audit_event_counters
+		WHERE event_name = 'simple_siem.auth.permission_denied'`).Scan(&count).Error
+	if err != nil {
+		t.Fatalf("count permission denial occurrences: %v", err)
+	}
+	return count
+}
+
 func TestDetectionRuns(t *testing.T) {
 	fixture := newRuntimeFixture(t, roleSecurity, roleAnalyst)
 	windowEnd := time.Date(2026, 5, 11, 10, 15, 0, 0, time.UTC)
@@ -509,9 +523,7 @@ func TestDetectionRuns(t *testing.T) {
 			t.Fatalf("grant ANALYST detection:run: %v", err)
 		}
 		now := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
-		denials := countRows(t, fixture.db,
-			"SELECT count(*) FROM audit_events WHERE event_name = ? AND event_outcome = 'DENIED'",
-			"simple_siem.auth.permission_denied")
+		denials := permissionDenialOccurrences(t, fixture.db)
 
 		response := sendJSONWithHeaders(fixture.router, http.MethodPost,
 			"/api/v1/detections/"+runtimeDetectionID+"/runs", bearer(fixture.token(t, roleAnalyst)),
@@ -522,10 +534,8 @@ func TestDetectionRuns(t *testing.T) {
 		if count := countRows(t, fixture.db, "SELECT count(*) FROM detection_runs"); count != 0 {
 			t.Errorf("detection runs = %d, want 0", count)
 		}
-		if count := countRows(t, fixture.db,
-			"SELECT count(*) FROM audit_events WHERE event_name = ? AND event_outcome = 'DENIED'",
-			"simple_siem.auth.permission_denied"); count != denials+1 {
-			t.Errorf("denial audit events = %d, want %d", count, denials+1)
+		if count := permissionDenialOccurrences(t, fixture.db); count != denials+1 {
+			t.Errorf("permission denial occurrences = %d, want %d", count, denials+1)
 		}
 	})
 
