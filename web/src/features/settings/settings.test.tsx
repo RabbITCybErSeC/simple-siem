@@ -705,6 +705,49 @@ describe("login history", () => {
     expect(historyCalls.filter((url) => !url.includes("page=2")).length).toBeGreaterThanOrEqual(2);
   });
 
+  it("labels compact entries and keeps long IP and user agent values as text", async () => {
+    const longIpv6 = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
+    stubApi((method, url) => {
+      if (method === "GET" && url.pathname === "/api/v1/me") {
+        return jsonResponse(me());
+      }
+      if (method === "GET" && url.pathname === "/api/v1/me/login-history") {
+        return jsonResponse(
+          historyPage(
+            [
+              {
+                id: "entry-1",
+                createdAt: "2026-12-30T14:32:00Z",
+                outcome: "SUCCESS",
+                clientIp: longIpv6,
+                userAgent: LONG_AGENT,
+              },
+            ],
+            1,
+            1,
+            1,
+          ),
+        );
+      }
+      throw new Error(`unexpected ${method} ${url.pathname}`);
+    });
+    renderApp("/settings/history");
+    const table = await screen.findByRole("table", { name: "Login history" });
+    const value = await within(table).findByText(longIpv6);
+    const row = value.closest("tr");
+    expect(row).not.toBeNull();
+    if (row === null) {
+      throw new Error("login history entry is not in a row");
+    }
+    expect(within(row).getByText("Time:")).toBeInTheDocument();
+    expect(within(row).getByText("Outcome:")).toBeInTheDocument();
+    expect(within(row).getByText("IP address")).toBeInTheDocument();
+    expect(within(row).getByText("User agent")).toBeInTheDocument();
+    expect(within(row).getByText("Success")).toBeInTheDocument();
+    expect(within(row).getByText(LONG_AGENT)).toBeInTheDocument();
+    expect(within(row).queryByRole("img")).not.toBeInTheDocument();
+  });
+
   it("shows loading and empty states", async () => {
     let resolveHistory: ((response: Response) => void) | undefined;
     stubApi((method, url) => {

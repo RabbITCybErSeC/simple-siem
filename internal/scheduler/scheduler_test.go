@@ -1127,7 +1127,7 @@ func TestRunDetectionDoesNotRerunAWindowFinishedSinceTheTick(t *testing.T) {
 		schedulerDataset: {DatasetWatermark: finishedEnd},
 	}
 	fixture.loop.runDetection(registration, fixture.registry.Manifests["detection-fresh"],
-		watermarks, time.Now().UTC())
+		watermarks, time.Now().UTC(), nil)
 
 	runs := loadDetectionRuns(t, fixture.database, "detection-fresh")
 	if len(runs) != 1 {

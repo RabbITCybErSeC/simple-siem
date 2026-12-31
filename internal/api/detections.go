@@ -26,6 +26,51 @@ type detectionListResponse struct {
 	Data []detectionItem `json:"data"`
 }
 
+type detectionHistoryResponse struct {
+	Data       []detectionHistoryItem `json:"data"`
+	Pagination pagination             `json:"pagination"`
+}
+
+type detectionHistoryItem struct {
+	ID                    string  `json:"id"`
+	Status                string  `json:"status"`
+	Mode                  string  `json:"mode"`
+	Trigger               string  `json:"trigger"`
+	WindowStart           string  `json:"windowStart"`
+	WindowEnd             string  `json:"windowEnd"`
+	Revision              int     `json:"revision"`
+	RowsRead              int     `json:"rowsRead"`
+	Proposals             int     `json:"proposals"`
+	AlertsCreated         int     `json:"alertsCreated"`
+	AlertsMerged          int     `json:"alertsMerged"`
+	ProposalsDeduplicated int     `json:"proposalsDeduplicated"`
+	DurationMs            int64   `json:"durationMs"`
+	StartedAt             string  `json:"startedAt"`
+	FinishedAt            string  `json:"finishedAt"`
+	Error                 *string `json:"error"`
+}
+
+type detectionRuntimeResponse struct {
+	ID        string  `json:"id"`
+	Status    string  `json:"status"`
+	Reason    *string `json:"reason"`
+	Version   int     `json:"version"`
+	ChangedAt string  `json:"changedAt"`
+}
+
+type detectionEnableRequest struct {
+	Mode       string `json:"mode"`
+	Reason     string `json:"reason"`
+	ResumeFrom string `json:"resumeFrom"`
+	Version    *int   `json:"version"`
+}
+
+type detectionDisableRequest struct {
+	Reason        string `json:"reason"`
+	Version       *int   `json:"version"`
+	CancelRunning bool   `json:"cancelRunning"`
+}
+
 type detectionItem struct {
 	ID                  string            `json:"id"`
 	Name                string            `json:"name"`
@@ -40,6 +85,7 @@ type detectionItem struct {
 	Inputs              []detectionInput  `json:"inputs"`
 	InactiveReason      *string           `json:"inactiveReason"`
 	Running             bool              `json:"running"`
+	Version             int               `json:"version"`
 	ConsecutiveFailures int               `json:"consecutiveFailures"`
 	WindowWatermark     *string           `json:"windowWatermark"`
 	LastRun             *detectionRunItem `json:"lastRun"`
@@ -121,10 +167,13 @@ type fixtureEvidence struct {
 // simple-siem-tc3 removes the long run transaction.
 const maxManualDetectionWork = 2
 
+const maxDetectionRunPageSize = 50
+
 // Messages the manual detection routes return instead of raw internals.
 const (
 	detectionCapacityMessage = "too many detection runs in progress; try again later"
 	detectionEvaluateMessage = "detection evaluation failed"
+	detectionTimeoutMessage  = "evaluation timed out"
 )
 
 type detectionHandler struct {
@@ -175,7 +224,7 @@ func (handler detectionHandler) get(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	statuses, err := detection.Statuses(ctx, handler.auditDB, handler.registry)
+	states, err := detection.RuntimeStates(ctx, handler.auditDB, handler.registry)
 	if err != nil {
 		internalError(c, handler.logger, err)
 		return
@@ -196,9 +245,182 @@ func (handler detectionHandler) get(c *gin.Context) {
 		internalError(c, handler.logger, err)
 		return
 	}
-	item := handler.item(manifest, statuses[manifest.ID], lastRuns[manifest.ID],
-		progress[manifest.ID], watermarks)
+	running, err := handler.runningDetections(ctx, []string{manifest.ID})
+	if err != nil {
+		internalError(c, handler.logger, err)
+		return
+	}
+	item := handler.item(manifest, states[manifest.ID], lastRuns[manifest.ID],
+		progress[manifest.ID], watermarks, running[manifest.ID])
 	c.JSON(http.StatusOK, item)
+}
+
+func (handler detectionHandler) runs(c *gin.Context) {
+	query, ok := allowedQuery(c, "page", "pageSize")
+	if !ok {
+		return
+	}
+	manifest, found := handler.registry.Manifests[c.Param("detectionId")]
+	if !found {
+		writeError(c, http.StatusNotFound, codeNotFound, "detection not found")
+		return
+	}
+	page, pageSize, ok := parsePagination(c, query, maxDetectionRunPageSize)
+	if !ok {
+		return
+	}
+	records, total, err := detection.RunHistory(c.Request.Context(), handler.auditDB,
+		manifest.ID, page, pageSize)
+	if err != nil {
+		if errors.Is(err, detection.ErrInvalidHistoryPage) {
+			invalidParameter(c, "page")
+			return
+		}
+		internalError(c, handler.logger, err)
+		return
+	}
+	data := make([]detectionHistoryItem, 0, len(records))
+	for _, record := range records {
+		var sanitizedError *string
+		if record.Error != nil {
+			sanitized := sanitizeDetectionError(*record.Error)
+			sanitizedError = &sanitized
+		}
+		data = append(data, detectionHistoryItem{
+			ID:                    record.ID,
+			Status:                string(record.Status),
+			Mode:                  string(record.Mode),
+			Trigger:               string(record.Trigger),
+			WindowStart:           formatInstant(record.WindowStart),
+			WindowEnd:             formatInstant(record.WindowEnd),
+			Revision:              record.Revision,
+			RowsRead:              record.RowsRead,
+			Proposals:             record.Proposals,
+			AlertsCreated:         record.AlertsCreated,
+			AlertsMerged:          record.AlertsMerged,
+			ProposalsDeduplicated: record.ProposalsDeduplicated,
+			DurationMs:            record.DurationMs,
+			StartedAt:             formatInstant(record.StartedAt),
+			FinishedAt:            formatInstant(record.FinishedAt),
+			Error:                 sanitizedError,
+		})
+	}
+	c.JSON(http.StatusOK, detectionHistoryResponse{
+		Data:       data,
+		Pagination: newPagination(page, pageSize, total),
+	})
+}
+
+func (handler detectionHandler) enable(c *gin.Context) {
+	manifest, found := handler.registry.Manifests[c.Param("detectionId")]
+	if !found {
+		writeError(c, http.StatusNotFound, codeNotFound, "detection not found")
+		return
+	}
+	var request detectionEnableRequest
+	if !decodeJSONBody(c, &request) {
+		return
+	}
+	if request.Mode != "ENABLED" && request.Mode != "SHADOW" {
+		invalidParameter(c, "mode")
+		return
+	}
+	version, ok := requiredRuntimeVersion(c, request.Version)
+	if !ok {
+		return
+	}
+	handler.changeMode(c, manifest, detection.ModeChange{
+		Target:     request.Mode,
+		Reason:     request.Reason,
+		ResumeFrom: request.ResumeFrom,
+		Version:    version,
+	})
+}
+
+func (handler detectionHandler) disable(c *gin.Context) {
+	manifest, found := handler.registry.Manifests[c.Param("detectionId")]
+	if !found {
+		writeError(c, http.StatusNotFound, codeNotFound, "detection not found")
+		return
+	}
+	var request detectionDisableRequest
+	if !decodeJSONBody(c, &request) {
+		return
+	}
+	if request.CancelRunning {
+		writeError(c, http.StatusConflict, codeStateConflict,
+			"canceling an active run is not supported")
+		return
+	}
+	version, ok := requiredRuntimeVersion(c, request.Version)
+	if !ok {
+		return
+	}
+	handler.changeMode(c, manifest, detection.ModeChange{
+		Target:  "DISABLED",
+		Reason:  request.Reason,
+		Version: version,
+	})
+}
+
+func (handler detectionHandler) changeMode(c *gin.Context, manifest config.DetectionManifest,
+	change detection.ModeChange) {
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	client := clientInfo(c)
+	change.ActorID = actor.UserID
+	event := audit.Event{
+		ActorType:      "USER",
+		ActorID:        &actor.UserID,
+		ActorSessionID: &actor.SessionID,
+		RequestID:      client.RequestID,
+		SourceIP:       client.IP,
+	}
+	state, err := detection.ChangeMode(c.Request.Context(), handler.auditDB, manifest, change, event)
+	if err != nil {
+		switch {
+		case errors.Is(err, detection.ErrInvalidReason):
+			message := strings.TrimPrefix(err.Error(), detection.ErrInvalidReason.Error()+": ")
+			writeError(c, http.StatusBadRequest, codeValidationError, message)
+		case errors.Is(err, detection.ErrInvalidMode):
+			invalidParameter(c, "mode")
+		case errors.Is(err, detection.ErrInvalidResumeFrom):
+			invalidParameter(c, "resumeFrom")
+		case errors.Is(err, detection.ErrModeUnchanged):
+			writeError(c, http.StatusConflict, codeStateConflict, err.Error())
+		case errors.Is(err, detection.ErrVersionConflict):
+			writeError(c, http.StatusConflict, codeVersionConflict, err.Error())
+		default:
+			internalError(c, handler.logger, err)
+		}
+		return
+	}
+	changedAt := ""
+	if state.ChangedAt != nil {
+		changedAt = formatInstant(*state.ChangedAt)
+	}
+	c.JSON(http.StatusOK, detectionRuntimeResponse{
+		ID:        manifest.ID,
+		Status:    state.Status,
+		Reason:    state.Reason,
+		Version:   state.Version,
+		ChangedAt: changedAt,
+	})
+}
+
+func requiredRuntimeVersion(c *gin.Context, version *int) (int, bool) {
+	if version == nil || *version < 0 {
+		invalidParameter(c, "version")
+		return 0, false
+	}
+	return *version, true
+}
+
+func (handler detectionHandler) runningDetections(ctx context.Context,
+	detectionIDs []string) (map[string]bool, error) {
+	if handler.runner == nil {
+		return map[string]bool{}, nil
+	}
+	return handler.runner.Running(ctx, detectionIDs)
 }
 
 func (handler detectionHandler) run(c *gin.Context) {
@@ -307,9 +529,14 @@ func sanitizeDetectionError(message string) string {
 	switch {
 	case strings.HasPrefix(message, "panic:"):
 		return detection.PanicMessage
-	case strings.Contains(message, "budget exceeded"),
-		strings.Contains(message, "timed out"),
-		message == detection.ErrServerShutdown.Error():
+	case strings.HasPrefix(message, "evaluation timed out"):
+		return detectionTimeoutMessage
+	case strings.Contains(message, "budget exceeded"):
+		return message
+	case message == detection.ErrServerShutdown.Error(),
+		message == detection.SkipReasonFailedAttempts,
+		message == detection.SkipReasonRetention,
+		message == detection.SkipReasonDisabled:
 		return message
 	default:
 		return detectionEvaluateMessage
@@ -485,7 +712,7 @@ func (handler detectionHandler) items(ctx context.Context) ([]detectionItem, err
 	for _, id := range handler.ids {
 		manifests = append(manifests, handler.registry.Manifests[id])
 	}
-	statuses, err := detection.Statuses(ctx, handler.auditDB, handler.registry)
+	states, err := detection.RuntimeStates(ctx, handler.auditDB, handler.registry)
 	if err != nil {
 		return nil, err
 	}
@@ -501,10 +728,14 @@ func (handler detectionHandler) items(ctx context.Context) ([]detectionItem, err
 	if err != nil {
 		return nil, err
 	}
+	running, err := handler.runningDetections(ctx, handler.ids)
+	if err != nil {
+		return nil, err
+	}
 	items := make([]detectionItem, 0, len(handler.ids))
 	for _, id := range handler.ids {
-		item := handler.item(handler.registry.Manifests[id], statuses[id], lastRuns[id],
-			progress[id], watermarks)
+		item := handler.item(handler.registry.Manifests[id], states[id], lastRuns[id],
+			progress[id], watermarks, running[id])
 		items = append(items, item)
 	}
 	return items, nil
@@ -523,8 +754,8 @@ func detectionDatasets(manifests []config.DetectionManifest) []string {
 
 // item composes one detection's manifest, runtime status, and inputs.
 func (handler detectionHandler) item(manifest config.DetectionManifest,
-	status string, lastRun detection.RunSummary, progress detection.Progress,
-	watermarks map[string]dataset.Watermark) detectionItem {
+	state detection.RuntimeState, lastRun detection.RunSummary, progress detection.Progress,
+	watermarks map[string]dataset.Watermark, isRunning bool) detectionItem {
 	_, inactive := handler.registry.Inactive[manifest.ID]
 	windowWatermark := detectionWindowWatermark(inactive, manifest, watermarks)
 	item := detectionItem{
@@ -534,9 +765,11 @@ func (handler detectionHandler) item(manifest config.DetectionManifest,
 		Owner:               manifest.Owner,
 		Severity:            manifest.Severity,
 		Tags:                nonNilStrings(manifest.Tags),
-		Status:              status,
+		Status:              state.Status,
 		Health:              detectionHealth(inactive, windowWatermark, progress),
 		ActiveVersion:       manifest.Version,
+		Running:             isRunning,
+		Version:             state.Version,
 		ConsecutiveFailures: progress.Failures,
 		WindowWatermark:     windowWatermark,
 		RiskDescription:     manifest.RiskDescription,
@@ -550,9 +783,6 @@ func (handler detectionHandler) item(manifest config.DetectionManifest,
 			CoalesceWindow: formatDuration(time.Duration(manifest.Alerting.CoalesceWindow)),
 			MaxAlertSpan:   formatDuration(time.Duration(manifest.Alerting.MaxAlertSpan)),
 		},
-	}
-	if handler.runner != nil {
-		item.Running = handler.runner.IsRunning(manifest.ID)
 	}
 	if manifest.Window.Every != 0 {
 		every := formatDuration(time.Duration(manifest.Window.Every))

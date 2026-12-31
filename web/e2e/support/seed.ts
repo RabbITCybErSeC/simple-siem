@@ -175,6 +175,14 @@ export async function setDetectionState(
   await runSeedCommand(["detection-state", "--state", state]);
 }
 
+export async function seedDetectionHistory(count: number): Promise<void> {
+  await runSeedCommand(["detection-history", "--count", String(count)]);
+}
+
+export async function rewindDetection(minutes = 10): Promise<void> {
+  await runSeedCommand(["detection-rewind", "--minutes", String(minutes)]);
+}
+
 export async function addCase(
   title: string,
   severity: CaseSeverity,

@@ -63,6 +63,7 @@ export interface DetectionItem {
   inputs: DetectionInput[];
   inactiveReason: string | null;
   running: boolean;
+  version: number;
   consecutiveFailures: number;
   windowWatermark: string | null;
   lastRun: DetectionRunSummary | null;
@@ -74,4 +75,43 @@ export interface DetectionItem {
 
 export interface DetectionListResponse {
   data: DetectionItem[];
+}
+
+export interface DetectionHistoryItem {
+  id: string;
+  status: DetectionRunStatus;
+  mode: "ENABLED" | "SHADOW";
+  trigger: "SCHEDULED" | "MANUAL";
+  windowStart: string;
+  windowEnd: string;
+  revision: number;
+  rowsRead: number;
+  proposals: number;
+  alertsCreated: number;
+  alertsMerged: number;
+  proposalsDeduplicated: number;
+  durationMs: number;
+  startedAt: string;
+  finishedAt: string;
+  error: string | null;
+}
+
+export interface DetectionHistoryResponse {
+  data: DetectionHistoryItem[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    totalPages: number;
+  };
+}
+
+export type DetectionMode = "ENABLED" | "SHADOW" | "DISABLED";
+
+export interface DetectionRuntimeResponse {
+  id: string;
+  status: DetectionStatus;
+  reason: string | null;
+  version: number;
+  changedAt: string;
 }

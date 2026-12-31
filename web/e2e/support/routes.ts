@@ -126,6 +126,9 @@ const ROUTES = [
 
   route("GET /detections"),
   route("GET /detections/:detectionId"),
+  route("GET /detections/:detectionId/runs", ["page", "pageSize"]),
+  route("POST /detections/:detectionId/enable"),
+  route("POST /detections/:detectionId/disable"),
 ];
 
 function route(spec: string, parameters: readonly string[] = []): DocumentedRoute {

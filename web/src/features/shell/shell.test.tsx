@@ -331,6 +331,78 @@ describe("Detections navigation", () => {
     fireEvent.change(input, { target: { value: "users" } });
     expect(await screen.findByText("Go to Users")).toBeInTheDocument();
   });
+
+  it("removes Detections navigation when the permission is revoked on refresh", async () => {
+    let permissionGranted = true;
+    let detectionRequests = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<FetchFunction>(async (input) => {
+        const path = new URL(input.toString(), "http://localhost").pathname;
+        if (path === "/api/v1/me") {
+          return new Response(
+            JSON.stringify({
+              id: "user_1",
+              email: "analyst@example.test",
+              displayName: "Alice Analyst",
+              roles: ["ANALYST"],
+              permissions: permissionGranted ? ["detection:read"] : [],
+              avatarUpdatedAt: null,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/v1/detections") {
+          detectionRequests += 1;
+          if (!permissionGranted) {
+            return new Response(
+              JSON.stringify({
+                error: { code: "FORBIDDEN", message: "permission denied" },
+              }),
+              {
+                status: 403,
+                headers: { "Content-Type": "application/json" },
+              },
+            );
+          }
+          return new Response(JSON.stringify({ data: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        throw new Error(`unexpected request ${path}`);
+      }),
+    );
+    const router = createMemoryRouter(routes, {
+      initialEntries: ["/detections"],
+    });
+    const queryClient = createQueryClient(() => undefined);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+    await screen.findByRole("heading", { name: "Detections" });
+    expect(screen.getByRole("link", { name: "Detections" })).toBeVisible();
+
+    permissionGranted = false;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+    expect(
+      await screen.findByText(
+        "You do not have permission to view detections.",
+      ),
+    ).toBeVisible();
+    await waitFor(() => {
+      expect(screen.queryByRole("link", { name: "Detections" })).toBeNull();
+    });
+    expect(detectionRequests).toBeGreaterThanOrEqual(2);
+
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    const input = await screen.findByPlaceholderText("Type a command…");
+    fireEvent.change(input, { target: { value: "detections" } });
+    expect(await screen.findByText("No results.")).toBeInTheDocument();
+  });
 });
 
 describe("CommandPalette and shortcuts", () => {

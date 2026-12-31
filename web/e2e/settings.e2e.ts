@@ -1,4 +1,4 @@
-import type { APIRequestContext, Page } from "@playwright/test";
+import type { APIRequestContext, Locator, Page } from "@playwright/test";
 import { expectAccessible } from "./support/accessibility.ts";
 import { API_PREFIX } from "./support/routes.ts";
 import {
@@ -14,12 +14,26 @@ import {
 } from "./support/test.ts";
 
 const PASSWORD = TEST_USERS.analyst.password;
+const LONG_HISTORY_AGENT =
+  "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36 Edg/141.0.0.0 " +
+  "CustomBuild/" +
+  "A".repeat(120);
+const LONG_IPV6 = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAF0lEQVR4nGNgCFjw/z8Qw2kUDggTVAEAHOsm6aTB0egAAAAASUVORK5CYII=";
 
-async function signInAs(page: Page, email: string): Promise<void> {
+async function signInAs(
+  page: Page,
+  email: string,
+  userAgent?: string,
+): Promise<void> {
+  const headers =
+    userAgent === undefined
+      ? BROWSER_HEADERS
+      : { ...BROWSER_HEADERS, "User-Agent": userAgent };
   const response = await page.request.post(`${API_PREFIX}/auth/login`, {
-    headers: BROWSER_HEADERS,
+    headers,
     data: { email, password: PASSWORD },
   });
   expect(response.status(), `sign in as ${email}`).toBe(200);
@@ -313,6 +327,131 @@ test("shows attributed login history and isolates another account", async ({
   await otherContext.close();
 });
 
+test("login history reflows long entries at phone width without sideways scrolling", async ({
+  page,
+  request,
+}) => {
+  const email = "settings-reflow@example.test";
+  await signIn(request, "admin");
+  await createUser(request, email, "Rhea Reflow");
+  for (let index = 0; index < 20; index += 1) {
+    const older = await page.request.post(`${API_PREFIX}/auth/login`, {
+      headers: { ...BROWSER_HEADERS, "User-Agent": `Reflow Device/${index}` },
+      data: { email, password: PASSWORD },
+    });
+    expect(older.status(), `older login ${index}`).toBe(200);
+  }
+  await signInAs(page, email, LONG_HISTORY_AGENT);
+
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await page.goto("/settings/history");
+  await expect(
+    page.getByRole("heading", { name: "My login history" }),
+  ).toBeVisible();
+  const desktopTable = page.getByRole("table", { name: "Login history" });
+  await expect(desktopTable).toBeVisible();
+  await expect(
+    desktopTable.getByRole("columnheader", { name: "User agent" }),
+  ).toBeVisible();
+  const desktopRow = desktopTable
+    .locator("tbody tr")
+    .filter({ hasText: LONG_HISTORY_AGENT });
+  await expect(desktopRow).toBeVisible();
+  await expect(
+    desktopRow.getByText("User agent", { exact: true }),
+  ).toBeHidden();
+  await expectNoSideScroll(
+    page,
+    "desktop login history has no page side scroll",
+  );
+
+  await page.setViewportSize(VIEWPORTS.phone);
+  await page.goto("/settings/history");
+  const table = page.getByRole("table", { name: "Login history" });
+  await expect(table).toBeVisible();
+  const region = page.getByRole("region", { name: "Login history" });
+  const row = table.locator("tbody tr").filter({ hasText: LONG_HISTORY_AGENT });
+  await expect(row).toBeVisible();
+  await expect(row.getByText("IP address", { exact: true })).toBeVisible();
+  await expect(row.getByText("User agent", { exact: true })).toBeVisible();
+  await expect(table.locator("thead")).toBeHidden();
+
+  const checkRegion = async (message: string): Promise<void> => {
+    const { scrollWidth, clientWidth } = await region.evaluate((element) => ({
+      scrollWidth: element.scrollWidth,
+      clientWidth: element.clientWidth,
+    }));
+    expect(scrollWidth, message).toBeLessThanOrEqual(clientWidth);
+  };
+  const checkInsideViewport = async (
+    locator: Locator,
+    label: string,
+  ): Promise<void> => {
+    const box = await locator.boundingBox();
+    expect(box, `${label} has a layout box`).not.toBeNull();
+    if (box === null) {
+      return;
+    }
+    expect(box.x, `${label} starts inside the viewport`).toBeGreaterThanOrEqual(0);
+    expect(
+      box.x + box.width,
+      `${label} ends inside the viewport`,
+    ).toBeLessThanOrEqual(VIEWPORTS.phone.width);
+  };
+
+  await checkRegion("phone login history does not scroll sideways");
+  await expectNoSideScroll(page, "phone login history has no page side scroll");
+  const agent = row.getByText(LONG_HISTORY_AGENT, { exact: true });
+  await checkInsideViewport(agent, "the complete user agent");
+  const agentOverflow = await agent.evaluate((element) => ({
+    scrollWidth: element.scrollWidth,
+    clientWidth: element.clientWidth,
+  }));
+  expect(
+    agentOverflow.scrollWidth,
+    "the complete user agent wraps inside its cell",
+  ).toBeLessThanOrEqual(agentOverflow.clientWidth);
+  await checkInsideViewport(
+    row.getByText("Success", { exact: true }),
+    "the outcome",
+  );
+  await checkInsideViewport(
+    row.getByText(/127\.0\.0\.1|::1/).first(),
+    "the client IP",
+  );
+
+  // The e2e server listens on IPv4 loopback, so substitute a legacy long IPv6
+  // value in the rendered cell to measure its wrapping in the real browser.
+  const ip = row.getByText(/127\.0\.0\.1|::1/).first();
+  await ip.evaluate((element, value) => {
+    element.textContent = value;
+  }, LONG_IPV6);
+  const ipCell = row.getByText(LONG_IPV6, { exact: true });
+  await expect(ipCell).toBeVisible();
+  await checkInsideViewport(ipCell, "the long IPv6 address");
+  const ipOverflow = await ipCell.evaluate((element) => ({
+    scrollWidth: element.scrollWidth,
+    clientWidth: element.clientWidth,
+  }));
+  expect(
+    ipOverflow.scrollWidth,
+    "the long IPv6 address wraps inside its cell",
+  ).toBeLessThanOrEqual(ipOverflow.clientWidth);
+  await checkRegion("long IPv6 does not widen the login history");
+  await expectAccessible(page);
+
+  const nextPage = page.getByRole("button", { name: "Next page" });
+  await nextPage.focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/settings\/history\?page=2$/);
+  await expect(table.locator("tbody tr")).toHaveCount(1);
+  const previousPage = page.getByRole("button", { name: "Previous page" });
+  await previousPage.focus();
+  await page.keyboard.press("Space");
+  await expect(page).toHaveURL(/\/settings\/history$/);
+  await expect(row).toBeVisible();
+});
+
 test("settings screens are accessible at desktop and phone sizes in both themes", async ({
   page,
   request,
@@ -321,6 +460,7 @@ test("settings screens are accessible at desktop and phone sizes in both themes"
   await signIn(request, "admin");
   await createUser(request, email, "Vera Visual");
   await signInAs(page, email);
+  await signInAs(page, email, LONG_HISTORY_AGENT);
 
   const screens = [
     { path: "/settings/profile", heading: "My profile", ready: "Display name" },
@@ -362,6 +502,23 @@ test("settings screens are accessible at desktop and phone sizes in both themes"
           path: `test-results/settings-${slug}-${viewport.size.width}-${scheme}.png`,
           fullPage: true,
         });
+        if (screen.path === "/settings/history") {
+          const region = page.getByRole("region", { name: "Login history" });
+          const { scrollWidth, clientWidth } = await region.evaluate(
+            (element) => ({
+              scrollWidth: element.scrollWidth,
+              clientWidth: element.clientWidth,
+            }),
+          );
+          expect(
+            scrollWidth,
+            `login history at ${viewport.name} ${scheme} does not scroll sideways`,
+          ).toBeLessThanOrEqual(clientWidth);
+          await page.screenshot({
+            path: `test-results/history-reflow-${viewport.size.width}-${scheme}.png`,
+            fullPage: true,
+          });
+        }
       }
     }
   }

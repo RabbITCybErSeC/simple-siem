@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
@@ -72,9 +71,6 @@ type Runner struct {
 	Registry Registry
 	Logger   *slog.Logger
 	Alerts   *alerts.Service
-
-	activeMutex sync.Mutex
-	active      map[string]int
 }
 
 func (failure inactiveError) Error() string {
@@ -138,14 +134,22 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 
 	var result RunResult
 	var startedAt time.Time
+	var activityID string
+	defer func() {
+		if activityID != "" {
+			runner.clearActivity(activityID)
+		}
+	}()
 	// shortcut: evaluation holds the window-lock transaction (one pooled connection per run for up to the evaluation budget); reserve the revision in a short transaction and evaluate outside it when the Phase 3 scheduler runs detections concurrently (bead simple-siem-tc3).
 	err = runner.Database.WithContext(transactionContext).Transaction(func(transaction *gorm.DB) error {
 		revision, err := reserveRun(transaction, manifest, windowStart, windowEnd, runAllowance, options.NoWait)
 		if err != nil {
 			return err
 		}
-		runner.beginRun(manifest.ID)
-		defer runner.endRun(manifest.ID)
+		activityID, err = runner.beginActivity(transactionContext, manifest, trigger, windowStart, windowEnd)
+		if err != nil {
+			return err
+		}
 
 		window := Window{
 			Start:    windowStart,
@@ -185,6 +189,7 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 		}
 		result.DurationMs = finishedAt.Sub(startedAt).Milliseconds()
 		run := runRow{
+			ID:               activityID,
 			DetectionID:      manifest.ID,
 			DetectionVersion: manifest.Version,
 			Status:           string(result.Status),
@@ -336,7 +341,8 @@ func (runner *Runner) RecordSkip(ctx context.Context, registration Registration,
 	if err != nil {
 		return RunResult{}, fmt.Errorf("detection manifest: %w", err)
 	}
-	if reason != SkipReasonFailedAttempts && reason != SkipReasonRetention {
+	if reason != SkipReasonFailedAttempts && reason != SkipReasonRetention &&
+		reason != SkipReasonDisabled {
 		return RunResult{}, fmt.Errorf("%w: %q", ErrInvalidSkipReason, reason)
 	}
 	if windowStart.Nanosecond() != 0 || windowEnd.Nanosecond() != 0 {
@@ -605,38 +611,6 @@ func formatInstant(value time.Time) string {
 	return value.UTC().Format(time.RFC3339)
 }
 
-// IsRunning reports whether this runner is evaluating a window of the
-// detection right now.
-// shortcut: active runs are tracked per process; multi-replica reads can miss
-// a run started by another replica until run rows record starts.
-func (runner *Runner) IsRunning(detectionID string) bool {
-	if runner == nil {
-		return false
-	}
-	runner.activeMutex.Lock()
-	defer runner.activeMutex.Unlock()
-	return runner.active[detectionID] > 0
-}
-
-func (runner *Runner) beginRun(detectionID string) {
-	runner.activeMutex.Lock()
-	defer runner.activeMutex.Unlock()
-	if runner.active == nil {
-		runner.active = make(map[string]int)
-	}
-	runner.active[detectionID]++
-}
-
-func (runner *Runner) endRun(detectionID string) {
-	runner.activeMutex.Lock()
-	defer runner.activeMutex.Unlock()
-	if runner.active[detectionID] <= 1 {
-		delete(runner.active, detectionID)
-		return
-	}
-	runner.active[detectionID]--
-}
-
 // RunBound is the longest a NoWait run can take: the evaluation budget plus
 // the persistence allowance. The API compares it with the write timeout.
 func RunBound(manifest config.DetectionManifest) time.Duration {
@@ -697,8 +671,8 @@ func ScheduledProgress(ctx context.Context, db *gorm.DB, detectionIDs []string) 
 	// (design D4). Shutdown-interrupted runs are neither failures nor retry
 	// anchors: the window is retried on restart.
 	array, arguments := database.TextArray(detectionIDs)
-	arguments = append(arguments, SkipReasonFailedAttempts, SkipReasonRetention,
-		SkipReasonFailedAttempts, SkipReasonRetention, ErrServerShutdown.Error())
+	arguments = append(arguments, SkipReasonFailedAttempts, SkipReasonRetention, SkipReasonDisabled,
+		SkipReasonFailedAttempts, SkipReasonRetention, SkipReasonDisabled, ErrServerShutdown.Error())
 	var rows []progressRow
 	err := db.WithContext(ctx).Raw(`
 		SELECT ids.detection_id, done.window_end AS last_done,
@@ -708,7 +682,7 @@ func ScheduledProgress(ctx context.Context, db *gorm.DB, detectionIDs []string) 
 		LEFT JOIN LATERAL (
 			SELECT window_end, started_at FROM detection_runs
 			WHERE detection_id = ids.detection_id AND trigger = 'SCHEDULED'
-			  AND (status = 'OK' OR error IN (?, ?))
+			  AND (status = 'OK' OR error IN (?, ?, ?))
 			ORDER BY started_at DESC, id DESC LIMIT 1
 		) AS done ON true
 		LEFT JOIN LATERAL (
@@ -716,7 +690,7 @@ func ScheduledProgress(ctx context.Context, db *gorm.DB, detectionIDs []string) 
 			FROM detection_runs
 			WHERE detection_id = ids.detection_id AND trigger = 'SCHEDULED'
 			  AND status <> 'OK' AND error IS DISTINCT FROM ? AND error IS DISTINCT FROM ?
-			  AND error IS DISTINCT FROM ?
+			  AND error IS DISTINCT FROM ? AND error IS DISTINCT FROM ?
 			  AND (done.started_at IS NULL OR started_at > done.started_at)
 			GROUP BY window_end ORDER BY window_end LIMIT 1
 		) AS pending ON true`, arguments...).Scan(&rows).Error

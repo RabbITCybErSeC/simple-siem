@@ -11,7 +11,7 @@ import {
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { routes } from "../../App";
-import type { DetectionItem } from "./types";
+import type { DetectionHistoryItem, DetectionItem } from "./types";
 
 type FetchFunction = (
   input: RequestInfo | URL,
@@ -21,20 +21,26 @@ type FetchFunction = (
 interface RecordedRequest {
   method: string;
   path: string;
+  body?: unknown;
 }
 
 interface RenderOptions {
-  me?: () => Response;
   responses?: (() => Response | Promise<Response>)[];
+  historyResponses?: (() => Response | Promise<Response>)[];
+  mutationResponses?: (() => Response | Promise<Response>)[];
+  meResponses?: (() => Response | Promise<Response>)[];
   path?: string;
+  permissions?: string[];
 }
+
+const DETECTION_ID = "brute-force-then-success";
 
 const USER = {
   id: "user_1",
   email: "analyst@example.test",
   displayName: "Alice Analyst",
   roles: ["ANALYST"],
-  permissions: ["case:read", "detection:read"],
+  permissions: ["case:read", "detection:read", "detection:write"],
   avatarUpdatedAt: null,
 };
 
@@ -58,6 +64,7 @@ const DETECTION: DetectionItem = {
   ],
   inactiveReason: null,
   running: false,
+  version: 1,
   consecutiveFailures: 0,
   windowWatermark: "2026-12-30T14:00:00Z",
   lastRun: {
@@ -104,39 +111,125 @@ function detectionResponse(overrides: Partial<DetectionItem> = {}): Response {
   return jsonResponse({ data: [{ ...DETECTION, ...overrides }] });
 }
 
+const HISTORY_RUN: DetectionHistoryItem = {
+  id: "run_history_1",
+  status: "OK",
+  mode: "SHADOW",
+  trigger: "SCHEDULED",
+  windowStart: "2026-12-30T14:10:00Z",
+  windowEnd: "2026-12-30T14:25:00Z",
+  revision: 1,
+  rowsRead: 12,
+  proposals: 1,
+  alertsCreated: 0,
+  alertsMerged: 0,
+  proposalsDeduplicated: 0,
+  durationMs: 842,
+  startedAt: "2026-12-30T14:25:00Z",
+  finishedAt: "2026-12-30T14:25:00.842Z",
+  error: null,
+};
+
+function historyResponse(
+  overrides: {
+    data?: DetectionHistoryItem[];
+    page?: number;
+    totalItems?: number;
+    totalPages?: number;
+  } = {},
+): Response {
+  const data = overrides.data ?? [HISTORY_RUN];
+  return jsonResponse({
+    data,
+    pagination: {
+      page: overrides.page ?? 1,
+      pageSize: 20,
+      totalItems: overrides.totalItems ?? data.length,
+      totalPages: overrides.totalPages ?? 1,
+    },
+  });
+}
+
+function runtimeResponse(
+  status = "SHADOW",
+  version = 2,
+): Response {
+  return jsonResponse({
+    id: DETECTION_ID,
+    status,
+    reason: "Observe first",
+    version,
+    changedAt: "2026-12-30T14:30:00Z",
+  });
+}
+
 class ResizeObserverStub {
   observe() {}
   unobserve() {}
   disconnect() {}
 }
 
+function takeResponder(
+  responders: (() => Response | Promise<Response>)[],
+  index: number,
+): () => Response | Promise<Response> {
+  return (
+    responders[Math.min(index, responders.length - 1)] ??
+    (() => jsonResponse({}))
+  );
+}
+
 function renderDetections({
-  me = () => jsonResponse(USER),
   responses = [() => detectionResponse()],
+  historyResponses = [() => historyResponse()],
+  mutationResponses = [() => runtimeResponse()],
+  meResponses = [() => jsonResponse(USER)],
   path = "/detections",
+  permissions,
 }: RenderOptions = {}) {
   const requests: RecordedRequest[] = [];
-  let responseIndex = 0;
+  const counters = { detections: 0, history: 0, mutation: 0, me: 0 };
   vi.stubGlobal(
     "fetch",
     vi.fn<FetchFunction>(async (input, init) => {
       const url = new URL(input.toString(), "http://localhost");
       if (url.pathname === "/api/v1/me") {
-        return me();
+        if (permissions !== undefined) {
+          return jsonResponse({ ...USER, permissions });
+        }
+        const responder = takeResponder(meResponses, counters.me);
+        counters.me += 1;
+        return responder();
       }
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       requests.push({
-        method: init?.method ?? "GET",
+        method,
         path: `${url.pathname}${url.search}`,
+        body,
       });
-      if (url.pathname !== "/api/v1/detections") {
-        throw new Error(`unexpected request ${url.pathname}`);
+      if (url.pathname === "/api/v1/detections" && method === "GET") {
+        const responder = takeResponder(responses, counters.detections);
+        counters.detections += 1;
+        return responder();
       }
-      const responder =
-        responses[Math.min(responseIndex, responses.length - 1)];
-      responseIndex += 1;
-      return responder === undefined
-        ? detectionResponse()
-        : responder();
+      if (
+        method === "GET" &&
+        /^\/api\/v1\/detections\/[^/]+\/runs$/.test(url.pathname)
+      ) {
+        const responder = takeResponder(historyResponses, counters.history);
+        counters.history += 1;
+        return responder();
+      }
+      if (
+        url.pathname === `/api/v1/detections/${DETECTION_ID}/enable` ||
+        url.pathname === `/api/v1/detections/${DETECTION_ID}/disable`
+      ) {
+        const responder = takeResponder(mutationResponses, counters.mutation);
+        counters.mutation += 1;
+        return responder();
+      }
+      throw new Error(`unexpected request ${method} ${url.pathname}`);
     }),
   );
   const router = createMemoryRouter(routes, { initialEntries: [path] });
@@ -153,8 +246,20 @@ function renderDetections({
   return { requests, router, queryClient };
 }
 
+async function chooseOption(
+  trigger: HTMLElement,
+  name: string,
+): Promise<void> {
+  fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse" });
+  fireEvent.click(await screen.findByRole("option", { name }));
+}
+
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+  Element.prototype.scrollIntoView = vi.fn();
+  HTMLElement.prototype.hasPointerCapture = vi.fn(() => false);
+  HTMLElement.prototype.setPointerCapture = vi.fn();
+  HTMLElement.prototype.releasePointerCapture = vi.fn();
   vi.stubGlobal(
     "matchMedia",
     vi.fn((query: string) => ({
@@ -394,6 +499,9 @@ describe("Detections page", () => {
       expect(requests).toHaveLength(2);
     });
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(requests).toHaveLength(3);
+    });
     expect(
       await screen.findByText(
         "You do not have permission to view detections.",
@@ -425,13 +533,15 @@ describe("Detections page", () => {
     let hasDetectionRead = true;
     renderDetections({
       path: "/detections/brute-force-then-success",
-      me: () =>
-        jsonResponse({
-          ...USER,
-          permissions: hasDetectionRead
-            ? ["case:read", "detection:read"]
-            : ["case:read"],
-        }),
+      meResponses: [
+        () =>
+          jsonResponse({
+            ...USER,
+            permissions: hasDetectionRead
+              ? ["case:read", "detection:read"]
+              : ["case:read"],
+          }),
+      ],
       responses: [
         () => detectionResponse(),
         () => errorResponse(403, "FORBIDDEN", "permission denied"),
@@ -505,6 +615,43 @@ describe("Detections page", () => {
     ).toHaveAttribute("href", "/detections");
   });
 
+  it.each([
+    {
+      label: "an unknown detection",
+      path: "/detections/missing?tab=runs",
+    },
+    {
+      label: "a malformed detection id",
+      path: `/detections/${encodeURIComponent('bad"id')}?tab=runs`,
+    },
+  ])("does not request run history for $label", async ({ path }) => {
+    const { requests } = renderDetections({ path });
+
+    expect(
+      await screen.findByRole("heading", { name: "Detection unavailable" }),
+    ).toBeVisible();
+    await waitFor(() => {
+      expect(requests.map((request) => request.path)).toEqual([
+        "/api/v1/detections",
+      ]);
+    });
+  });
+
+  it("encodes the selected detection id in run-history requests", async () => {
+    const detectionId = 'flow"id?x';
+    const { requests } = renderDetections({
+      path: `/detections/${encodeURIComponent(detectionId)}?tab=runs`,
+      responses: [
+        () => jsonResponse({ data: [{ ...DETECTION, id: detectionId }] }),
+      ],
+    });
+
+    await screen.findByRole("table", { name: "Run history" });
+    expect(requests.map((request) => request.path)).toContain(
+      `/api/v1/detections/${encodeURIComponent(detectionId)}/runs?page=1&pageSize=20`,
+    );
+  });
+
   it("returns from a malformed detection URL without a selector error", async () => {
     const { router } = renderDetections({
       path: `/detections/${encodeURIComponent('bad"id')}`,
@@ -542,5 +689,554 @@ describe("Detections page", () => {
     await waitFor(() => {
       expect(rowLink).toHaveFocus();
     });
+  });
+
+  it("loads bounded run history and paginates while keeping recorded modes", async () => {
+    const { requests, router } = renderDetections({
+      path: `/detections/${DETECTION_ID}`,
+      historyResponses: [
+        () =>
+          historyResponse({
+            data: [
+              {
+                ...HISTORY_RUN,
+                id: "run_failed",
+                status: "FAILED",
+                mode: "ENABLED",
+                startedAt: "2026-12-30T14:25:00Z",
+                error: "detection evaluation failed",
+              },
+              HISTORY_RUN,
+            ],
+            page: 1,
+            totalItems: 25,
+            totalPages: 2,
+          }),
+        () =>
+          historyResponse({
+            data: [
+              {
+                ...HISTORY_RUN,
+                id: "run_page_2",
+                mode: "ENABLED",
+                startedAt: "2026-12-30T13:25:00Z",
+              },
+            ],
+            page: 2,
+            totalItems: 25,
+            totalPages: 2,
+          }),
+      ],
+    });
+    await screen.findByRole("region", {
+      name: "Brute force followed by a successful login",
+    });
+    expect(
+      requests.filter((request) => request.path.includes("/runs")),
+    ).toHaveLength(0);
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Run history" }));
+
+    const table = await screen.findByRole("table", { name: "Run history" });
+    expect(
+      requests.some(
+        (request) =>
+          request.path ===
+          `/api/v1/detections/${DETECTION_ID}/runs?page=1&pageSize=20`,
+      ),
+    ).toBe(true);
+    expect(within(table).getByText("detection evaluation failed")).toBeVisible();
+    expect(within(table).getAllByText("Shadow").length).toBeGreaterThan(0);
+    expect(within(table).getByText("Failed")).toBeVisible();
+    expect(router.state.location.search).toContain("tab=runs");
+
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+
+    expect(
+      await screen.findByText("Page 2 of 2"),
+    ).toBeVisible();
+    expect(
+      requests.some((request) =>
+        request.path.endsWith("/runs?page=2&pageSize=20"),
+      ),
+    ).toBe(true);
+    expect(router.state.location.search).toContain("page=2");
+    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Previous page" })).toBeEnabled();
+  });
+
+  it("renders complete run details in the narrow history list", async () => {
+    renderDetections({
+      path: `/detections/${DETECTION_ID}?tab=runs`,
+      historyResponses: [
+        () =>
+          historyResponse({
+            data: [
+              {
+                ...HISTORY_RUN,
+                id: "run_failed",
+                status: "FAILED",
+                mode: "ENABLED",
+                trigger: "MANUAL",
+                error: "detection evaluation failed",
+              },
+              {
+                ...HISTORY_RUN,
+                id: "run_skipped",
+                status: "FAILED",
+                mode: "SHADOW",
+                error: "skipped disabled windows",
+              },
+            ],
+            totalItems: 2,
+          }),
+      ],
+    });
+
+    const list = await screen.findByRole("list", { name: "Run history" });
+    const failedRun = within(list)
+      .getAllByRole("listitem")
+      .find((item) => item.textContent?.includes("detection evaluation failed"));
+    expect(failedRun).toBeDefined();
+    expect(within(failedRun!).getByText("Failed")).toBeVisible();
+    expect(within(failedRun!).getByText("Enabled mode")).toBeVisible();
+    expect(within(failedRun!).getByText("Manual")).toBeVisible();
+    expect(within(failedRun!).getByText("842 ms")).toBeVisible();
+    expect(
+      within(failedRun!).getByText("detection evaluation failed"),
+    ).toBeVisible();
+    expect(
+      failedRun!.querySelector("time")?.getAttribute("datetime"),
+    ).toBe(HISTORY_RUN.startedAt);
+
+    const skippedRun = within(list)
+      .getAllByRole("listitem")
+      .find((item) => item.textContent?.includes("skipped disabled windows"));
+    expect(within(skippedRun!).getByText("Skipped")).toBeVisible();
+    expect(within(skippedRun!).getByText("Shadow mode")).toBeVisible();
+  });
+
+  it("does not show a page indicator for an out-of-range history page", async () => {
+    renderDetections({
+      path: `/detections/${DETECTION_ID}?tab=runs&page=5`,
+      historyResponses: [
+        () =>
+          historyResponse({
+            data: [],
+            page: 5,
+            totalItems: 25,
+            totalPages: 2,
+          }),
+      ],
+    });
+
+    expect(await screen.findByText("No runs on this page.")).toBeVisible();
+    expect(screen.getByText("Available pages: 1 to 2.")).toBeVisible();
+    expect(screen.queryByText(/Page \d+ of \d+/)).toBeNull();
+  });
+
+  it("navigates from an out-of-range history page to the last valid page", async () => {
+    const { requests, router } = renderDetections({
+      path: `/detections/${DETECTION_ID}?tab=runs&page=5`,
+      historyResponses: [
+        () =>
+          historyResponse({
+            data: [],
+            page: 5,
+            totalItems: 25,
+            totalPages: 2,
+          }),
+        () => historyResponse({ page: 2, totalItems: 25, totalPages: 2 }),
+      ],
+    });
+
+    expect(await screen.findByText("No runs on this page.")).toBeVisible();
+    const previous = screen.getByRole("button", { name: "Previous page" });
+    expect(previous).toBeEnabled();
+    fireEvent.click(previous);
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=runs&page=2");
+    });
+    expect(
+      requests.some((request) =>
+        request.path.endsWith("/runs?page=2&pageSize=20"),
+      ),
+    ).toBe(true);
+    expect(
+      requests.some((request) =>
+        request.path.endsWith("/runs?page=1&pageSize=20"),
+      ),
+    ).toBe(false);
+    expect(
+      requests.some((request) =>
+        request.path.endsWith("/runs?page=4&pageSize=20"),
+      ),
+    ).toBe(false);
+    expect(await screen.findByText("Page 2 of 2")).toBeVisible();
+  });
+
+  it("keeps stale history on refresh failure and retries", async () => {
+    renderDetections({
+      path: `/detections/${DETECTION_ID}?tab=runs`,
+      historyResponses: [
+        () => historyResponse(),
+        () => errorResponse(500, "INTERNAL_ERROR", "boom"),
+        () => errorResponse(500, "INTERNAL_ERROR", "boom"),
+        () => historyResponse(),
+      ],
+    });
+    const table = await screen.findByRole("table", { name: "Run history" });
+    expect(within(table).getByText("Succeeded")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+    const stale = await screen.findByText(/Showing the last known runs/);
+    expect(stale).toBeVisible();
+    expect(table).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Showing the last known runs/)).toBeNull();
+    });
+  });
+
+  it("clears restricted history when the history request loses permission", async () => {
+    renderDetections({
+      path: `/detections/${DETECTION_ID}?tab=runs`,
+      responses: [() => detectionResponse(), () => detectionResponse()],
+      historyResponses: [
+        () => historyResponse(),
+        () => errorResponse(403, "FORBIDDEN", "permission denied"),
+      ],
+    });
+    await screen.findByRole("table", { name: "Run history" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+    expect(
+      await screen.findByText(
+        "You do not have permission to view detections.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByRole("table", { name: "Run history" })).toBeNull();
+    expect(screen.queryByText(HISTORY_RUN.id)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("hides mode controls without detection:write while keeping history", async () => {
+    renderDetections({
+      path: `/detections/${DETECTION_ID}`,
+      permissions: ["detection:read"],
+    });
+    const detail = await screen.findByRole("region", {
+      name: "Brute force followed by a successful login",
+    });
+    expect(
+      within(detail).queryByRole("button", { name: "Change mode" }),
+    ).toBeNull();
+    expect(within(detail).getByRole("tab", { name: "Run history" })).toBeVisible();
+  });
+
+  it("opens a reasoned mode dialog, shows consequences, and restores focus on Escape", async () => {
+    renderDetections({
+      path: `/detections/${DETECTION_ID}`,
+    });
+    const detail = await screen.findByRole("region", {
+      name: "Brute force followed by a successful login",
+    });
+    const trigger = within(detail).getByRole("button", {
+      name: "Change mode",
+    });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "Change mode" });
+    expect(within(dialog).getByText("Current mode: Enabled")).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", { name: "Change mode" }),
+    ).toBeDisabled();
+
+    await chooseOption(
+      within(dialog).getByRole("combobox", { name: "New mode" }),
+      "Shadow",
+    );
+    const submit = within(dialog).getByRole("button", {
+      name: "Change to Shadow",
+    });
+    expect(
+      within(dialog).getByText(
+        "Scheduled windows will run and store proposals for review. No live alerts or cases will be created.",
+      ),
+    ).toBeVisible();
+    expect(submit).toBeDisabled();
+
+    const reason = within(dialog).getByLabelText("Reason (required)");
+    fireEvent.change(reason, { target: { value: "   " } });
+    expect(submit).toBeDisabled();
+    fireEvent.change(reason, { target: { value: "Observe first" } });
+    expect(submit).toBeEnabled();
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Change mode" }),
+      ).toBeNull();
+    });
+    expect(trigger).toHaveFocus();
+  });
+
+  it.each([
+    {
+      label: "control characters",
+      value: "Observe\u0007 first",
+      message: "Remove control characters from the reason.",
+    },
+    {
+      label: "an over-long reason",
+      value: "a".repeat(501),
+      message: "The reason is too long.",
+    },
+  ])(
+    "shows a reason validation error for $label and submits nothing",
+    async ({ value, message }) => {
+      const { requests } = renderDetections({
+        path: `/detections/${DETECTION_ID}`,
+      });
+      const detail = await screen.findByRole("region", {
+        name: "Brute force followed by a successful login",
+      });
+      fireEvent.click(
+        within(detail).getByRole("button", { name: "Change mode" }),
+      );
+      const dialog = await screen.findByRole("dialog", {
+        name: "Change mode",
+      });
+      await chooseOption(
+        within(dialog).getByRole("combobox", { name: "New mode" }),
+        "Shadow",
+      );
+      const reason = within(dialog).getByLabelText("Reason (required)");
+      fireEvent.change(reason, { target: { value } });
+      const submit = within(dialog).getByRole("button", {
+        name: "Change to Shadow",
+      });
+      expect(submit).toBeEnabled();
+
+      fireEvent.click(submit);
+
+      expect(await within(dialog).findByText(message)).toBeVisible();
+      expect(reason).toHaveAttribute("aria-invalid", "true");
+      expect(reason).toHaveFocus();
+      expect(requests.filter((request) => request.method === "POST")).toHaveLength(
+        0,
+      );
+    },
+  );
+
+  it("submits a reasoned mode change once and refreshes the detection", async () => {
+    const pending = deferredResponse();
+    const { requests } = renderDetections({
+      path: `/detections/${DETECTION_ID}`,
+      responses: [
+        () => detectionResponse(),
+        () => detectionResponse({ status: "SHADOW", version: 2 }),
+      ],
+      mutationResponses: [() => pending.promise],
+    });
+    const detail = await screen.findByRole("region", {
+      name: "Brute force followed by a successful login",
+    });
+    fireEvent.click(
+      within(detail).getByRole("button", { name: "Change mode" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Change mode" });
+    await chooseOption(
+      within(dialog).getByRole("combobox", { name: "New mode" }),
+      "Shadow",
+    );
+    fireEvent.change(within(dialog).getByLabelText("Reason (required)"), {
+      target: { value: "Observe first" },
+    });
+    const submit = within(dialog).getByRole("button", {
+      name: "Change to Shadow",
+    });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+
+    await waitFor(() => {
+      expect(requests.filter((request) => request.method === "POST")).toHaveLength(
+        1,
+      );
+    });
+    const mutations = requests.filter(
+      (request) => request.method === "POST",
+    );
+    expect(mutations[0]?.path).toBe(
+      `/api/v1/detections/${DETECTION_ID}/enable`,
+    );
+    expect(mutations[0]?.body).toEqual({
+      mode: "SHADOW",
+      reason: "Observe first",
+      version: 1,
+    });
+    expect(submit).toBeDisabled();
+
+    pending.resolve(runtimeResponse("SHADOW", 2));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Change mode" }),
+      ).toBeNull();
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Mode changed to Shadow.",
+    );
+    expect(
+      await within(detail).findByText("Shadow"),
+    ).toBeVisible();
+    expect(
+      requests.filter(
+        (request) =>
+          request.method === "GET" &&
+          request.path === "/api/v1/detections",
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  it("preserves a failed mode draft and reloads on version conflict", async () => {
+    const { requests } = renderDetections({
+      path: `/detections/${DETECTION_ID}`,
+      responses: [
+        () => detectionResponse(),
+        () => detectionResponse({ status: "ENABLED", version: 2 }),
+        () => detectionResponse({ status: "SHADOW", version: 3 }),
+      ],
+      mutationResponses: [
+        () => errorResponse(409, "VERSION_CONFLICT", "changed elsewhere"),
+        () => runtimeResponse("SHADOW", 3),
+      ],
+    });
+    const detail = await screen.findByRole("region", {
+      name: "Brute force followed by a successful login",
+    });
+    fireEvent.click(
+      within(detail).getByRole("button", { name: "Change mode" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Change mode" });
+    await chooseOption(
+      within(dialog).getByRole("combobox", { name: "New mode" }),
+      "Shadow",
+    );
+    const reason = within(dialog).getByLabelText("Reason (required)");
+    fireEvent.change(reason, { target: { value: "Observe first" } });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Change to Shadow" }),
+    );
+
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("changed since it was loaded");
+    expect(reason).toHaveValue("Observe first");
+    expect(
+      within(dialog).getByRole("combobox", { name: "New mode" }),
+    ).toHaveTextContent("Shadow");
+    expect(
+      within(dialog).getByRole("button", { name: "Change to Shadow" }),
+    ).toBeEnabled();
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Reload detection" }),
+    );
+    await waitFor(() => {
+      expect(
+        requests.filter(
+          (request) =>
+            request.method === "GET" &&
+            request.path === "/api/v1/detections",
+        ).length,
+      ).toBeGreaterThanOrEqual(2);
+    });
+    expect(reason).toHaveValue("Observe first");
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Change to Shadow" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Change mode" }),
+      ).toBeNull();
+    });
+    const posts = requests.filter((request) => request.method === "POST");
+    expect(posts).toHaveLength(2);
+    expect(posts[1]?.body).toEqual({
+      mode: "SHADOW",
+      reason: "Observe first",
+      version: 2,
+    });
+  });
+
+  it("offers resume semantics when re-enabling a disabled detection", async () => {
+    const { requests } = renderDetections({
+      path: `/detections/${DETECTION_ID}`,
+      responses: [
+        () => detectionResponse({ status: "DISABLED", version: 3 }),
+        () => detectionResponse({ status: "SHADOW", version: 4 }),
+      ],
+      mutationResponses: [() => runtimeResponse("SHADOW", 4)],
+    });
+    const detail = await screen.findByRole("region", {
+      name: "Brute force followed by a successful login",
+    });
+    fireEvent.click(
+      within(detail).getByRole("button", { name: "Change mode" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Change mode" });
+    await chooseOption(
+      within(dialog).getByRole("combobox", { name: "New mode" }),
+      "Shadow",
+    );
+    const resume = within(dialog).getByRole("combobox", {
+      name: "Resume from",
+    });
+    expect(resume).toHaveTextContent("Now");
+    await chooseOption(resume, "Last window");
+    fireEvent.change(within(dialog).getByLabelText("Reason (required)"), {
+      target: { value: "Backfill after review" },
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Change to Shadow" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Change mode" }),
+      ).toBeNull();
+    });
+    const post = requests.find((request) => request.method === "POST");
+    expect(post?.body).toEqual({
+      mode: "SHADOW",
+      reason: "Backfill after review",
+      resumeFrom: "LAST_WINDOW",
+      version: 3,
+    });
+  });
+
+  it("shows the disabled-mode consequence in the dialog", async () => {
+    renderDetections({ path: `/detections/${DETECTION_ID}` });
+    const detail = await screen.findByRole("region", {
+      name: "Brute force followed by a successful login",
+    });
+    fireEvent.click(
+      within(detail).getByRole("button", { name: "Change mode" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Change mode" });
+    await chooseOption(
+      within(dialog).getByRole("combobox", { name: "New mode" }),
+      "Disabled",
+    );
+    expect(
+      within(dialog).getByText(
+        "No new scheduled windows will start. A run already in progress finishes with its recorded mode. New runs stop by the next scheduler tick.",
+      ),
+    ).toBeVisible();
   });
 });

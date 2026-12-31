@@ -55,15 +55,19 @@ const (
 	usage = `usage: seed-e2e <command> [flags]
 
 commands:
-  corpus           seed one part of the end-to-end corpus
-  add              add one case during a test
-  login-match      seed a scheduled login detection match
-  detection-state  set a detection fixture state`
+  corpus             seed one part of the end-to-end corpus
+  add                add one case during a test
+  login-match        seed a scheduled login detection match
+  detection-state    set a detection fixture state
+  detection-history  add bounded login detection run history
+  detection-rewind   move the latest scheduled login run back for a due window`
 
-	corpusUsage         = "usage: seed-e2e corpus --part <unassigned|rotated|alice> [--seed <n>] [--now <RFC3339>]"
-	addUsage            = "usage: seed-e2e add --title <text> --severity <LOW|MEDIUM|HIGH>"
-	loginMatchUsage     = "usage: seed-e2e login-match [--now <RFC3339>]"
-	detectionStateUsage = "usage: seed-e2e detection-state --state <failed|disabled>"
+	corpusUsage           = "usage: seed-e2e corpus --part <unassigned|rotated|alice> [--seed <n>] [--now <RFC3339>]"
+	addUsage              = "usage: seed-e2e add --title <text> --severity <LOW|MEDIUM|HIGH>"
+	loginMatchUsage       = "usage: seed-e2e login-match [--now <RFC3339>]"
+	detectionStateUsage   = "usage: seed-e2e detection-state --state <failed|disabled>"
+	detectionHistoryUsage = "usage: seed-e2e detection-history --count <1-100>"
+	detectionRewindUsage  = "usage: seed-e2e detection-rewind [--minutes <1-60>]"
 )
 
 var (
@@ -111,6 +115,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return runLoginMatch(ctx, args[1:], getenv, stdout, stderr)
 	case "detection-state":
 		return runDetectionState(ctx, args[1:], getenv, stdout, stderr)
+	case "detection-history":
+		return runDetectionHistory(ctx, args[1:], getenv, stdout, stderr)
+	case "detection-rewind":
+		return runDetectionRewind(ctx, args[1:], getenv, stdout, stderr)
 	default:
 		_, _ = fmt.Fprintln(stderr, usage)
 		return 2
@@ -210,6 +218,40 @@ func runDetectionState(ctx context.Context, args []string, getenv func(string) s
 			return nil, err
 		}
 		return map[string]string{"state": *state}, nil
+	})
+}
+
+func runDetectionHistory(ctx context.Context, args []string, getenv func(string) string,
+	stdout, stderr io.Writer) int {
+	flags := newFlagSet("detection-history", stderr, detectionHistoryUsage)
+	count := flags.Int("count", 0, "number of manual login runs to add")
+	if status, done := parseFlags(flags, args); done {
+		return status
+	}
+	if *count < 1 || *count > 100 {
+		flags.Usage()
+		return 2
+	}
+	return runSeedCommand(ctx, getenv, stdout, stderr, func(ctx context.Context, _ config.Config,
+		databaseConnection *gorm.DB, _ *slog.Logger) (any, error) {
+		return seedDetectionHistory(ctx, databaseConnection, *count)
+	})
+}
+
+func runDetectionRewind(ctx context.Context, args []string, getenv func(string) string,
+	stdout, stderr io.Writer) int {
+	flags := newFlagSet("detection-rewind", stderr, detectionRewindUsage)
+	minutes := flags.Int("minutes", 10, "minutes to move the latest scheduled run back")
+	if status, done := parseFlags(flags, args); done {
+		return status
+	}
+	if *minutes < 1 || *minutes > 60 {
+		flags.Usage()
+		return 2
+	}
+	return runSeedCommand(ctx, getenv, stdout, stderr, func(ctx context.Context, _ config.Config,
+		databaseConnection *gorm.DB, _ *slog.Logger) (any, error) {
+		return seedDetectionRewind(ctx, databaseConnection, *minutes)
 	})
 }
 

@@ -115,10 +115,16 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 		requirePermission(dependencies.Auth, dependencies.Logger, "detection:read"), detectionHandlers.list)
 	authenticated.GET("/detections/:detectionId",
 		requirePermission(dependencies.Auth, dependencies.Logger, "detection:read"), detectionHandlers.get)
+	authenticated.GET("/detections/:detectionId/runs",
+		requirePermission(dependencies.Auth, dependencies.Logger, "detection:read"), detectionHandlers.runs)
 	authenticated.POST("/detections/:detectionId/runs",
 		requirePermission(dependencies.Auth, dependencies.Logger, "detection:run"), detectionHandlers.run)
 	authenticated.POST("/detections/:detectionId/test",
 		requirePermission(dependencies.Auth, dependencies.Logger, "detection:run"), detectionHandlers.test)
+	authenticated.POST("/detections/:detectionId/enable",
+		requirePermission(dependencies.Auth, dependencies.Logger, "detection:write"), detectionHandlers.enable)
+	authenticated.POST("/detections/:detectionId/disable",
+		requirePermission(dependencies.Auth, dependencies.Logger, "detection:write"), detectionHandlers.disable)
 
 	router.NoRoute(web.page)
 	return router

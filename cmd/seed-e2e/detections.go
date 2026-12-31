@@ -269,6 +269,72 @@ func setDetectionState(ctx context.Context, databaseConnection *gorm.DB, state s
 	}
 }
 
+// seedDetectionHistory inserts manual login runs in the past, so the browser
+// can exercise bounded history pagination and sanitized failure text.
+func seedDetectionHistory(ctx context.Context, databaseConnection *gorm.DB, count int) (map[string]any, error) {
+	if count < 1 || count > 100 {
+		return nil, fmt.Errorf("count must be between 1 and 100")
+	}
+	base := time.Now().UTC().Truncate(time.Second).Add(-40 * 24 * time.Hour)
+	err := databaseConnection.WithContext(ctx).Transaction(func(transaction *gorm.DB) error {
+		for index := 0; index < count; index++ {
+			windowEnd := base.Add(time.Duration(index) * 15 * time.Minute)
+			status, mode := "OK", "ENABLED"
+			if index%5 == 0 {
+				mode = "SHADOW"
+			}
+			var runError any
+			if index == count-1 {
+				status, mode, runError = "FAILED", "SHADOW", "internal e2e detail"
+			}
+			err := transaction.Exec(`
+				INSERT INTO detection_runs (detection_id, detection_version, status,
+				                            window_start, window_end, revision, rows_read,
+				                            proposals, mode, trigger, alerts_created,
+				                            alerts_merged, proposals_deduplicated, error,
+				                            started_at, finished_at)
+				VALUES (?, '1.0.0', ?, ?, ?, 1, 12, 0, ?, 'MANUAL', 0, 0, 0, ?, ?, ?)`,
+				loginDetectionID, status, windowEnd.Add(-loginWindowSize), windowEnd,
+				mode, runError, windowEnd, windowEnd.Add(842*time.Millisecond)).Error
+			if err != nil {
+				return fmt.Errorf("insert login history run %d: %w", index, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"count": count}, nil
+}
+
+// seedDetectionRewind moves the latest completed scheduled login window back so
+// the scheduler has windows due from the already seeded input watermark.
+func seedDetectionRewind(ctx context.Context, databaseConnection *gorm.DB,
+	minutes int) (map[string]any, error) {
+	var windowEnd time.Time
+	err := databaseConnection.WithContext(ctx).Raw(`
+		UPDATE detection_runs
+		SET window_start = window_start - make_interval(mins => ?),
+		    window_end = window_end - make_interval(mins => ?),
+		    started_at = started_at - make_interval(mins => ?),
+		    finished_at = finished_at - make_interval(mins => ?)
+		WHERE id = (
+			SELECT id FROM detection_runs
+			WHERE detection_id = ? AND trigger = 'SCHEDULED' AND status = 'OK'
+			ORDER BY started_at DESC, id DESC
+			LIMIT 1
+		)
+		RETURNING window_end`, minutes, minutes, minutes, minutes, loginDetectionID).Scan(&windowEnd).Error
+	if err != nil {
+		return nil, fmt.Errorf("rewind the latest login run: %w", err)
+	}
+	if windowEnd.IsZero() {
+		return nil, errors.New("the login detection has no completed scheduled window")
+	}
+	return map[string]any{"windowEnd": windowEnd.UTC().Format(time.RFC3339)}, nil
+}
+
 // seedCatalog compiles the seed detections once: in registration order for
 // validation and keyed by manifest ID for the window runs.
 func seedCatalog() ([]detection.Registration, map[string]detection.Registration) {

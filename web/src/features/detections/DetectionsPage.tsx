@@ -5,9 +5,9 @@ import {
   RefreshCwIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { ApiError, get, isClientError } from "../../api/client";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
@@ -21,7 +21,14 @@ import {
   TableHeader,
   TableRow,
 } from "../../components/ui/table";
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "../../components/ui/tabs";
 import { cn } from "@/lib/utils";
+import { hasPermission, useCurrentUser } from "../auth/session";
 import { SEVERITY_STYLES } from "../cases/CaseTable";
 import { formatExact } from "../cases/timeRange";
 import {
@@ -32,8 +39,11 @@ import { EmptyState } from "../shell/EmptyState";
 import { hasOpenOverlay, isTextEntryTarget } from "../shell/shortcuts";
 import { useTimeZone } from "../shell/timeZone";
 import type { TimeZoneSetting } from "../shell/types";
+import { ModeChangeDialog } from "./ModeChangeDialog";
+import { RunHistory } from "./RunHistory";
 import type {
   DetectionHealth,
+  DetectionHistoryResponse,
   DetectionItem,
   DetectionListResponse,
   DetectionRunStatus,
@@ -41,6 +51,10 @@ import type {
 } from "./types";
 
 const REFRESH_INTERVAL_MILLISECONDS = 15_000;
+const HISTORY_PAGE_SIZE = 20;
+const MAX_HISTORY_PAGE = 100_000;
+
+type DetectionDetailTab = "overview" | "runs";
 
 const STATUS_LABELS: Record<DetectionStatus, string> = {
   ENABLED: "Enabled",
@@ -81,7 +95,23 @@ interface DetectionListProps {
 interface DetectionDetailProps {
   detection: DetectionItem;
   timeZone: TimeZoneSetting;
+  canWrite: boolean;
+  detailTab: DetectionDetailTab;
+  historyPage: number;
+  history: {
+    data: DetectionHistoryResponse | undefined;
+    error: Error | null;
+    isPending: boolean;
+    isFetching: boolean;
+    dataUpdatedAt: number;
+  };
+  notice: string | null;
+  onNotice: (status: DetectionStatus) => void;
   onBack: () => void;
+  onTabChange: (tab: DetectionDetailTab) => void;
+  onPageChange: (page: number) => void;
+  onReloadDetection: () => Promise<void>;
+  onRetryHistory: () => void;
 }
 
 interface FactProps {
@@ -106,32 +136,121 @@ function useDetections() {
   });
 }
 
+function useDetectionHistory(
+  selectedDetectionId: string | undefined,
+  tab: DetectionDetailTab,
+  page: number,
+) {
+  return useQuery({
+    queryKey: ["detections", selectedDetectionId, "runs", page] as const,
+    queryFn: () => {
+      if (selectedDetectionId === undefined) {
+        return Promise.reject(new Error("run history requires a selected detection"));
+      }
+      return get<DetectionHistoryResponse>(
+        `/detections/${encodeURIComponent(selectedDetectionId)}/runs?page=${page}&pageSize=${HISTORY_PAGE_SIZE}`,
+      );
+    },
+    enabled: selectedDetectionId !== undefined && tab === "runs",
+    refetchInterval: (query) =>
+      isForbiddenError(query.state.error)
+        ? false
+        : REFRESH_INTERVAL_MILLISECONDS,
+    retry: (failureCount, error) =>
+      !isClientError(error) && failureCount < 1,
+  });
+}
+
+function parseDetailTab(search: string): DetectionDetailTab {
+  return new URLSearchParams(search).get("tab") === "runs"
+    ? "runs"
+    : "overview";
+}
+
+function parseHistoryPage(search: string): number {
+  const raw = new URLSearchParams(search).get("page");
+  if (raw === null || !/^[1-9]\d*$/.test(raw)) {
+    return 1;
+  }
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed <= MAX_HISTORY_PAGE
+    ? parsed
+    : 1;
+}
+
+function detailSearch(tab: DetectionDetailTab, page: number): string {
+  if (tab !== "runs") {
+    return "";
+  }
+  const parameters = new URLSearchParams({ tab: "runs" });
+  if (page > 1) {
+    parameters.set("page", String(page));
+  }
+  const query = parameters.toString();
+  return query === "" ? "" : `?${query}`;
+}
+
 export function DetectionsPage() {
   const { detectionId } = useParams();
   const navigate = useNavigate();
-  const timeZone = useTimeZone();
+  const location = useLocation();
   const queryClient = useQueryClient();
+  const timeZone = useTimeZone();
+  const { data: currentUser } = useCurrentUser();
+  const canWrite = hasPermission(currentUser, "detection:write");
+  const detailTab = parseDetailTab(location.search);
+  const historyPage = parseHistoryPage(location.search);
   const query = useDetections();
-  const forbidden = isForbiddenError(query.error);
-  const loadError =
-    query.error !== null && (query.data === undefined || forbidden)
+  const listForbidden = isForbiddenError(query.error);
+  const listDetections = listForbidden ? [] : (query.data?.data ?? []);
+  const selectedDetection =
+    detectionId === undefined
+      ? undefined
+      : listDetections.find((item) => item.id === detectionId);
+  const selectedDetectionId = selectedDetection?.id;
+  const historyQuery = useDetectionHistory(
+    selectedDetectionId,
+    detailTab,
+    historyPage,
+  );
+  const historyForbidden =
+    detailTab === "runs" && isForbiddenError(historyQuery.error);
+  const forbidden = listForbidden || historyForbidden;
+  const accessError = forbidden
+    ? listForbidden
       ? query.error
-      : null;
+      : historyQuery.error
+    : null;
+  const loadError =
+    accessError ??
+    (query.error !== null && query.data === undefined ? query.error : null);
+  const detections = forbidden ? [] : listDetections;
+  const selected = forbidden ? undefined : selectedDetection;
+  const pendingFocus = useRef<string | undefined>(undefined);
+  const [modeNotice, setModeNotice] = useState<{
+    detectionId: string;
+    message: string;
+  } | null>(null);
+  const stale = !forbidden && query.error !== null && query.data !== undefined;
+  const refreshing =
+    query.isFetching ||
+    (selectedDetectionId !== undefined &&
+      detailTab === "runs" &&
+      historyQuery.isFetching);
 
   useEffect(() => {
     if (!forbidden) {
       return;
     }
-    // Refresh permissions so the shell updates navigation after a denial.
     void queryClient.invalidateQueries({ queryKey: ["me"] });
   }, [forbidden, queryClient]);
-  const detections = forbidden ? [] : (query.data?.data ?? []);
-  const selected =
-    detectionId === undefined || forbidden
-      ? undefined
-      : detections.find((item) => item.id === detectionId);
-  const pendingFocus = useRef<string | undefined>(undefined);
-  const stale = !forbidden && query.error !== null && query.data !== undefined;
+
+  const refreshAll = useCallback(() => {
+    void query.refetch();
+    if (selectedDetectionId !== undefined && detailTab === "runs") {
+      void historyQuery.refetch();
+    }
+  }, [detailTab, historyQuery, query, selectedDetectionId]);
 
   const closeDetail = useCallback(() => {
     if (detectionId !== undefined) {
@@ -139,6 +258,30 @@ export function DetectionsPage() {
     }
     void navigate("/detections");
   }, [detectionId, navigate]);
+
+  const changeTab = useCallback(
+    (tab: DetectionDetailTab) => {
+      if (detectionId === undefined) {
+        return;
+      }
+      void navigate(
+        `/detections/${encodeURIComponent(detectionId)}${detailSearch(tab, 1)}`,
+      );
+    },
+    [detectionId, navigate],
+  );
+
+  const changeHistoryPage = useCallback(
+    (page: number) => {
+      if (detectionId === undefined) {
+        return;
+      }
+      void navigate(
+        `/detections/${encodeURIComponent(detectionId)}${detailSearch("runs", page)}`,
+      );
+    },
+    [detectionId, navigate],
+  );
 
   useEffect(() => {
     if (detectionId !== undefined || pendingFocus.current === undefined) {
@@ -217,13 +360,13 @@ export function DetectionsPage() {
               <Button
                 type="button"
                 variant="outline"
-                aria-busy={query.isFetching || undefined}
-                onClick={() => void query.refetch()}
+                aria-busy={refreshing || undefined}
+                onClick={refreshAll}
               >
                 <RefreshCwIcon
                   aria-hidden="true"
                   className={
-                    query.isFetching
+                    refreshing
                       ? "animate-spin motion-reduce:animate-none"
                       : undefined
                   }
@@ -296,7 +439,34 @@ export function DetectionsPage() {
                     <DetectionDetail
                       detection={selected}
                       timeZone={timeZone}
+                      canWrite={canWrite}
+                      detailTab={detailTab}
+                      historyPage={historyPage}
+                      history={{
+                        data: forbidden ? undefined : historyQuery.data,
+                        error: historyQuery.error,
+                        isPending: historyQuery.isPending,
+                        isFetching: historyQuery.isFetching,
+                        dataUpdatedAt: historyQuery.dataUpdatedAt,
+                      }}
+                      notice={
+                        modeNotice?.detectionId === selected.id
+                          ? modeNotice.message
+                          : null
+                      }
+                      onNotice={(status) =>
+                        setModeNotice({
+                          detectionId: selected.id,
+                          message: `Mode changed to ${STATUS_LABELS[status]}.`,
+                        })
+                      }
                       onBack={closeDetail}
+                      onTabChange={changeTab}
+                      onPageChange={changeHistoryPage}
+                      onReloadDetection={async () => {
+                        await query.refetch();
+                      }}
+                      onRetryHistory={() => void historyQuery.refetch()}
                     />
                   )}
                 </div>
@@ -413,7 +583,17 @@ function DetectionList({
 function DetectionDetail({
   detection,
   timeZone,
+  canWrite,
+  detailTab,
+  historyPage,
+  history,
+  notice,
+  onNotice,
   onBack,
+  onTabChange,
+  onPageChange,
+  onReloadDetection,
+  onRetryHistory,
 }: DetectionDetailProps) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const headingId = `detection-${detection.id}-heading`;
@@ -457,154 +637,204 @@ function DetectionDetail({
         {detection.description || "No description is configured."}
       </p>
 
-      <dl className="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 border-y py-4 text-sm sm:grid-cols-2">
-        <Fact term="Mode">
-          <span>{STATUS_LABELS[detection.status]}</span>
-        </Fact>
-        <Fact term="Execution">
-          <span>{detection.running ? "Running" : "Idle"}</span>
-        </Fact>
-        <Fact term="Inputs">
-          <span className="flex flex-col gap-0.5">
-            {detection.inputs.length === 0 ? (
-              <span>No inputs configured</span>
-            ) : (
-              detection.inputs.map((input) => (
-                <span key={input.dataset}>
-                  {input.dataset} · {inputStateLabel(detection, input)}
-                </span>
-              ))
-            )}
-          </span>
-        </Fact>
-        <Fact term="Window">
-          <span>{scheduleLabel(detection)}</span>
-        </Fact>
-        {detection.health === "FAILING" ||
-        detection.health === "LAGGING" ? (
-          <Fact term="Health">
-            <span>{HEALTH_LABELS[detection.health]}</span>
-          </Fact>
-        ) : null}
-        <Fact term="Last completed">
-          {detection.lastRun === null ? (
-            <span>No completed runs yet</span>
-          ) : (
-            <span className="flex flex-col gap-0.5">
-              <span>{RUN_STATUS_LABELS[detection.lastRun.status]}</span>
-              <span className="text-xs text-muted-foreground">
-                Ran in {RUN_MODE_LABELS[detection.lastRun.mode]} mode ·{" "}
-                {detection.lastRun.trigger === "SCHEDULED"
-                  ? "Scheduled"
-                  : "Manual"}{" "}
-                · {formatDuration(detection.lastRun.durationMs)}
-              </span>
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {formatExact(
-                  detection.lastRun.finishedAt,
-                  timeZone,
-                  "timestamp",
+      {notice === null ? null : (
+        <div
+          role="status"
+          className="mt-3 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
+        >
+          {notice}
+        </div>
+      )}
+
+      <Tabs
+        value={detailTab}
+        onValueChange={(value) => {
+          if (value === "overview" || value === "runs") {
+            onTabChange(value);
+          }
+        }}
+        className="mt-4 gap-0"
+      >
+        <div className="flex flex-wrap items-center gap-2 border-b">
+          <TabsList variant="line" className="h-8">
+            <TabsTrigger value="overview">Overview</TabsTrigger>
+            <TabsTrigger value="runs">Run history</TabsTrigger>
+          </TabsList>
+          {canWrite ? (
+            <div className="sm:ml-auto">
+              <ModeChangeDialog
+                detection={detection}
+                onChanged={onNotice}
+                onReload={onReloadDetection}
+              />
+            </div>
+          ) : null}
+        </div>
+
+        <TabsContent value="overview" className="pt-4">
+          <dl className="mt-0 grid grid-cols-1 gap-x-6 gap-y-3 border-y py-4 text-sm sm:grid-cols-2">
+            <Fact term="Mode">
+              <span>{STATUS_LABELS[detection.status]}</span>
+            </Fact>
+            <Fact term="Execution">
+              <span>{detection.running ? "Running" : "Idle"}</span>
+            </Fact>
+            <Fact term="Inputs">
+              <span className="flex flex-col gap-0.5">
+                {detection.inputs.length === 0 ? (
+                  <span>No inputs configured</span>
+                ) : (
+                  detection.inputs.map((input) => (
+                    <span key={input.dataset}>
+                      {input.dataset} · {inputStateLabel(detection, input)}
+                    </span>
+                  ))
                 )}
               </span>
-            </span>
-          )}
-        </Fact>
-      </dl>
-
-      {detection.health === "FAILING" ? (
-        <div
-          role="status"
-          className="mt-4 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm"
-        >
-          Scheduled runs are failing
-          {detection.consecutiveFailures > 0
-            ? ` (${detection.consecutiveFailures} consecutive)`
-            : ""}
-          .
-        </div>
-      ) : null}
-
-      {detection.inactiveReason !== null ? (
-        <div
-          role="status"
-          className="mt-4 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
-        >
-          {detection.inactiveReason}
-        </div>
-      ) : null}
-
-      <div className="mt-5">
-        <div className="flex flex-wrap items-center gap-2">
-          <h3 className="text-sm font-semibold">Risk</h3>
-          <Badge className={severity.className}>{severity.label}</Badge>
-        </div>
-        <p className="mt-2 max-w-prose text-sm">
-          {detection.riskDescription ||
-            "No risk description is configured for this detection."}
-        </p>
-      </div>
-
-      <div className="mt-5">
-        <h3 className="text-sm font-semibold">Investigation steps</h3>
-        {detection.analystSteps.length === 0 ? (
-          <p className="mt-2 text-sm text-muted-foreground">
-            No analyst steps are configured for this detection.
-          </p>
-        ) : (
-          <ol
-            aria-label="Investigation steps"
-            className="mt-2 flex list-none flex-col gap-2 p-0 text-sm"
-          >
-            {detection.analystSteps.map((step, index) => (
-              <li key={`${index}-${step}`} className="flex items-baseline gap-3">
-                <span className="flex size-6 shrink-0 items-center justify-center rounded-md border bg-muted font-mono text-xs text-muted-foreground">
-                  {index + 1}
+            </Fact>
+            <Fact term="Window">
+              <span>{scheduleLabel(detection)}</span>
+            </Fact>
+            {detection.health === "FAILING" ||
+            detection.health === "LAGGING" ? (
+              <Fact term="Health">
+                <span>{HEALTH_LABELS[detection.health]}</span>
+              </Fact>
+            ) : null}
+            <Fact term="Last completed">
+              {detection.lastRun === null ? (
+                <span>No completed runs yet</span>
+              ) : (
+                <span className="flex flex-col gap-0.5">
+                  <span>{RUN_STATUS_LABELS[detection.lastRun.status]}</span>
+                  <span className="text-xs text-muted-foreground">
+                    Ran in {RUN_MODE_LABELS[detection.lastRun.mode]} mode ·{" "}
+                    {detection.lastRun.trigger === "SCHEDULED"
+                      ? "Scheduled"
+                      : "Manual"}{" "}
+                    · {formatDuration(detection.lastRun.durationMs)}
+                  </span>
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {formatExact(
+                      detection.lastRun.finishedAt,
+                      timeZone,
+                      "timestamp",
+                    )}
+                  </span>
                 </span>
-                <span className="min-w-0 wrap-break-word">{step}</span>
-              </li>
-            ))}
-          </ol>
-        )}
-      </div>
+              )}
+            </Fact>
+          </dl>
 
-      <div className="mt-6 flex flex-wrap items-center gap-3">
-        <Button asChild>
-          <Link to={relatedCasesPath}>
-            View related cases
-            <ArrowRightIcon aria-hidden="true" />
-          </Link>
-        </Button>
-      </div>
+          {detection.health === "FAILING" ? (
+            <div
+              role="status"
+              className="mt-4 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm"
+            >
+              Scheduled runs are failing
+              {detection.consecutiveFailures > 0
+                ? ` (${detection.consecutiveFailures} consecutive)`
+                : ""}
+              .
+            </div>
+          ) : null}
 
-      <Separator className="my-5" />
+          {detection.inactiveReason !== null ? (
+            <div
+              role="status"
+              className="mt-4 rounded-lg border border-border bg-muted px-3 py-2 text-sm"
+            >
+              {detection.inactiveReason}
+            </div>
+          ) : null}
 
-      <div>
-        <h3 className="text-sm font-semibold">Rule metadata</h3>
-        <dl className="mt-2 grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
-          <Fact term="Owner">
-            <span>{detection.owner || "—"}</span>
-          </Fact>
-          <Fact term="Version">
-            <span className="font-mono text-[13px]">
-              {detection.activeVersion}
-            </span>
-          </Fact>
-          <Fact term="ATT&CK">
-            <span>
-              {detection.tags.length === 0
-                ? "—"
-                : detection.tags.map(attackLabel).join(", ")}
-            </span>
-          </Fact>
-          <Fact term="Alerting">
-            <span>
-              {detection.alerting.mode} · coalesce{" "}
-              {detection.alerting.coalesceWindow} · max span{" "}
-              {detection.alerting.maxAlertSpan}
-            </span>
-          </Fact>
-        </dl>
-      </div>
+          <div className="mt-5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold">Risk</h3>
+              <Badge className={severity.className}>{severity.label}</Badge>
+            </div>
+            <p className="mt-2 max-w-prose text-sm">
+              {detection.riskDescription ||
+                "No risk description is configured for this detection."}
+            </p>
+          </div>
+
+          <div className="mt-5">
+            <h3 className="text-sm font-semibold">Investigation steps</h3>
+            {detection.analystSteps.length === 0 ? (
+              <p className="mt-2 text-sm text-muted-foreground">
+                No analyst steps are configured for this detection.
+              </p>
+            ) : (
+              <ol
+                aria-label="Investigation steps"
+                className="mt-2 flex list-none flex-col gap-2 p-0 text-sm"
+              >
+                {detection.analystSteps.map((step, index) => (
+                  <li
+                    key={`${index}-${step}`}
+                    className="flex items-baseline gap-3"
+                  >
+                    <span className="flex size-6 shrink-0 items-center justify-center rounded-md border bg-muted font-mono text-xs text-muted-foreground">
+                      {index + 1}
+                    </span>
+                    <span className="min-w-0 wrap-break-word">{step}</span>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+
+          <div className="mt-6 flex flex-wrap items-center gap-3">
+            <Button asChild>
+              <Link to={relatedCasesPath}>
+                View related cases
+                <ArrowRightIcon aria-hidden="true" />
+              </Link>
+            </Button>
+          </div>
+
+          <Separator className="my-5" />
+
+          <div>
+            <h3 className="text-sm font-semibold">Rule metadata</h3>
+            <dl className="mt-2 grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+              <Fact term="Owner">
+                <span>{detection.owner || "—"}</span>
+              </Fact>
+              <Fact term="Version">
+                <span className="font-mono text-[13px]">
+                  {detection.activeVersion}
+                </span>
+              </Fact>
+              <Fact term="ATT&CK">
+                <span>
+                  {detection.tags.length === 0
+                    ? "—"
+                    : detection.tags.map(attackLabel).join(", ")}
+                </span>
+              </Fact>
+              <Fact term="Alerting">
+                <span>
+                  {detection.alerting.mode} · coalesce{" "}
+                  {detection.alerting.coalesceWindow} · max span{" "}
+                  {detection.alerting.maxAlertSpan}
+                </span>
+              </Fact>
+            </dl>
+          </div>
+        </TabsContent>
+
+        <TabsContent value="runs" className="pt-4">
+          <RunHistory
+            query={history}
+            page={historyPage}
+            timeZone={timeZone}
+            onPageChange={onPageChange}
+            onRetry={onRetryHistory}
+          />
+        </TabsContent>
+      </Tabs>
     </section>
   );
 }

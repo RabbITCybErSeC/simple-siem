@@ -2004,52 +2004,6 @@ func TestLastRunsReturnsNewestPerDetection(t *testing.T) {
 	}
 }
 
-func TestRunnerReportsActiveRun(t *testing.T) {
-	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	logic := stubDetection(func(ctx context.Context, _ Window) ([]Proposal, error) {
-		entered <- struct{}{}
-		select {
-		case <-release:
-			return nil, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	})
-	fixture := newRunnerFixture(t, logic, configFilesWriting("auth_events"))
-	fixture.markReady(t, "auth_events")
-	if fixture.runner.IsRunning(fixture.manifest.ID) {
-		t.Fatal("IsRunning() before the run = true, want false")
-	}
-
-	finished := make(chan error, 1)
-	go func() {
-		_, err := fixture.runner.RunWindow(context.Background(), fixture.registration,
-			fixture.end, RunOptions{})
-		finished <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the detection run did not reach evaluation")
-	}
-
-	if !fixture.runner.IsRunning(fixture.manifest.ID) {
-		t.Error("IsRunning() during evaluation = false, want true")
-	}
-	if fixture.runner.IsRunning("another-detection") {
-		t.Error("IsRunning(another-detection) = true, want false")
-	}
-
-	close(release)
-	if err := <-finished; err != nil {
-		t.Fatalf("RunWindow() error = %v, want nil", err)
-	}
-	if fixture.runner.IsRunning(fixture.manifest.ID) {
-		t.Error("IsRunning() after the run = true, want false")
-	}
-}
-
 func TestRecordSkip(t *testing.T) {
 	t.Run("writes the failed row and its audit event", func(t *testing.T) {
 		fixture := newRunnerFixture(t, noopDetection{}, configFilesWriting("auth_events"))

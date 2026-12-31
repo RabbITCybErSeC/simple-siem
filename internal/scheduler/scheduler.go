@@ -89,6 +89,9 @@ func (loop *Loop) Tick(ctx context.Context) error {
 		return fmt.Errorf("scheduler: read the database clock: %w", err)
 	}
 
+	if _, err := detection.PruneExpiredActivity(ctx, loop.dependencies.Database); err != nil {
+		loop.logger().Warn("scheduler prune expired detection activity", "error", err)
+	}
 	loop.startMaintenance(ctx, now)
 	if err := loop.startPipelines(ctx, now); err != nil {
 		return err
@@ -152,7 +155,7 @@ func (loop *Loop) startPipelines(ctx context.Context, now time.Time) error {
 // startDetections starts one item for every active detection with a due
 // window or a retention skip to write.
 func (loop *Loop) startDetections(ctx context.Context, now time.Time) error {
-	statuses, err := detection.Statuses(ctx, loop.dependencies.Database, loop.dependencies.Registry)
+	runtimeStates, err := detection.RuntimeStates(ctx, loop.dependencies.Database, loop.dependencies.Registry)
 	if err != nil {
 		return fmt.Errorf("scheduler: %w", err)
 	}
@@ -162,7 +165,7 @@ func (loop *Loop) startDetections(ctx context.Context, now time.Time) error {
 		if _, inactive := loop.dependencies.Registry.Inactive[detectionID]; inactive {
 			continue
 		}
-		status := statuses[detectionID]
+		status := runtimeStates[detectionID].Status
 		if status != string(alerts.RuntimeStatusEnabled) && status != string(alerts.RuntimeStatusShadow) {
 			continue
 		}
@@ -213,8 +216,9 @@ func (loop *Loop) startDetections(ctx context.Context, now time.Time) error {
 		detectionID := due[(startIndex+offset)%len(due)]
 		registration := loop.dependencies.Registry.Registrations[detectionID]
 		manifest := loop.dependencies.Registry.Manifests[detectionID]
+		skipBefore := runtimeStates[detectionID].SkipBefore
 		started := loop.start("detection:"+detectionID, func() {
-			loop.runDetection(registration, manifest, watermarks, now)
+			loop.runDetection(registration, manifest, watermarks, now, skipBefore)
 		})
 		if started {
 			lastStarted = detectionID
@@ -278,7 +282,7 @@ func retryBackoff(failures int) time.Duration {
 // runDetection runs a detection's due windows oldest first, stopping at the
 // first window that does not finish OK.
 func (loop *Loop) runDetection(registration detection.Registration, manifest config.DetectionManifest,
-	watermarks map[string]dataset.Watermark, now time.Time) {
+	watermarks map[string]dataset.Watermark, now time.Time, skipBefore *time.Time) {
 	progress, err := detection.ScheduledProgress(loop.workContext, loop.dependencies.Database,
 		[]string{manifest.ID})
 	if err != nil {
@@ -294,6 +298,23 @@ func (loop *Loop) runDetection(registration detection.Registration, manifest con
 	every := time.Duration(manifest.Window.Every)
 	size := time.Duration(manifest.Window.Size)
 	next := nextWindowEnd(detectionProgress, ready, every)
+	if skipBefore != nil && next.Before(*skipBefore) {
+		intervals := (skipBefore.Sub(next) + every - 1) / every
+		first := next.Add(intervals * every)
+		skippedStart := next.Add(-size)
+		skippedEnd := first.Add(-every)
+		_, err := loop.dependencies.Detections.RecordSkip(loop.workContext, registration,
+			skippedStart, skippedEnd, detection.SkipReasonDisabled)
+		if err != nil {
+			loop.logger().Error("skip detection windows missed while disabled",
+				"detection", manifest.ID, "from", skippedStart,
+				"to", skippedEnd, "error", err)
+			return
+		}
+		loop.logger().Warn("skipped detection windows missed while disabled",
+			"detection", manifest.ID, "from", skippedStart, "to", skippedEnd)
+		next = first
+	}
 	if retention := loop.shortestRetention(manifest.Inputs); retention > 0 {
 		floor := now.Add(-retention)
 		if next.Add(-size).Before(floor) {

@@ -37,6 +37,7 @@ const (
 	roleReader   = "READ_ONLY"
 	roleAnalyst  = "ANALYST"
 	roleSecurity = "SECURITY_ENGINEER"
+	roleService  = "SERVICE"
 )
 
 var (
@@ -44,7 +45,7 @@ var (
 	pipelineScheduleKeys = []string{"every", "ingestDelay"}
 	pipelineRunKeys      = []string{"finishedAt", "id", "recordCount", "startedAt", "status", "trigger"}
 
-	detectionItemKeys     = []string{"accessTags", "activeVersion", "alerting", "analystSteps", "consecutiveFailures", "description", "health", "id", "inactiveReason", "inputs", "lastRun", "name", "owner", "riskDescription", "running", "schedule", "severity", "status", "tags", "windowWatermark"}
+	detectionItemKeys     = []string{"accessTags", "activeVersion", "alerting", "analystSteps", "consecutiveFailures", "description", "health", "id", "inactiveReason", "inputs", "lastRun", "name", "owner", "riskDescription", "running", "schedule", "severity", "status", "tags", "version", "windowWatermark"}
 	detectionScheduleKeys = []string{"every", "window"}
 	detectionInputKeys    = []string{"dataset", "watermark"}
 	detectionRunKeys      = []string{"durationMs", "finishedAt", "id", "mode", "proposals", "startedAt", "status", "trigger"}
@@ -73,6 +74,11 @@ var runtimeRoles = map[string]runtimeRole{
 		email:       "runtime-security@example.com",
 		password:    "runtime security horse battery",
 		displayName: "Runtime Security",
+	},
+	roleService: {
+		email:       "runtime-service@example.com",
+		password:    "runtime service horse battery",
+		displayName: "Runtime Service",
 	},
 }
 

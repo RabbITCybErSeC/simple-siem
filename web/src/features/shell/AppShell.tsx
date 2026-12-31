@@ -36,21 +36,21 @@ const PALETTE_HINT = /Mac|iPhone|iPad/.test(navigator.userAgent)
   ? "⌘K"
   : "Ctrl K";
 
-const CASES_NAVIGATION: NavigationItem = {
-  label: "Cases",
-  path: "/cases",
-  icon: Inbox,
-};
-const DETECTIONS_NAVIGATION: NavigationItem = {
-  label: "Detections",
-  path: "/detections",
-  icon: ActivityIcon,
-};
-const USERS_NAVIGATION: NavigationItem = {
-  label: "Users",
-  path: "/admin/users",
-  icon: UsersIcon,
-};
+const navigationItems: NavigationItem[] = [
+  { label: "Cases", path: "/cases", icon: Inbox },
+  {
+    label: "Detections",
+    path: "/detections",
+    icon: ActivityIcon,
+    permission: "detection:read",
+  },
+  {
+    label: "Users",
+    path: "/admin/users",
+    icon: UsersIcon,
+    permission: "user:read",
+  },
+];
 
 const accountLinks = [
   { label: "My profile", path: "/settings/profile" },
@@ -74,11 +74,11 @@ export function AppShell() {
   const { data: user } = useCurrentUser();
   const canReadDetections = hasPermission(user, "detection:read");
   const canReadUsers = hasPermission(user, "user:read");
-  const navigationItems = [
-    CASES_NAVIGATION,
-    ...(canReadDetections ? [DETECTIONS_NAVIGATION] : []),
-    ...(canReadUsers ? [USERS_NAVIGATION] : []),
-  ];
+  const visibleNavigation = navigationItems.filter(
+    (item) =>
+      item.permission === undefined ||
+      hasPermission(user, item.permission),
+  );
   const signOut = useSignOut();
   const timeZone = useTimeZone();
   const caseCommands = useCaseCommands();
@@ -215,7 +215,7 @@ export function AppShell() {
             </Button>
           </div>
           <ul id="main-navigation" className="flex flex-col gap-1 p-2">
-            {navigationItems.map((item) => (
+            {visibleNavigation.map((item) => (
               <li key={item.path}>
                 <NavLink
                   to={item.path}

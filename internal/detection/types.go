@@ -105,7 +105,50 @@ const (
 const (
 	SkipReasonFailedAttempts = "skipped after 3 failed attempts"
 	SkipReasonRetention      = "skipped: window older than input retention"
+	SkipReasonDisabled       = "skipped: detection was disabled (resumed from now)"
 )
+
+// RuntimeState is one detection's control row, with the manifest's
+// initialStatus when the database has no row yet.
+type RuntimeState struct {
+	DetectionID string     `gorm:"column:detection_id"`
+	Status      string     `gorm:"column:status"`
+	Reason      *string    `gorm:"column:reason"`
+	ChangedBy   *string    `gorm:"column:changed_by"`
+	ChangedAt   *time.Time `gorm:"column:changed_at"`
+	SkipBefore  *time.Time `gorm:"column:skip_before"`
+	Version     int        `gorm:"column:version"`
+}
+
+// ModeChange is one validated request to move a detection between ENABLED,
+// SHADOW and DISABLED.
+type ModeChange struct {
+	Target     string
+	Reason     string
+	ResumeFrom string
+	Version    int
+	ActorID    string
+}
+
+// RunRecord is one completed detection_runs row for the bounded history API.
+type RunRecord struct {
+	ID                    string    `gorm:"column:id"`
+	Status                RunStatus `gorm:"column:status"`
+	Mode                  RunMode   `gorm:"column:mode"`
+	Trigger               Trigger   `gorm:"column:trigger"`
+	WindowStart           time.Time `gorm:"column:window_start"`
+	WindowEnd             time.Time `gorm:"column:window_end"`
+	Revision              int       `gorm:"column:revision"`
+	RowsRead              int       `gorm:"column:rows_read"`
+	Proposals             int       `gorm:"column:proposals"`
+	AlertsCreated         int       `gorm:"column:alerts_created"`
+	AlertsMerged          int       `gorm:"column:alerts_merged"`
+	ProposalsDeduplicated int       `gorm:"column:proposals_deduplicated"`
+	DurationMs            int64     `gorm:"column:duration_ms"`
+	StartedAt             time.Time `gorm:"column:started_at"`
+	FinishedAt            time.Time `gorm:"column:finished_at"`
+	Error                 *string   `gorm:"column:error"`
+}
 
 // RunResult describes one run after it was evaluated and recorded.
 type RunResult struct {
