@@ -22,6 +22,8 @@ const (
 	maxUserPageSize     = 100
 	maxAuditPageSize    = 200
 	maxRequestBodyBytes = 4096
+	// maxAvatarRequestBytes fits a base64-encoded 1 MB image plus JSON framing.
+	maxAvatarRequestBytes = 2 << 20
 
 	// maxCaseCloseBodyBytes fits a 10,000-character conclusion sent as escaped
 	// surrogate pairs (12 bytes each) plus 100 dispositions.
@@ -139,6 +141,19 @@ type sessionListResponse struct {
 	Data []sessionResponse `json:"data"`
 }
 
+type loginHistoryEntryResponse struct {
+	ID        string  `json:"id"`
+	CreatedAt string  `json:"createdAt"`
+	Outcome   string  `json:"outcome"`
+	ClientIP  *string `json:"clientIp"`
+	UserAgent *string `json:"userAgent"`
+}
+
+type loginHistoryResponse struct {
+	Data       []loginHistoryEntryResponse `json:"data"`
+	Pagination pagination                  `json:"pagination"`
+}
+
 type userResponse struct {
 	ID          string   `json:"id"`
 	Email       string   `json:"email"`
@@ -149,6 +164,24 @@ type userResponse struct {
 	CreatedAt   string   `json:"createdAt"`
 	UpdatedAt   string   `json:"updatedAt"`
 	Version     int      `json:"version"`
+}
+
+// meResponse adds the caller's effective permissions so the console can hide
+// actions the session cannot perform, plus the signed-in user's own photo
+// timestamp; admin user reads never expose the photo timestamp.
+type meResponse struct {
+	userResponse
+	Permissions     []string `json:"permissions"`
+	AvatarUpdatedAt *string  `json:"avatarUpdatedAt"`
+}
+
+type updateProfileRequest struct {
+	DisplayName *string `json:"displayName"`
+	Version     *int    `json:"version"`
+}
+
+type avatarRequest struct {
+	Image *string `json:"image"`
 }
 
 type providersResponse struct {

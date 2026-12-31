@@ -393,7 +393,16 @@ func (authentication authHandler) me(c *gin.Context) {
 		internalError(c, authentication.logger, err)
 		return
 	}
-	c.JSON(http.StatusOK, newUserResponse(auth.UserWithRoles{User: user, Roles: roles}))
+	avatarUpdatedAt, err := authentication.service.AvatarUpdatedAt(c.Request.Context(), actor.UserID)
+	if err != nil {
+		internalError(c, authentication.logger, err)
+		return
+	}
+	c.JSON(http.StatusOK, newMeResponse(
+		auth.UserWithRoles{User: user, Roles: roles},
+		avatarUpdatedAt,
+		actor.Permissions,
+	))
 }
 
 func clientInfo(c *gin.Context) auth.ClientInfo {

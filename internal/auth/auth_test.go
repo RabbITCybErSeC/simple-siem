@@ -3912,26 +3912,6 @@ func storedUser(t *testing.T, db *gorm.DB, userID string) User {
 	return user
 }
 
-func TestTruncateUserAgent(t *testing.T) {
-	tests := []struct {
-		name  string
-		agent string
-		want  string
-	}{
-		{"short", "test-agent", "test-agent"},
-		{"long ascii", strings.Repeat("a", 600), strings.Repeat("a", 512)},
-		{"multibyte at the boundary", strings.Repeat("a", 511) + "é", strings.Repeat("a", 511)},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if got := truncateUserAgent(test.agent); got != test.want {
-				t.Errorf("truncateUserAgent returned %d bytes, want %d", len(got), len(test.want))
-			}
-		})
-	}
-}
-
 type cancelingProvider struct {
 	cancel context.CancelFunc
 }

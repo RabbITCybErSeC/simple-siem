@@ -257,6 +257,9 @@ func filterQuery(db *gorm.DB, filter Filter) *gorm.DB {
 	if filter.EventOutcome != "" {
 		query = query.Where("event_outcome = ?", filter.EventOutcome)
 	}
+	if len(filter.Outcomes) > 0 {
+		query = query.Where("event_outcome IN ?", filter.Outcomes)
+	}
 	if filter.ActorID != "" {
 		query = query.Where("actor_id = ?", filter.ActorID)
 	}

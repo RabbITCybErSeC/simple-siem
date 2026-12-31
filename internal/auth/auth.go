@@ -1016,7 +1016,10 @@ func recordFailedLoginEvent(tx *gorm.DB, targetID string, client ClientInfo, rea
 		TargetType:    "USER",
 		TargetID:      targetID,
 		Action:        "login",
-		Changes:       map[string]any{"reason": reason},
+		Changes: map[string]any{
+			"reason":    reason,
+			"userAgent": sanitizeUserAgent(client.UserAgent),
+		},
 	})
 }
 
@@ -1066,6 +1069,7 @@ func (service *Service) startSession(ctx context.Context, user User, identity Ex
 			return recordFailedLoginEvent(tx, user.ID, client, "credential_changed")
 		}
 
+		userAgent := sanitizeUserAgent(client.UserAgent)
 		err = tx.Raw(`
 			INSERT INTO sessions (user_id, token_hash, auth_provider, idle_expires_at, absolute_expires_at, client_ip, user_agent)
 			VALUES (?, ?, ?, now() + make_interval(secs => ?), now() + make_interval(secs => ?), ?, ?)
@@ -1076,7 +1080,7 @@ func (service *Service) startSession(ctx context.Context, user User, identity Ex
 			service.settings.IdleTimeout.Seconds(),
 			service.settings.AbsoluteLifetime.Seconds(),
 			client.IP,
-			truncateUserAgent(client.UserAgent),
+			userAgent,
 		).Scan(&session).Error
 		if err != nil {
 			return fmt.Errorf("create session: %w", err)
@@ -1114,7 +1118,10 @@ func (service *Service) startSession(ctx context.Context, user User, identity Ex
 			TargetType:     "USER",
 			TargetID:       user.ID,
 			Action:         "login",
-			Changes:        map[string]any{"provider": identity.Provider},
+			Changes: map[string]any{
+				"provider":  identity.Provider,
+				"userAgent": userAgent,
+			},
 		})
 	})
 	if err != nil {
@@ -1162,18 +1169,6 @@ func windowRetryAfter(window failureWindow) time.Duration {
 		return time.Second
 	}
 	return ((retryAfter + time.Second - 1) / time.Second) * time.Second
-}
-
-func truncateUserAgent(userAgent string) string {
-	userAgent = strings.ToValidUTF8(userAgent, "")
-	if len(userAgent) <= maxUserAgentBytes {
-		return userAgent
-	}
-	truncated := userAgent[:maxUserAgentBytes]
-	for !utf8.ValidString(truncated) {
-		truncated = truncated[:len(truncated)-1]
-	}
-	return truncated
 }
 
 // normalizedIP keeps IPv4 addresses in their 4-byte form, so PostgreSQL does

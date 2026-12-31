@@ -37,6 +37,8 @@ function stubSignedIn(): void {
         email: "analyst@example.test",
         displayName: "Alice Analyst",
         roles: ["ANALYST"],
+        permissions: ["case:read", "detection:read"],
+        avatarUpdatedAt: null,
       });
     }),
   );

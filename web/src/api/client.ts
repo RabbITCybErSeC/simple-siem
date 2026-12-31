@@ -52,22 +52,7 @@ export async function apiRequest<T>(
     throw new ApiError(0, "NETWORK_ERROR", "Network request failed");
   }
 
-  if (!response.ok) {
-    const envelope = await readErrorEnvelope(response);
-    if (envelope) {
-      throw new ApiError(
-        response.status,
-        envelope.error.code,
-        envelope.error.message,
-        envelope.error.details ?? {},
-      );
-    }
-    throw new ApiError(
-      response.status,
-      "INTERNAL_ERROR",
-      "Unexpected response from the server",
-    );
-  }
+  await ensureOk(response);
 
   if (response.status === 204) {
     return undefined as T;
@@ -84,6 +69,45 @@ export async function apiRequest<T>(
 export const get = <T>(path: string) => apiRequest<T>("GET", path);
 export const post = <T>(path: string, body?: unknown) =>
   apiRequest<T>("POST", path, body);
+
+/** Fetches a private binary response with the same browser headers as JSON. */
+export async function getBlob(path: string): Promise<Blob> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: "GET",
+      credentials: "same-origin",
+      headers: {
+        Accept: "image/png",
+        "X-Requested-With": "simple-siem",
+      },
+    });
+  } catch {
+    throw new ApiError(0, "NETWORK_ERROR", "Network request failed");
+  }
+  await ensureOk(response);
+  return response.blob();
+}
+
+async function ensureOk(response: Response): Promise<void> {
+  if (response.ok) {
+    return;
+  }
+  const envelope = await readErrorEnvelope(response);
+  if (envelope) {
+    throw new ApiError(
+      response.status,
+      envelope.error.code,
+      envelope.error.message,
+      envelope.error.details ?? {},
+    );
+  }
+  throw new ApiError(
+    response.status,
+    "INTERNAL_ERROR",
+    "Unexpected response from the server",
+  );
+}
 
 async function readErrorEnvelope(
   response: Response,

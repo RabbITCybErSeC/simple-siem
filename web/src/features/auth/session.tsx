@@ -9,18 +9,23 @@ import {
 import { useEffect, useRef } from "react";
 import { Navigate, Outlet, useLocation, useNavigate } from "react-router";
 import { ApiError, get, isClientError, post } from "../../api/client";
-import type { LoginRequest, LoginResponse, User } from "../../api/types";
+import type { LoginRequest, LoginResponse, MeResponse } from "../../api/types";
 import { Button } from "../../components/ui/button";
 
 export type CurrentUser = Pick<
-  User,
-  "id" | "email" | "displayName" | "roles"
+  MeResponse,
+  | "id"
+  | "email"
+  | "displayName"
+  | "roles"
+  | "permissions"
+  | "avatarUpdatedAt"
 >;
 
 export type SessionView = "loading" | "login" | "offline" | "ready";
 
 const CASES_PATH = "/cases";
-const ME_QUERY_KEY = ["me"] as const;
+export const ME_QUERY_KEY = ["me"] as const;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 
 export function createQueryClient(onUnauthorized: () => void): QueryClient {
@@ -60,10 +65,14 @@ export function createQueryClient(onUnauthorized: () => void): QueryClient {
   });
 }
 
+function loadCurrentUser(): Promise<CurrentUser> {
+  return get<CurrentUser>("/me");
+}
+
 export function useCurrentUser() {
   return useQuery({
     queryKey: ME_QUERY_KEY,
-    queryFn: () => get<CurrentUser>("/me"),
+    queryFn: loadCurrentUser,
     meta: { ignoreUnauthorized: true },
     staleTime: 30_000,
   });
@@ -76,10 +85,23 @@ export function useSignIn() {
     mutationFn: (request: LoginRequest) =>
       post<LoginResponse>("/auth/login", request),
     meta: { ignoreUnauthorized: true },
-    onSuccess: (response) => {
-      queryClient.setQueryData(ME_QUERY_KEY, response.user);
+    onSuccess: async () => {
+      // The login body omits permissions and profile fields; wait for /me so
+      // the destination never renders with an incomplete current user.
+      await queryClient.fetchQuery({
+        queryKey: ME_QUERY_KEY,
+        queryFn: loadCurrentUser,
+        staleTime: 0,
+      });
     },
   });
+}
+
+export function hasPermission(
+  user: Pick<CurrentUser, "permissions"> | undefined,
+  permission: string,
+): boolean {
+  return user?.permissions?.includes(permission) ?? false;
 }
 
 export function useSignOut() {

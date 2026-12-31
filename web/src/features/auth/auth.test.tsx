@@ -5,6 +5,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
@@ -22,6 +23,7 @@ import {
   RequireSession,
   safeNextPath,
   sessionView,
+  useSignIn,
   useSignOut,
 } from "./session";
 import type { CurrentUser } from "./session";
@@ -50,7 +52,14 @@ function signedInUser(displayName = "Alice Analyst"): Response {
     id: "user_1",
     email: "analyst@example.test",
     displayName,
+    status: "ACTIVE",
+    onCall: false,
     roles: ["ANALYST"],
+    permissions: ["case:read"],
+    avatarUpdatedAt: null,
+    createdAt: "2026-12-30T09:00:00Z",
+    updatedAt: "2026-12-30T09:00:00Z",
+    version: 1,
   });
 }
 
@@ -161,6 +170,8 @@ function renderSignOut(logoutResponse: () => Response) {
     email: "analyst@example.test",
     displayName: "Alice Analyst",
     roles: ["ANALYST"],
+    permissions: ["case:read"],
+    avatarUpdatedAt: null,
   };
   queryClient.setQueryData(["me"], user);
 
@@ -325,14 +336,23 @@ describe("LoginPage", () => {
       displayName: "Alice Analyst",
       roles: ["ANALYST"],
     };
+    const currentUser = {
+      ...user,
+      permissions: ["case:read", "case:write"],
+      avatarUpdatedAt: null,
+    };
+    let signedIn = false;
     stubApi({
-      "GET /api/v1/me": signedOut,
-      "POST /api/v1/auth/login": () =>
-        jsonResponse({
+      "GET /api/v1/me": () =>
+        signedIn ? jsonResponse(currentUser) : signedOut(),
+      "POST /api/v1/auth/login": () => {
+        signedIn = true;
+        return jsonResponse({
           expiresAt: "2026-11-14T10:00:00Z",
           user,
           sessionToken: "s3cr3t-session-token",
-        }),
+        });
+      },
     });
     const { router, queryClient } = renderLogin(
       "/login?next=%2Fcases%3Fstatus%3Dopen",
@@ -347,7 +367,7 @@ describe("LoginPage", () => {
     });
     expect(navigateSpy).toHaveBeenCalledTimes(1);
     expect(router.state.location.search).toBe("?status=open");
-    expect(queryClient.getQueryData(["me"])).toEqual(user);
+    expect(queryClient.getQueryData(["me"])).toEqual(currentUser);
 
     const storedValues = [
       ...Object.keys(localStorage).map((key) => localStorage.getItem(key)),
@@ -355,6 +375,69 @@ describe("LoginPage", () => {
     ];
     expect(storedValues.join(" ")).not.toContain("s3cr3t-session-token");
     expect(document.cookie).not.toContain("s3cr3t-session-token");
+  });
+
+  it("waits for /me so permissions and profile fields are current", async () => {
+    const loginUser = {
+      id: "user_1",
+      email: "admin@example.test",
+      displayName: "Ada Admin",
+      roles: ["ADMIN"],
+    };
+    const currentUser = {
+      ...loginUser,
+      permissions: ["role:assign", "user:read", "user:write"],
+      avatarUpdatedAt: "2026-12-30T12:00:00Z",
+    };
+    let meRequested = false;
+    let resolveMe: ((response: Response) => void) | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<FetchFunction>(async (input, init) => {
+        const path = new URL(input.toString(), "http://localhost").pathname;
+        if (path === "/api/v1/auth/login" && init?.method === "POST") {
+          return jsonResponse({
+            expiresAt: "2026-12-30T10:00:00Z",
+            user: loginUser,
+          });
+        }
+        if (path === "/api/v1/me") {
+          meRequested = true;
+          return new Promise<Response>((resolve) => {
+            resolveMe = resolve;
+          });
+        }
+        throw new Error(`unexpected request ${path}`);
+      }),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    const { result } = renderHook(() => useSignIn(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
+    let signInPromise: Promise<unknown> | undefined;
+    act(() => {
+      signInPromise = result.current.mutateAsync({
+        email: "admin@example.test",
+        password: "correct horse battery staple",
+      });
+    });
+    await waitFor(() => {
+      expect(meRequested || result.current.isSuccess).toBe(true);
+    });
+
+    expect(queryClient.getQueryData(["me"])).toBeUndefined();
+    await act(async () => {
+      resolveMe!(jsonResponse(currentUser));
+      await signInPromise;
+    });
+    expect(queryClient.getQueryData(["me"])).toEqual(currentUser);
   });
 });
 
@@ -365,6 +448,8 @@ describe("session handling", () => {
       email: "analyst@example.test",
       displayName: "Alice Analyst",
       roles: ["ANALYST"],
+      permissions: [],
+      avatarUpdatedAt: null,
     };
 
     expect(
@@ -458,6 +543,50 @@ describe("session handling", () => {
 
     await waitFor(() => {
       expect(meCalls).toBe(2);
+    });
+  });
+
+  it("refreshes permissions and profile fields together after navigation", async () => {
+    let meCalls = 0;
+    stubApi({
+      "GET /api/v1/me": () => {
+        meCalls += 1;
+        if (meCalls === 1) {
+          return signedInUser();
+        }
+        return jsonResponse({
+          id: "user_1",
+          email: "analyst@example.test",
+          displayName: "Alice Updated",
+          status: "ACTIVE",
+          onCall: false,
+          roles: ["ANALYST"],
+          permissions: ["case:read", "detection:read", "user:read"],
+          avatarUpdatedAt: "2026-12-30T12:00:00Z",
+          createdAt: "2026-12-30T09:00:00Z",
+          updatedAt: "2026-12-30T12:00:00Z",
+          version: 2,
+        });
+      },
+    });
+    const { router, queryClient } = renderSession("/cases");
+    await screen.findByText("Cases page");
+    expect(queryClient.getQueryData(["me"])).toMatchObject({
+      permissions: ["case:read"],
+      avatarUpdatedAt: null,
+    });
+
+    await act(async () => {
+      await router.navigate("/nope");
+    });
+    await screen.findByText("Not found page");
+
+    await waitFor(() => {
+      expect(queryClient.getQueryData(["me"])).toMatchObject({
+        displayName: "Alice Updated",
+        permissions: ["case:read", "detection:read", "user:read"],
+        avatarUpdatedAt: "2026-12-30T12:00:00Z",
+      });
     });
   });
 

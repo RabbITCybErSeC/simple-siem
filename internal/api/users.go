@@ -431,6 +431,21 @@ func newUserResponse(user auth.UserWithRoles) userResponse {
 	}
 }
 
+func newMeResponse(user auth.UserWithRoles, avatarUpdatedAt *time.Time, permissions []string) meResponse {
+	if permissions == nil {
+		permissions = []string{}
+	}
+	response := meResponse{
+		userResponse: newUserResponse(user),
+		Permissions:  permissions,
+	}
+	if avatarUpdatedAt != nil {
+		formatted := avatarUpdatedAt.UTC().Format(time.RFC3339)
+		response.AvatarUpdatedAt = &formatted
+	}
+	return response
+}
+
 func writeUserError(c *gin.Context, logger *slog.Logger, err error) {
 	switch {
 	case errors.Is(err, auth.ErrUserNotFound):

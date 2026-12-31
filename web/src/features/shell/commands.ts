@@ -14,6 +14,8 @@ export interface ShellCommandContext {
   theme: ThemePreference;
   timeZone: TimeZoneSetting;
   caseCommands?: CaseCommands;
+  canReadDetections?: boolean;
+  canReadUsers?: boolean;
   onNavigate: (path: string) => void;
   onThemeChange: (preference: ThemePreference) => void;
   onTimeZoneChange: (setting: TimeZoneSetting) => void;
@@ -82,14 +84,30 @@ export function buildShellCommands(
       movesFocus: true,
       run: () => context.onNavigate("/cases"),
     },
-    {
-      id: "go-detections",
-      label: "Go to Detections",
-      group: "Navigation",
-      keywords: ["detection", "rule", "login"],
-      movesFocus: true,
-      run: () => context.onNavigate("/detections"),
-    },
+    ...(context.canReadDetections === true
+      ? [
+          {
+            id: "go-detections",
+            label: "Go to Detections",
+            group: "Navigation" as const,
+            keywords: ["detection", "rule", "login"],
+            movesFocus: true,
+            run: () => context.onNavigate("/detections"),
+          },
+        ]
+      : []),
+    ...(context.canReadUsers === true
+      ? [
+          {
+            id: "go-users",
+            label: "Go to Users",
+            group: "Navigation" as const,
+            keywords: ["admin", "accounts", "people"],
+            movesFocus: true,
+            run: () => context.onNavigate("/admin/users"),
+          },
+        ]
+      : []),
     ...TAB_COMMANDS.map(({ tab, label }) => ({
       id: `cases-tab-${tab}`,
       label,
@@ -132,6 +150,30 @@ export function buildShellCommands(
       movesFocus: false,
       run: () => context.onTimeZoneChange(setting),
     })),
+    {
+      id: "go-profile",
+      label: "Go to Profile",
+      group: "Navigation",
+      keywords: ["profile", "display name", "photo", "avatar"],
+      movesFocus: true,
+      run: () => context.onNavigate("/settings/profile"),
+    },
+    {
+      id: "go-security",
+      label: "Go to Security",
+      group: "Navigation",
+      keywords: ["security", "password", "sessions", "devices"],
+      movesFocus: true,
+      run: () => context.onNavigate("/settings/security"),
+    },
+    {
+      id: "go-login-history",
+      label: "Go to Login history",
+      group: "Navigation",
+      keywords: ["history", "logins"],
+      movesFocus: true,
+      run: () => context.onNavigate("/settings/history"),
+    },
     {
       id: "sign-out",
       label: "Sign out",

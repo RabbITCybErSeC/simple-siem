@@ -1,9 +1,11 @@
 import type { RouteObject } from "react-router";
 import { Navigate } from "react-router";
+import { UsersPage } from "./features/admin/UsersPage";
 import { LoginPage } from "./features/auth/LoginPage";
 import { RequireSession } from "./features/auth/session";
 import { CasesPage } from "./features/cases/CasesPage";
 import { DetectionsPage } from "./features/detections/DetectionsPage";
+import { SettingsPage } from "./features/settings/SettingsPage";
 import { AppShell, NotFoundPage } from "./features/shell/AppShell";
 
 export const routes: RouteObject[] = [
@@ -19,6 +21,12 @@ export const routes: RouteObject[] = [
           { path: "cases/:caseNumber", element: <CasesPage /> },
           { path: "detections", element: <DetectionsPage /> },
           { path: "detections/:detectionId", element: <DetectionsPage /> },
+          { path: "admin/users", element: <UsersPage /> },
+          {
+            path: "settings",
+            element: <Navigate to="/settings/profile" replace />,
+          },
+          { path: "settings/:section", element: <SettingsPage /> },
           { path: "*", element: <NotFoundPage /> },
         ],
       },

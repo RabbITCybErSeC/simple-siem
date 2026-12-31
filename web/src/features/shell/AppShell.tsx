@@ -4,9 +4,10 @@ import {
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
   SearchIcon,
+  UsersIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { ApiError } from "../../api/client";
 import { Button } from "../../components/ui/button";
 import { Kbd } from "../../components/ui/kbd";
@@ -22,7 +23,7 @@ import {
   writeThemePreference,
 } from "../../theme/theme";
 import type { ThemePreference } from "../../theme/theme";
-import { useCurrentUser, useSignOut } from "../auth/session";
+import { hasPermission, useCurrentUser, useSignOut } from "../auth/session";
 import { CommandPalette } from "./CommandPalette";
 import { ShortcutsDialog } from "./ShortcutsDialog";
 import { buildShellCommands, useCaseCommands } from "./commands";
@@ -35,9 +36,26 @@ const PALETTE_HINT = /Mac|iPhone|iPad/.test(navigator.userAgent)
   ? "⌘K"
   : "Ctrl K";
 
-const navigationItems: NavigationItem[] = [
-  { label: "Cases", path: "/cases", icon: Inbox },
-  { label: "Detections", path: "/detections", icon: ActivityIcon },
+const CASES_NAVIGATION: NavigationItem = {
+  label: "Cases",
+  path: "/cases",
+  icon: Inbox,
+};
+const DETECTIONS_NAVIGATION: NavigationItem = {
+  label: "Detections",
+  path: "/detections",
+  icon: ActivityIcon,
+};
+const USERS_NAVIGATION: NavigationItem = {
+  label: "Users",
+  path: "/admin/users",
+  icon: UsersIcon,
+};
+
+const accountLinks = [
+  { label: "My profile", path: "/settings/profile" },
+  { label: "Account security", path: "/settings/security" },
+  { label: "Login history", path: "/settings/history" },
 ];
 
 const THEME_OPTIONS: {
@@ -54,6 +72,13 @@ export function AppShell() {
   const location = useLocation();
   const navigate = useNavigate();
   const { data: user } = useCurrentUser();
+  const canReadDetections = hasPermission(user, "detection:read");
+  const canReadUsers = hasPermission(user, "user:read");
+  const navigationItems = [
+    CASES_NAVIGATION,
+    ...(canReadDetections ? [DETECTIONS_NAVIGATION] : []),
+    ...(canReadUsers ? [USERS_NAVIGATION] : []),
+  ];
   const signOut = useSignOut();
   const timeZone = useTimeZone();
   const caseCommands = useCaseCommands();
@@ -123,6 +148,8 @@ export function AppShell() {
     theme,
     timeZone,
     caseCommands,
+    canReadDetections,
+    canReadUsers,
     onNavigate: (path) => {
       void navigate(path);
     },
@@ -245,15 +272,35 @@ export function AppShell() {
                     className="ml-auto rounded-full"
                     aria-label={`Account: ${user.displayName}`}
                   >
-                    <span className="flex size-7 items-center justify-center rounded-full bg-muted text-xs font-medium">
-                      {initialsFor(user.displayName)}
-                    </span>
+                    <span
+                      aria-hidden="true"
+                      data-initials={initialsFor(user.displayName)}
+                      className="flex size-7 items-center justify-center rounded-full bg-muted text-xs font-medium after:content-[attr(data-initials)]"
+                    />
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent align="end" className="w-64 gap-0 p-0">
                   <div className="px-3 py-2">
                     <p className="text-sm font-medium">{user.displayName}</p>
                     <p className="text-xs text-muted-foreground">{user.email}</p>
+                  </div>
+                  <Separator />
+                  <div className="p-1">
+                    {accountLinks.map((link) => (
+                      <Button
+                        key={link.path}
+                        variant="ghost"
+                        asChild
+                        className="w-full justify-start"
+                      >
+                        <Link
+                          to={link.path}
+                          onClick={() => setAccountOpen(false)}
+                        >
+                          {link.label}
+                        </Link>
+                      </Button>
+                    ))}
                   </div>
                   <Separator />
                   <div className="px-3 py-2">

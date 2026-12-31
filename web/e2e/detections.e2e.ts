@@ -26,6 +26,10 @@ test.describe.serial("Detections", () => {
     await expect(
       page.getByRole("heading", { name: "Detections", level: 1 }),
     ).toBeVisible();
+    const navigation = page.getByRole("navigation", { name: "Main" });
+    await expect(
+      navigation.getByRole("link", { name: "Detections" }),
+    ).toHaveAttribute("aria-current", "page");
     const table = page.getByRole("table", { name: "Detections" });
     await expect(table).toBeVisible();
     const rowLink = table.getByRole("link", { name: DETECTION_NAME });
@@ -298,6 +302,19 @@ test.describe.serial("Detections", () => {
       page.getByText("You do not have permission to view detections."),
     ).toBeVisible();
     await expect(page.getByText(DETECTION_NAME)).toHaveCount(0);
+    const navigation = page.getByRole("navigation", { name: "Main" });
+    await expect(
+      navigation.getByRole("link", { name: "Detections" }),
+    ).toHaveCount(0);
+
+    await page.keyboard.press("Control+k");
+    await page.getByPlaceholder("Type a command…").fill("detections");
+    await expect(
+      page.getByRole("dialog", { name: "Command palette" }).getByText(
+        "Go to Detections",
+      ),
+    ).toHaveCount(0);
+    await page.keyboard.press("Escape");
 
     const status = await page.evaluate(async (headers) => {
       const response = await fetch("/api/v1/detections", { headers });

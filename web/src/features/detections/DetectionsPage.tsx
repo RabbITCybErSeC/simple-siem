@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRightIcon,
   ChevronLeftIcon,
@@ -110,12 +110,21 @@ export function DetectionsPage() {
   const { detectionId } = useParams();
   const navigate = useNavigate();
   const timeZone = useTimeZone();
+  const queryClient = useQueryClient();
   const query = useDetections();
   const forbidden = isForbiddenError(query.error);
   const loadError =
     query.error !== null && (query.data === undefined || forbidden)
       ? query.error
       : null;
+
+  useEffect(() => {
+    if (!forbidden) {
+      return;
+    }
+    // Refresh permissions so the shell updates navigation after a denial.
+    void queryClient.invalidateQueries({ queryKey: ["me"] });
+  }, [forbidden, queryClient]);
   const detections = forbidden ? [] : (query.data?.data ?? []);
   const selected =
     detectionId === undefined || forbidden

@@ -155,13 +155,46 @@ type UserFilter struct {
 	PageSize int
 }
 
+// UpdateProfileRequest changes only the signed-in user's display name.
+type UpdateProfileRequest struct {
+	DisplayName *string
+	Version     int
+}
+
+// Avatar limits are exported so the HTTP handler validates the same byte cap
+// before decoding the request body.
+const (
+	MaxAvatarImageBytes  = 1 << 20
+	MaxAvatarPixels      = 1_000_000
+	MaxAvatarDimension   = 2048
+	MaxAvatarStoredBytes = 4 << 20
+)
+
+// Avatar is one user's re-encoded PNG photo.
+type Avatar struct {
+	Image     []byte
+	UpdatedAt time.Time
+}
+
+// LoginHistoryEntry is one attributable sign-in outcome for the signed-in
+// user. Missing historical fields stay nil so clients can show them as
+// unavailable.
+type LoginHistoryEntry struct {
+	ID        string
+	CreatedAt time.Time
+	Outcome   string
+	ClientIP  *string
+	UserAgent *string
+}
+
 // Directory limits are exported so the HTTP handler validates the same
 // values the service accepts.
 const (
-	DefaultDirectoryLimit  = 20
-	MaxDirectoryQueryRunes = 100
-	MaxDirectoryIDs        = 50
-	MaxDirectoryLimit      = 50
+	DefaultDirectoryLimit   = 20
+	MaxDirectoryQueryRunes  = 100
+	MaxDirectoryIDs         = 50
+	MaxDirectoryLimit       = 50
+	MaxLoginHistoryPageSize = 100
 )
 
 // DirectoryFilter narrows the user directory. Query and IDs are mutually
@@ -224,6 +257,11 @@ var (
 	ErrInvalidResetToken = errors.New("invalid or expired token")
 	ErrInvalidStatus     = errors.New("status must be ACTIVE, DISABLED, or INVITED")
 	ErrSessionNotFound   = errors.New("session not found")
+	ErrAvatarTooLarge    = errors.New("image must be 1 MB or smaller")
+	ErrAvatarFormat      = errors.New("image must be a PNG, JPEG, or GIF")
+	ErrAvatarDimensions  = errors.New("image dimensions are too large")
+	ErrAvatarInvalid     = errors.New("image could not be decoded")
+	ErrAvatarNotFound    = errors.New("avatar not found")
 )
 
 // RateLimitedError is returned when too many logins failed recently.

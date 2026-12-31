@@ -20,7 +20,7 @@ import type {
   CaseDetail,
   CaseTimelineResponse,
 } from "../features/cases/detail/types";
-import type { ErrorEnvelope, LoginResponse, User } from "./types";
+import type { ErrorEnvelope, LoginResponse, MeResponse } from "./types";
 
 // JSON imports widen string literals, so Role and UserStatus values cannot be
 // checked against their unions here; the Go handler owns those values. The
@@ -38,7 +38,7 @@ type JsonShape<T> = T extends string
           : T;
 
 const login = loginContract satisfies JsonShape<LoginResponse>;
-const user = meContract satisfies JsonShape<User>;
+const user = meContract satisfies JsonShape<MeResponse>;
 const error = errorContract satisfies JsonShape<ErrorEnvelope>;
 const casesList = casesListContract satisfies JsonShape<CaseListResponse>;
 const casesCounts = casesCountsContract satisfies JsonShape<CaseCounts>;
@@ -78,7 +78,7 @@ describe("API contract files", () => {
     expectKeys(login.user, ["id", "email", "displayName", "roles"]);
   });
 
-  it("me.json has exactly the User keys", () => {
+  it("me.json has exactly the MeResponse keys", () => {
     expectKeys(user, [
       "id",
       "email",
@@ -89,6 +89,8 @@ describe("API contract files", () => {
       "createdAt",
       "updatedAt",
       "version",
+      "permissions",
+      "avatarUpdatedAt",
     ]);
   });
 

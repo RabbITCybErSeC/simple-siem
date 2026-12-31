@@ -122,14 +122,16 @@ func TestMeReturnsCurrentUser(t *testing.T) {
 	}
 
 	var body struct {
-		ID          string   `json:"id"`
-		Email       string   `json:"email"`
-		DisplayName string   `json:"displayName"`
-		Status      string   `json:"status"`
-		Roles       []string `json:"roles"`
-		CreatedAt   string   `json:"createdAt"`
-		UpdatedAt   string   `json:"updatedAt"`
-		Version     int      `json:"version"`
+		ID              string   `json:"id"`
+		Email           string   `json:"email"`
+		DisplayName     string   `json:"displayName"`
+		Status          string   `json:"status"`
+		Roles           []string `json:"roles"`
+		Permissions     []string `json:"permissions"`
+		AvatarUpdatedAt *string  `json:"avatarUpdatedAt"`
+		CreatedAt       string   `json:"createdAt"`
+		UpdatedAt       string   `json:"updatedAt"`
+		Version         int      `json:"version"`
 	}
 	decodeJSON(t, response, &body)
 
@@ -147,6 +149,16 @@ func TestMeReturnsCurrentUser(t *testing.T) {
 	}
 	if !slices.Equal(body.Roles, []string{auth.RoleAdmin}) {
 		t.Errorf("user roles = %v, want [%s]", body.Roles, auth.RoleAdmin)
+	}
+	if !slices.IsSorted(body.Permissions) || !slices.Contains(body.Permissions, "user:read") ||
+		!slices.Contains(body.Permissions, "role:assign") {
+		t.Errorf("user permissions = %v, want sorted ADMIN permissions", body.Permissions)
+	}
+	if body.AvatarUpdatedAt != nil {
+		t.Errorf("avatarUpdatedAt = %q, want null without an avatar", *body.AvatarUpdatedAt)
+	}
+	if !strings.Contains(response.Body.String(), `"avatarUpdatedAt":null`) {
+		t.Errorf("GET /api/v1/me body = %s, want avatarUpdatedAt null", response.Body)
 	}
 	if want := stored.CreatedAt.UTC().Format(time.RFC3339); body.CreatedAt != want {
 		t.Errorf("createdAt = %q, want %q", body.CreatedAt, want)

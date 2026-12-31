@@ -11,6 +11,7 @@ type Filter struct {
 	EventName     string
 	EventCategory string
 	EventOutcome  string
+	Outcomes      []string
 	ActorID       string
 	Action        string
 	TargetType    string

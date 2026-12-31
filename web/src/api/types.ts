@@ -49,6 +49,44 @@ export interface User {
   version: number;
 }
 
+/** `/me` adds the caller's effective permissions and their own photo timestamp. */
+export interface MeResponse extends User {
+  permissions: string[];
+  avatarUpdatedAt: string | null;
+}
+
+export interface PagePagination {
+  page: number;
+  pageSize: number;
+  totalItems: number;
+  totalPages: number;
+}
+
+export interface SessionInfo {
+  id: string;
+  createdAt: string;
+  lastUsedAt: string;
+  idleExpiresAt: string;
+  absoluteExpiresAt: string;
+  clientIp: string | null;
+  userAgent: string;
+  authProvider: string;
+  current: boolean;
+}
+
+export interface LoginHistoryEntry {
+  id: string;
+  createdAt: string;
+  outcome: "SUCCESS" | "FAILED";
+  clientIp: string | null;
+  userAgent: string | null;
+}
+
+export interface LoginHistoryResponse {
+  data: LoginHistoryEntry[];
+  pagination: PagePagination;
+}
+
 export interface LoginRequest {
   email: string;
   password: string;

@@ -22,10 +22,17 @@ type FetchFunction = (
   init?: RequestInit,
 ) => Promise<Response>;
 
-function stubSignedIn(
-  logout: () => Response = () => new Response(null, { status: 204 }),
+interface SignedInOptions {
+  logout?: () => Response;
+  displayName?: string;
+  permissions?: string[];
+}
+
+function stubSignedIn({
+  logout = () => new Response(null, { status: 204 }),
   displayName = "Alice Analyst",
-): void {
+  permissions = ["case:read", "detection:read"],
+}: SignedInOptions = {}): void {
   vi.stubGlobal(
     "fetch",
     vi.fn<FetchFunction>(async (input) => {
@@ -48,6 +55,8 @@ function stubSignedIn(
           email: "analyst@example.test",
           displayName,
           roles: ["ANALYST"],
+          permissions,
+          avatarUpdatedAt: null,
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -57,10 +66,9 @@ function stubSignedIn(
 
 function renderShell(
   initialPath = "/cases",
-  logout?: () => Response,
-  displayName?: string,
+  options: SignedInOptions = {},
 ) {
-  stubSignedIn(logout, displayName);
+  stubSignedIn(options);
   const router = createMemoryRouter(routes, { initialEntries: [initialPath] });
   const queryClient = createQueryClient(() => undefined);
 
@@ -300,6 +308,29 @@ describe("Detections navigation", () => {
       await screen.findByRole("heading", { name: "Detections" }),
     ).toBeInTheDocument();
   });
+
+  it("hides Detections from the sidebar and palette without detection:read", async () => {
+    renderShell("/cases", {
+      permissions: ["case:read", "user:read"],
+    });
+    await screen.findByRole("heading", { name: "Cases" });
+    const navigation = screen.getByRole("navigation", { name: "Main" });
+    expect(
+      within(navigation).queryByRole("link", { name: "Detections" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(navigation).getByRole("link", { name: "Users" }),
+    ).toHaveAttribute("href", "/admin/users");
+
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    const input = await screen.findByPlaceholderText("Type a command…");
+    fireEvent.change(input, { target: { value: "detections" } });
+    expect(
+      screen.queryByText("Go to Detections"),
+    ).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "users" } });
+    expect(await screen.findByText("Go to Users")).toBeInTheDocument();
+  });
 });
 
 describe("CommandPalette and shortcuts", () => {
@@ -426,9 +457,8 @@ describe("CommandPalette and shortcuts", () => {
   });
 
   it("reports a failed sign out in the header and stays on Cases", async () => {
-    const router = renderShell(
-      "/cases",
-      () =>
+    const router = renderShell("/cases", {
+      logout: () =>
         new Response(
           JSON.stringify({
             error: { code: "INTERNAL_ERROR", message: "boom" },
@@ -438,7 +468,7 @@ describe("CommandPalette and shortcuts", () => {
             headers: { "Content-Type": "application/json" },
           },
         ),
-    );
+    });
     await screen.findByRole("heading", { name: "Cases" });
     fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
     const input = await screen.findByPlaceholderText("Type a command…");
@@ -541,7 +571,7 @@ describe("EmptyState", () => {
 
 describe("account menu", () => {
   async function openAccountMenu(logout?: () => Response) {
-    const router = renderShell("/cases", logout);
+    const router = renderShell("/cases", { logout });
     await screen.findByRole("heading", { name: "Cases" });
     const account = await screen.findByRole("button", {
       name: "Account: Alice Analyst",
@@ -561,7 +591,10 @@ describe("account menu", () => {
   it("shows the initials and the name, email, theme, and sign out", async () => {
     const { account } = await openAccountMenu();
 
-    expect(account).toHaveTextContent("AA");
+    expect(account.querySelector("[data-initials]")).toHaveAttribute(
+      "data-initials",
+      "AA",
+    );
     expect(await screen.findByText("Alice Analyst")).toBeInTheDocument();
     expect(screen.getByText("analyst@example.test")).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "System" })).toHaveAttribute(
@@ -612,11 +645,15 @@ describe("account menu", () => {
   });
 
   it("shows one initial for a single-word display name", async () => {
-    renderShell("/cases", undefined, "admin");
+    renderShell("/cases", { displayName: "admin" });
     await screen.findByRole("heading", { name: "Cases" });
 
-    expect(
-      await screen.findByRole("button", { name: "Account: admin" }),
-    ).toHaveTextContent("A");
+    const account = await screen.findByRole("button", {
+      name: "Account: admin",
+    });
+    expect(account.querySelector("[data-initials]")).toHaveAttribute(
+      "data-initials",
+      "A",
+    );
   });
 });

@@ -24,6 +24,7 @@ interface RecordedRequest {
 }
 
 interface RenderOptions {
+  me?: () => Response;
   responses?: (() => Response | Promise<Response>)[];
   path?: string;
 }
@@ -33,6 +34,8 @@ const USER = {
   email: "analyst@example.test",
   displayName: "Alice Analyst",
   roles: ["ANALYST"],
+  permissions: ["case:read", "detection:read"],
+  avatarUpdatedAt: null,
 };
 
 const DETECTION: DetectionItem = {
@@ -108,6 +111,7 @@ class ResizeObserverStub {
 }
 
 function renderDetections({
+  me = () => jsonResponse(USER),
   responses = [() => detectionResponse()],
   path = "/detections",
 }: RenderOptions = {}) {
@@ -118,7 +122,7 @@ function renderDetections({
     vi.fn<FetchFunction>(async (input, init) => {
       const url = new URL(input.toString(), "http://localhost");
       if (url.pathname === "/api/v1/me") {
-        return jsonResponse(USER);
+        return me();
       }
       requests.push({
         method: init?.method ?? "GET",
@@ -415,6 +419,45 @@ describe("Detections page", () => {
       ),
     ).toBeVisible();
     expect(screen.queryByText(DETECTION.name)).toBeNull();
+  });
+
+  it("hides Detections navigation when a refresh loses detection:read", async () => {
+    let hasDetectionRead = true;
+    renderDetections({
+      path: "/detections/brute-force-then-success",
+      me: () =>
+        jsonResponse({
+          ...USER,
+          permissions: hasDetectionRead
+            ? ["case:read", "detection:read"]
+            : ["case:read"],
+        }),
+      responses: [
+        () => detectionResponse(),
+        () => errorResponse(403, "FORBIDDEN", "permission denied"),
+      ],
+    });
+    await screen.findByRole("region", {
+      name: "Brute force followed by a successful login",
+    });
+    const navigation = screen.getByRole("navigation", { name: "Main" });
+    expect(
+      within(navigation).getByRole("link", { name: "Detections" }),
+    ).toBeInTheDocument();
+
+    hasDetectionRead = false;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+    expect(
+      await screen.findByText(
+        "You do not have permission to view detections.",
+      ),
+    ).toBeVisible();
+    await waitFor(() => {
+      expect(
+        within(navigation).queryByRole("link", { name: "Detections" }),
+      ).not.toBeInTheDocument();
+    });
   });
 
   it.each([
