@@ -42,6 +42,39 @@ func TestDetectionFixtures(t *testing.T) {
 	}
 }
 
+// TestLoginManifestExplainsRiskAndAdvice keeps the first detection's analyst
+// guidance in the embedded manifest the console reads.
+func TestLoginManifestExplainsRiskAndAdvice(t *testing.T) {
+	var found bool
+	for _, registration := range All {
+		manifest, err := config.ParseDetectionManifest(registration.Manifest)
+		if err != nil {
+			t.Fatalf("parse detection manifest: %v", err)
+		}
+		if manifest.ID != "brute-force-then-success" {
+			continue
+		}
+		found = true
+		if manifest.RiskDescription == "" {
+			t.Error("riskDescription is empty")
+		}
+		if len(manifest.AnalystSteps) == 0 {
+			t.Error("analystSteps is empty")
+		}
+		for index, step := range manifest.AnalystSteps {
+			if step == "" {
+				t.Errorf("analystSteps[%d] is empty", index)
+			}
+		}
+		if len(manifest.AccessTags) != 1 || manifest.AccessTags[0] != "identity" {
+			t.Errorf("accessTags = %v, want [identity]", manifest.AccessTags)
+		}
+	}
+	if !found {
+		t.Fatal("brute-force-then-success is not registered")
+	}
+}
+
 // manifestDirectories maps the exact bytes of each detection.yaml on disk to
 // its package directory.
 func manifestDirectories(t *testing.T) map[string]string {

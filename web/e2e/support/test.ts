@@ -47,6 +47,11 @@ export const TEST_USERS = {
     displayName: "Bob Responder",
     password: TEST_PASSWORD,
   },
+  service: {
+    email: "service@example.test",
+    displayName: "Sam Service",
+    password: TEST_PASSWORD,
+  },
 } as const;
 
 export type TestRole = keyof typeof TEST_USERS;

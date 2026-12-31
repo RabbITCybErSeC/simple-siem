@@ -221,18 +221,21 @@ type Output struct {
 }
 
 type DetectionManifest struct {
-	ID            string            `yaml:"id"`
-	Version       string            `yaml:"version"`
-	Name          string            `yaml:"name"`
-	Description   string            `yaml:"description"`
-	Owner         string            `yaml:"owner"`
-	Severity      string            `yaml:"severity"`
-	Tags          []string          `yaml:"tags"`
-	InitialStatus string            `yaml:"initialStatus"`
-	Inputs        []DetectionInput  `yaml:"inputs"`
-	Window        DetectionWindow   `yaml:"window"`
-	Budgets       DetectionBudgets  `yaml:"budgets"`
-	Alerting      DetectionAlerting `yaml:"alerting"`
+	ID              string            `yaml:"id"`
+	Version         string            `yaml:"version"`
+	Name            string            `yaml:"name"`
+	Description     string            `yaml:"description"`
+	Owner           string            `yaml:"owner"`
+	Severity        string            `yaml:"severity"`
+	Tags            []string          `yaml:"tags"`
+	RiskDescription string            `yaml:"riskDescription"`
+	AnalystSteps    []string          `yaml:"analystSteps"`
+	AccessTags      []string          `yaml:"accessTags"`
+	InitialStatus   string            `yaml:"initialStatus"`
+	Inputs          []DetectionInput  `yaml:"inputs"`
+	Window          DetectionWindow   `yaml:"window"`
+	Budgets         DetectionBudgets  `yaml:"budgets"`
+	Alerting        DetectionAlerting `yaml:"alerting"`
 }
 
 type DetectionInput struct {

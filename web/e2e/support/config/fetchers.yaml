@@ -1,0 +1,13 @@
+fetchers:
+  e2e-elastic:
+    type: elasticsearch
+    addresses: [http://127.0.0.1:9]
+    auth:
+      username: ${secret:ELASTICSEARCH_USERNAME}
+      password: ${secret:ELASTICSEARCH_PASSWORD}
+    defaults:
+      index: e2e-auth-*
+      timeout: 1s
+      max_results: 100
+      time_field: "@timestamp"
+    allowed_indexes: [e2e-auth-*]

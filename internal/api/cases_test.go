@@ -26,10 +26,11 @@ const (
 
 // caseSeed describes one cases row an API test inserts.
 type caseSeed struct {
-	Title      string
-	Status     string
-	AssigneeID *string
-	Version    int
+	Title       string
+	Status      string
+	AssigneeID  *string
+	Version     int
+	DetectionID string
 }
 
 // caseState is the part of a cases row an assign test reads back.
@@ -228,6 +229,7 @@ func TestCaseRoutes(t *testing.T) {
 			{"unknown alerts parameter", "/api/v1/cases/" + caseID + "/alerts?kind=EVIDENCE", "kind"},
 			{"unknown timeline parameter", "/api/v1/cases/" + caseID + "/timeline?sort=x", "sort"},
 			{"invalid timeline kind", "/api/v1/cases/" + caseID + "/timeline?kind=NOTE", "kind"},
+			{"invalid detection", "/api/v1/cases?detection=Bad_ID", "detection"},
 		}
 		for _, test := range tests {
 			t.Run(test.name, func(t *testing.T) {
@@ -729,6 +731,57 @@ func TestCaseCloseRoutes(t *testing.T) {
 	})
 }
 
+func TestCaseDetectionFilter(t *testing.T) {
+	router, service, database, _ := newAPIRouter(t)
+	admin, _ := apiAdmin(t, router, service)
+	_, token := caseAnalystLogin(t, router, service, admin)
+
+	matchingID, _ := insertCaseRow(t, database, caseSeed{
+		Title: "Login match", DetectionID: "brute-force-then-success",
+	})
+	insertCaseRow(t, database, caseSeed{Title: "Another detection", DetectionID: "e2e-other"})
+
+	list := get(router, "/api/v1/cases?detection=brute-force-then-success", "", bearer(token))
+	if list.Code != http.StatusOK {
+		t.Fatalf("GET filtered cases = %d, want 200: %s", list.Code, list.Body)
+	}
+	var listed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	decodeJSON(t, list, &listed)
+	if len(listed.Data) != 1 || listed.Data[0].ID != matchingID {
+		t.Errorf("filtered cases = %+v, want only case %s", listed.Data, matchingID)
+	}
+
+	counts := get(router, "/api/v1/cases/counts?detection=brute-force-then-success", "", bearer(token))
+	if counts.Code != http.StatusOK {
+		t.Fatalf("GET filtered counts = %d, want 200: %s", counts.Code, counts.Body)
+	}
+	var counted cases.Counts
+	decodeJSON(t, counts, &counted)
+	if counted.Status.Open != 1 || counted.Status.All != 1 || counted.Scope.All != 1 {
+		t.Errorf("filtered counts = %+v, want one open case", counted)
+	}
+
+	histogram := get(router,
+		"/api/v1/cases/histogram?detection=brute-force-then-success&from=now-24h&to=now&interval=auto&splitBy=severity",
+		"", bearer(token))
+	if histogram.Code != http.StatusOK {
+		t.Fatalf("GET filtered histogram = %d, want 200: %s", histogram.Code, histogram.Body)
+	}
+	var buckets cases.Histogram
+	decodeJSON(t, histogram, &buckets)
+	total := 0
+	for _, bucket := range buckets.Buckets {
+		total += int(bucket.Counts.High)
+	}
+	if total != 1 {
+		t.Errorf("filtered histogram HIGH total = %d, want 1", total)
+	}
+}
+
 func TestCaseListRelativeRangePaginates(t *testing.T) {
 	router, service, database, _ := newAPIRouter(t)
 	admin, _ := apiAdmin(t, router, service)
@@ -808,6 +861,9 @@ func insertCaseRow(t *testing.T, db *gorm.DB, seed caseSeed) (string, int64) {
 	if seed.Status == "" {
 		seed.Status = cases.StatusOpen
 	}
+	if seed.DetectionID == "" {
+		seed.DetectionID = "brute-force"
+	}
 	version := seed.Version
 	if version == 0 {
 		version = 1
@@ -820,13 +876,13 @@ func insertCaseRow(t *testing.T, db *gorm.DB, seed caseSeed) (string, int64) {
 		INSERT INTO cases (title, status, severity, detection_id, assignee_user_id,
 		                   outcome, closure_reason,
 		                   first_event_at, last_event_at, version, closed_at)
-		VALUES (?, ?, 'HIGH', 'brute-force', ?,
+		VALUES (?, ?, 'HIGH', ?, ?,
 		        CASE WHEN ? = 'CLOSED' THEN 'ACCEPTED' END,
 		        CASE WHEN ? = 'CLOSED' THEN 'OTHER' END,
 		        now() - interval '10 minutes', now(), ?,
 		        CASE WHEN ? = 'CLOSED' THEN now() ELSE NULL END)
 		RETURNING id::text AS id, case_number`,
-		seed.Title, seed.Status, seed.AssigneeID, seed.Status, seed.Status, version, seed.Status).Scan(&inserted).Error
+		seed.Title, seed.Status, seed.DetectionID, seed.AssigneeID, seed.Status, seed.Status, version, seed.Status).Scan(&inserted).Error
 	if err != nil {
 		t.Fatalf("insert case %q: %v", seed.Title, err)
 	}

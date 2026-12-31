@@ -118,6 +118,9 @@ const ROUTES = [
   route("GET /alerts/:alertId/occurrences", CURSOR_PARAMETERS),
   route("GET /alerts/:alertId/evidence", CURSOR_PARAMETERS),
   route("GET /alerts/:alertId/related"),
+
+  route("GET /detections"),
+  route("GET /detections/:detectionId"),
 ];
 
 function route(spec: string, parameters: readonly string[] = []): DocumentedRoute {

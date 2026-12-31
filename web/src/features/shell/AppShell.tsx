@@ -1,4 +1,5 @@
 import {
+  ActivityIcon,
   Inbox,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
@@ -36,6 +37,7 @@ const PALETTE_HINT = /Mac|iPhone|iPad/.test(navigator.userAgent)
 
 const navigationItems: NavigationItem[] = [
   { label: "Cases", path: "/cases", icon: Inbox },
+  { label: "Detections", path: "/detections", icon: ActivityIcon },
 ];
 
 const THEME_OPTIONS: {

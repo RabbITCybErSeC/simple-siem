@@ -44,10 +44,10 @@ var (
 	pipelineScheduleKeys = []string{"every", "ingestDelay"}
 	pipelineRunKeys      = []string{"finishedAt", "id", "recordCount", "startedAt", "status", "trigger"}
 
-	detectionItemKeys     = []string{"activeVersion", "alerting", "id", "inactiveReason", "inputs", "lastRun", "name", "schedule", "severity", "status"}
+	detectionItemKeys     = []string{"accessTags", "activeVersion", "alerting", "analystSteps", "consecutiveFailures", "description", "health", "id", "inactiveReason", "inputs", "lastRun", "name", "owner", "riskDescription", "running", "schedule", "severity", "status", "tags", "windowWatermark"}
 	detectionScheduleKeys = []string{"every", "window"}
 	detectionInputKeys    = []string{"dataset", "watermark"}
-	detectionRunKeys      = []string{"durationMs", "id", "mode", "proposals", "status", "trigger"}
+	detectionRunKeys      = []string{"durationMs", "finishedAt", "id", "mode", "proposals", "startedAt", "status", "trigger"}
 	detectionAlertingKeys = []string{"coalesceWindow", "maxAlertSpan", "mode"}
 )
 

@@ -418,6 +418,46 @@ describe("Cases page", () => {
     ).toBeInTheDocument();
   });
 
+  it("filters the queue by detection from the URL and clears the filter", async () => {
+    const { requests, router } = renderCases(
+      "/cases?tab=all&scope=all&detection=brute-force-then-success",
+    );
+
+    await screen.findByRole("table", { name: "Cases: All, All" });
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (request) =>
+            request.startsWith("/api/v1/cases?") &&
+            request.includes("detection=brute-force-then-success"),
+        ),
+      ).toBe(true);
+    });
+    expect(
+      requests.some(
+        (request) =>
+          request.startsWith("/api/v1/cases/counts?") &&
+          request.includes("detection=brute-force-then-success"),
+      ),
+    ).toBe(true);
+    expect(
+      requests.some(
+        (request) =>
+          request.startsWith("/api/v1/cases/histogram?") &&
+          request.includes("detection=brute-force-then-success"),
+      ),
+    ).toBe(true);
+    expect(screen.getByText("brute-force-then-success")).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear detection filter" }),
+    );
+
+    await waitFor(() => {
+      expect(router.state.location.search).not.toContain("detection=");
+    });
+  });
+
   it("lists the documented columns and row values", async () => {
     renderCases();
 

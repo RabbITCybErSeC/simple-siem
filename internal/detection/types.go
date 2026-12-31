@@ -133,6 +133,8 @@ type RunSummary struct {
 	Trigger    Trigger
 	Proposals  int
 	DurationMs int64 // finished_at - started_at
+	StartedAt  time.Time
+	FinishedAt time.Time
 }
 
 // Progress is where a detection's scheduled windows stand.
@@ -282,13 +284,15 @@ func (runRow) TableName() string {
 
 // runSummaryRow is one row of the LastRuns probe.
 type runSummaryRow struct {
-	DetectionID string `gorm:"column:detection_id"`
-	ID          string `gorm:"column:id"`
-	Status      string `gorm:"column:status"`
-	Mode        string `gorm:"column:mode"`
-	Trigger     string `gorm:"column:trigger"`
-	Proposals   int    `gorm:"column:proposals"`
-	DurationMs  int64  `gorm:"column:duration_ms"`
+	DetectionID string    `gorm:"column:detection_id"`
+	ID          string    `gorm:"column:id"`
+	Status      string    `gorm:"column:status"`
+	Mode        string    `gorm:"column:mode"`
+	Trigger     string    `gorm:"column:trigger"`
+	Proposals   int       `gorm:"column:proposals"`
+	DurationMs  int64     `gorm:"column:duration_ms"`
+	StartedAt   time.Time `gorm:"column:started_at"`
+	FinishedAt  time.Time `gorm:"column:finished_at"`
 }
 
 // proposalRow is one detection_proposals row.

@@ -55,11 +55,15 @@ const (
 	usage = `usage: seed-e2e <command> [flags]
 
 commands:
-  corpus  seed one part of the end-to-end corpus
-  add     add one case during a test`
+  corpus           seed one part of the end-to-end corpus
+  add              add one case during a test
+  login-match      seed a scheduled login detection match
+  detection-state  set a detection fixture state`
 
-	corpusUsage = "usage: seed-e2e corpus --part <unassigned|rotated|alice> [--seed <n>] [--now <RFC3339>]"
-	addUsage    = "usage: seed-e2e add --title <text> --severity <LOW|MEDIUM|HIGH>"
+	corpusUsage         = "usage: seed-e2e corpus --part <unassigned|rotated|alice> [--seed <n>] [--now <RFC3339>]"
+	addUsage            = "usage: seed-e2e add --title <text> --severity <LOW|MEDIUM|HIGH>"
+	loginMatchUsage     = "usage: seed-e2e login-match [--now <RFC3339>]"
+	detectionStateUsage = "usage: seed-e2e detection-state --state <failed|disabled>"
 )
 
 var (
@@ -103,6 +107,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return runCorpus(ctx, args[1:], getenv, stdout, stderr)
 	case "add":
 		return runAdd(ctx, args[1:], getenv, stdout, stderr)
+	case "login-match":
+		return runLoginMatch(ctx, args[1:], getenv, stdout, stderr)
+	case "detection-state":
+		return runDetectionState(ctx, args[1:], getenv, stdout, stderr)
 	default:
 		_, _ = fmt.Fprintln(stderr, usage)
 		return 2
@@ -122,14 +130,9 @@ func runCorpus(ctx context.Context, args []string, getenv func(string) string, s
 		return 2
 	}
 
-	now := time.Now().UTC().Truncate(time.Second)
-	if *nowValue != "" {
-		parsed, err := time.Parse(time.RFC3339, *nowValue)
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "invalid --now %q: %v\n", *nowValue, err)
-			return 2
-		}
-		now = parsed.UTC()
+	now, ok := parseNow(*nowValue, stderr)
+	if !ok {
+		return 2
 	}
 
 	return runSeedCommand(ctx, getenv, stdout, stderr, func(ctx context.Context, settings config.Config,
@@ -137,6 +140,19 @@ func runCorpus(ctx context.Context, args []string, getenv func(string) string, s
 		manifest, err := seedCorpus(ctx, databaseConnection, settings.PublicURL, *part, *seed, now, logger)
 		return manifest, err
 	})
+}
+
+func parseNow(value string, stderr io.Writer) (time.Time, bool) {
+	now := time.Now().UTC().Truncate(time.Second)
+	if value == "" {
+		return now, true
+	}
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "invalid --now %q: %v\n", value, err)
+		return time.Time{}, false
+	}
+	return parsed.UTC(), true
 }
 
 func runAdd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -157,6 +173,43 @@ func runAdd(ctx context.Context, args []string, getenv func(string) string, stdo
 		reference, err := seedCase(ctx, databaseConnection, settings.PublicURL, title,
 			detection.Severity(*severityValue), time.Now().UTC().Truncate(time.Second), logger)
 		return reference, err
+	})
+}
+
+func runLoginMatch(ctx context.Context, args []string, getenv func(string) string,
+	stdout, stderr io.Writer) int {
+	flags := newFlagSet("login-match", stderr, loginMatchUsage)
+	nowValue := flags.String("now", "", "RFC 3339 start time (default now truncated to the second)")
+	if status, done := parseFlags(flags, args); done {
+		return status
+	}
+	now, ok := parseNow(*nowValue, stderr)
+	if !ok {
+		return 2
+	}
+	return runSeedCommand(ctx, getenv, stdout, stderr, func(ctx context.Context, settings config.Config,
+		databaseConnection *gorm.DB, logger *slog.Logger) (any, error) {
+		return seedLoginMatch(ctx, databaseConnection, settings.PublicURL, now, logger)
+	})
+}
+
+func runDetectionState(ctx context.Context, args []string, getenv func(string) string,
+	stdout, stderr io.Writer) int {
+	flags := newFlagSet("detection-state", stderr, detectionStateUsage)
+	state := flags.String("state", "", "failed or disabled")
+	if status, done := parseFlags(flags, args); done {
+		return status
+	}
+	if *state != "failed" && *state != "disabled" {
+		flags.Usage()
+		return 2
+	}
+	return runSeedCommand(ctx, getenv, stdout, stderr, func(ctx context.Context, _ config.Config,
+		databaseConnection *gorm.DB, _ *slog.Logger) (any, error) {
+		if err := setDetectionState(ctx, databaseConnection, *state); err != nil {
+			return nil, err
+		}
+		return map[string]string{"state": *state}, nil
 	})
 }
 

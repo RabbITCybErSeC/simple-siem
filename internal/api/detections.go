@@ -27,16 +27,26 @@ type detectionListResponse struct {
 }
 
 type detectionItem struct {
-	ID             string            `json:"id"`
-	Name           string            `json:"name"`
-	Severity       string            `json:"severity"`
-	Status         string            `json:"status"`
-	ActiveVersion  string            `json:"activeVersion"`
-	Schedule       detectionSchedule `json:"schedule"`
-	Inputs         []detectionInput  `json:"inputs"`
-	InactiveReason *string           `json:"inactiveReason"`
-	LastRun        *detectionRunItem `json:"lastRun"`
-	Alerting       detectionAlerting `json:"alerting"`
+	ID                  string            `json:"id"`
+	Name                string            `json:"name"`
+	Description         string            `json:"description"`
+	Owner               string            `json:"owner"`
+	Severity            string            `json:"severity"`
+	Tags                []string          `json:"tags"`
+	Status              string            `json:"status"`
+	Health              string            `json:"health"`
+	ActiveVersion       string            `json:"activeVersion"`
+	Schedule            detectionSchedule `json:"schedule"`
+	Inputs              []detectionInput  `json:"inputs"`
+	InactiveReason      *string           `json:"inactiveReason"`
+	Running             bool              `json:"running"`
+	ConsecutiveFailures int               `json:"consecutiveFailures"`
+	WindowWatermark     *string           `json:"windowWatermark"`
+	LastRun             *detectionRunItem `json:"lastRun"`
+	Alerting            detectionAlerting `json:"alerting"`
+	RiskDescription     string            `json:"riskDescription"`
+	AnalystSteps        []string          `json:"analystSteps"`
+	AccessTags          []string          `json:"accessTags"`
 }
 
 type detectionSchedule struct {
@@ -56,6 +66,8 @@ type detectionRunItem struct {
 	Trigger    string `json:"trigger"`
 	Proposals  int    `json:"proposals"`
 	DurationMs int64  `json:"durationMs"`
+	StartedAt  string `json:"startedAt"`
+	FinishedAt string `json:"finishedAt"`
 }
 
 type detectionAlerting struct {
@@ -173,13 +185,19 @@ func (handler detectionHandler) get(c *gin.Context) {
 		internalError(c, handler.logger, err)
 		return
 	}
+	progress, err := detection.ScheduledProgress(ctx, handler.auditDB, []string{manifest.ID})
+	if err != nil {
+		internalError(c, handler.logger, err)
+		return
+	}
 	watermarks, err := handler.datasets.Watermarks(ctx,
 		detectionDatasets([]config.DetectionManifest{manifest}))
 	if err != nil {
 		internalError(c, handler.logger, err)
 		return
 	}
-	item := handler.item(manifest, statuses[manifest.ID], lastRuns[manifest.ID], watermarks)
+	item := handler.item(manifest, statuses[manifest.ID], lastRuns[manifest.ID],
+		progress[manifest.ID], watermarks)
 	c.JSON(http.StatusOK, item)
 }
 
@@ -475,13 +493,18 @@ func (handler detectionHandler) items(ctx context.Context) ([]detectionItem, err
 	if err != nil {
 		return nil, err
 	}
+	progress, err := detection.ScheduledProgress(ctx, handler.auditDB, handler.ids)
+	if err != nil {
+		return nil, err
+	}
 	watermarks, err := handler.datasets.Watermarks(ctx, detectionDatasets(manifests))
 	if err != nil {
 		return nil, err
 	}
 	items := make([]detectionItem, 0, len(handler.ids))
 	for _, id := range handler.ids {
-		item := handler.item(handler.registry.Manifests[id], statuses[id], lastRuns[id], watermarks)
+		item := handler.item(handler.registry.Manifests[id], statuses[id], lastRuns[id],
+			progress[id], watermarks)
 		items = append(items, item)
 	}
 	return items, nil
@@ -500,14 +523,25 @@ func detectionDatasets(manifests []config.DetectionManifest) []string {
 
 // item composes one detection's manifest, runtime status, and inputs.
 func (handler detectionHandler) item(manifest config.DetectionManifest,
-	status string, lastRun detection.RunSummary,
+	status string, lastRun detection.RunSummary, progress detection.Progress,
 	watermarks map[string]dataset.Watermark) detectionItem {
+	_, inactive := handler.registry.Inactive[manifest.ID]
+	windowWatermark := detectionWindowWatermark(inactive, manifest, watermarks)
 	item := detectionItem{
-		ID:            manifest.ID,
-		Name:          manifest.Name,
-		Severity:      manifest.Severity,
-		Status:        status,
-		ActiveVersion: manifest.Version,
+		ID:                  manifest.ID,
+		Name:                manifest.Name,
+		Description:         manifest.Description,
+		Owner:               manifest.Owner,
+		Severity:            manifest.Severity,
+		Tags:                nonNilStrings(manifest.Tags),
+		Status:              status,
+		Health:              detectionHealth(inactive, windowWatermark, progress),
+		ActiveVersion:       manifest.Version,
+		ConsecutiveFailures: progress.Failures,
+		WindowWatermark:     windowWatermark,
+		RiskDescription:     manifest.RiskDescription,
+		AnalystSteps:        nonNilStrings(manifest.AnalystSteps),
+		AccessTags:          nonNilStrings(manifest.AccessTags),
 		Schedule: detectionSchedule{
 			Window: formatDuration(time.Duration(manifest.Window.Size)),
 		},
@@ -516,6 +550,9 @@ func (handler detectionHandler) item(manifest config.DetectionManifest,
 			CoalesceWindow: formatDuration(time.Duration(manifest.Alerting.CoalesceWindow)),
 			MaxAlertSpan:   formatDuration(time.Duration(manifest.Alerting.MaxAlertSpan)),
 		},
+	}
+	if handler.runner != nil {
+		item.Running = handler.runner.IsRunning(manifest.ID)
 	}
 	if manifest.Window.Every != 0 {
 		every := formatDuration(time.Duration(manifest.Window.Every))
@@ -539,7 +576,53 @@ func (handler detectionHandler) item(manifest config.DetectionManifest,
 			Trigger:    string(lastRun.Trigger),
 			Proposals:  lastRun.Proposals,
 			DurationMs: lastRun.DurationMs,
+			StartedAt:  formatInstant(lastRun.StartedAt),
+			FinishedAt: formatInstant(lastRun.FinishedAt),
 		}
 	}
 	return item
+}
+
+// nonNilStrings keeps manifest lists as JSON arrays when a manifest omits them.
+func nonNilStrings(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
+}
+
+// detectionHealth reports input readiness and scheduled failures separately
+// from the configured mode and the last run result.
+func detectionHealth(inactive bool, windowWatermark *string, progress detection.Progress) string {
+	if inactive || windowWatermark == nil {
+		return "WAITING_FOR_INPUT"
+	}
+	if progress.Failures > 0 {
+		return "FAILING"
+	}
+	return "OK"
+}
+
+// detectionWindowWatermark is the smallest input watermark, the point through
+// which every input is ready.
+func detectionWindowWatermark(inactive bool, manifest config.DetectionManifest,
+	watermarks map[string]dataset.Watermark) *string {
+	if inactive {
+		return nil
+	}
+	var ready time.Time
+	for _, input := range manifest.Inputs {
+		watermark := watermarks[input.Dataset].DatasetWatermark
+		if watermark.IsZero() {
+			return nil
+		}
+		if ready.IsZero() || watermark.Before(ready) {
+			ready = watermark
+		}
+	}
+	if ready.IsZero() {
+		return nil
+	}
+	formatted := formatInstant(ready)
+	return &formatted
 }

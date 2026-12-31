@@ -1,0 +1,25 @@
+id: auth-events
+version: 0.1.0
+
+schedule:
+  timeout: 2m
+
+fetchers:
+  - id: auth
+    ref: e2e-elastic
+    inputs:
+      index: e2e-auth-*
+      query_template: e2e-auth
+
+processors:
+  - id: auth-to-ocsf
+    type: converter
+    from: auth.records
+    mappings: [mappings/auth.yaml]
+    output: ocsf.auth_events
+
+outputs:
+  auth_events:
+    from: ocsf.auth_events
+    retention: 72h
+    allowed_lateness: 0s

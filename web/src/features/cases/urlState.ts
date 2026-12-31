@@ -27,6 +27,11 @@ const tabSchema = z
 const scopeSchema = z
   .enum(["mine", "unassigned", "all"])
   .catch(defaultCaseQueueState.scope);
+const detectionSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9-]{0,62}$/)
+  .optional()
+  .catch(undefined);
 const fromSchema = timeExpressionSchema(defaultCaseQueueState.range.from);
 const toSchema = timeExpressionSchema(defaultCaseQueueState.range.to);
 const fieldSchema = z
@@ -58,9 +63,11 @@ export function parseCaseQueueState(params: URLSearchParams): CaseQueueState {
     to: toSchema.parse(params.get("to")),
   };
 
+  const detection = detectionSchema.parse(params.get("detection"));
   return {
     tab: tabSchema.parse(params.get("tab")),
     scope: scopeSchema.parse(params.get("scope")),
+    ...(detection === undefined ? {} : { detection }),
     // Both ends fall back together: a URL whose end is not after its start
     // would otherwise ask the API for a reversed range.
     range:
@@ -133,6 +140,9 @@ export function caseQueueSearch(state: CaseQueueState): string {
   if (state.scope !== defaultCaseQueueState.scope) {
     parameters.set("scope", state.scope);
   }
+  if (state.detection !== undefined) {
+    parameters.set("detection", state.detection);
+  }
   if (state.range.from !== defaultCaseQueueState.range.from) {
     parameters.set("from", state.range.from);
   }
@@ -158,6 +168,7 @@ export function listParams(state: CaseQueueState): URLSearchParams {
   const parameters = new URLSearchParams();
   addStatus(parameters, state.tab);
   parameters.set("scope", state.scope);
+  addDetection(parameters, state);
   parameters.set("sort", state.sort);
   parameters.set("limit", "50");
   if (usesTimeRange(state.tab)) {
@@ -169,6 +180,7 @@ export function listParams(state: CaseQueueState): URLSearchParams {
 export function countsParams(state: CaseQueueState): URLSearchParams {
   const parameters = new URLSearchParams();
   addStatus(parameters, state.tab);
+  addDetection(parameters, state);
   // The server applies the range to CLOSED and ALL only, so counts always send
   // it and keep one query shape for every tab.
   addTimeRange(parameters, state);
@@ -179,10 +191,20 @@ export function histogramParams(state: CaseQueueState): URLSearchParams {
   const parameters = new URLSearchParams();
   addStatus(parameters, state.tab);
   parameters.set("scope", state.scope);
+  addDetection(parameters, state);
   addTimeRange(parameters, state);
   parameters.set("interval", "auto");
   parameters.set("splitBy", "severity");
   return parameters;
+}
+
+function addDetection(
+  parameters: URLSearchParams,
+  state: CaseQueueState,
+): void {
+  if (state.detection !== undefined) {
+    parameters.set("detection", state.detection);
+  }
 }
 
 export const refreshMilliseconds: Record<

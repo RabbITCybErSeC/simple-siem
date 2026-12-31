@@ -37,13 +37,14 @@ interface PasswordResetToken {
 async function createAnalyst(
   request: APIRequestContext,
   user: TestUser,
+  roles: string[] = ["ANALYST"],
 ): Promise<string> {
   const created = await request.post(`${API_PREFIX}/users`, {
     headers: BROWSER_HEADERS,
     data: {
       email: user.email,
       displayName: user.displayName,
-      roles: ["ANALYST"],
+      roles,
     },
   });
   expect(created.status(), `create ${user.email}`).toBe(201);
@@ -185,6 +186,7 @@ setup("creates the analysts and seeds the corpus through the real API", async ({
   const [aliceId, bobId] = await Promise.all([
     createAnalyst(request, TEST_USERS.analyst),
     createAnalyst(request, TEST_USERS.responder),
+    createAnalyst(request, TEST_USERS.service, ["SERVICE"]),
   ]);
   const users: SeedUserIds = { alice: { id: aliceId }, bob: { id: bobId } };
 

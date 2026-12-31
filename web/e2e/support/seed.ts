@@ -146,6 +146,35 @@ export async function seedPart(
   return manifest;
 }
 
+export interface LoginMatchResult {
+  number: number;
+  id: string;
+  runId: string;
+  windowEnd: string;
+}
+
+export async function seedLoginMatch(now: string): Promise<LoginMatchResult> {
+  const stdout = await runSeedCommand(["login-match", "--now", now]);
+  const result = JSON.parse(stdout) as Partial<LoginMatchResult>;
+  if (
+    typeof result.number !== "number" ||
+    typeof result.id !== "string" ||
+    typeof result.runId !== "string" ||
+    typeof result.windowEnd !== "string"
+  ) {
+    throw new Error(
+      `seed-e2e login-match printed an invalid result: ${stdout.trim()}`,
+    );
+  }
+  return result as LoginMatchResult;
+}
+
+export async function setDetectionState(
+  state: "failed" | "disabled",
+): Promise<void> {
+  await runSeedCommand(["detection-state", "--state", state]);
+}
+
 export async function addCase(
   title: string,
   severity: CaseSeverity,

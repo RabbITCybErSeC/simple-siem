@@ -112,6 +112,16 @@ describe("parseCaseQueueState", () => {
       parseState({ tab: "closed", from: "now-999999999999999h", to: "now" }),
     ).toEqual({ ...defaultCaseQueueState, tab: "closed" });
   });
+
+  it("parses a valid detection filter and ignores an invalid one", () => {
+    expect(parseState({ detection: "brute-force-then-success" })).toEqual({
+      ...defaultCaseQueueState,
+      detection: "brute-force-then-success",
+    });
+    expect(parseState({ detection: "Bad_ID" })).toEqual(
+      defaultCaseQueueState,
+    );
+  });
 });
 
 describe("caseQueueSearch", () => {
@@ -152,6 +162,21 @@ describe("caseQueueSearch", () => {
     expect(
       caseQueueSearch({ ...defaultCaseQueueState, sort: "createdAt:asc" }),
     ).toBe("?sort=createdAt:asc");
+  });
+
+  it("keeps the detection filter in the URL and round-trips it", () => {
+    const state = {
+      ...defaultCaseQueueState,
+      tab: "all" as const,
+      scope: "all" as const,
+      detection: "brute-force-then-success",
+    };
+    const search = caseQueueSearch(state);
+
+    expect(search).toBe(
+      "?tab=all&scope=all&detection=brute-force-then-success",
+    );
+    expect(parseState(search)).toEqual(state);
   });
 });
 
@@ -289,6 +314,24 @@ describe("API parameter builders", () => {
     expect(params.get("timeField")).toBe("lastEventAt");
     expect(params.get("interval")).toBe("auto");
     expect(params.get("splitBy")).toBe("severity");
+  });
+
+  it("sends the detection filter to the list, counts, and histogram", () => {
+    const state = parseState({
+      tab: "all",
+      scope: "all",
+      detection: "brute-force-then-success",
+    });
+
+    expect(listParams(state).get("detection")).toBe(
+      "brute-force-then-success",
+    );
+    expect(countsParams(state).get("detection")).toBe(
+      "brute-force-then-success",
+    );
+    expect(histogramParams(state).get("detection")).toBe(
+      "brute-force-then-success",
+    );
   });
 });
 

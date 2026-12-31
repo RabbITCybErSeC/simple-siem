@@ -82,6 +82,14 @@ export function buildShellCommands(
       movesFocus: true,
       run: () => context.onNavigate("/cases"),
     },
+    {
+      id: "go-detections",
+      label: "Go to Detections",
+      group: "Navigation",
+      keywords: ["detection", "rule", "login"],
+      movesFocus: true,
+      run: () => context.onNavigate("/detections"),
+    },
     ...TAB_COMMANDS.map(({ tab, label }) => ({
       id: `cases-tab-${tab}`,
       label,

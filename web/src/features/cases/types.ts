@@ -19,6 +19,7 @@ export interface TimeRange {
 export interface CaseQueueState {
   tab: CaseTab;
   scope: CaseScope;
+  detection?: string;
   range: TimeRange;
   field: TimeField;
   sort: CaseSort;

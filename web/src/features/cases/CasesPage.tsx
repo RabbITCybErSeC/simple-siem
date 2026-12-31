@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { Button } from "../../components/ui/button";
 import { Label } from "../../components/ui/label";
+import { Badge } from "../../components/ui/badge";
 import {
   Select,
   SelectContent,
@@ -849,6 +850,29 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
                 })}
               </div>
 
+              {state.detection === undefined ? null : (
+                <div className="flex items-center gap-1.5">
+                  <Badge
+                    variant="secondary"
+                    className="h-6 gap-1 rounded-md px-2 text-xs font-normal"
+                  >
+                    Detection:{" "}
+                    <span className="font-mono">{state.detection}</span>
+                  </Badge>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    aria-label="Clear detection filter"
+                    onClick={() =>
+                      updateState({ detection: undefined }, false)
+                    }
+                  >
+                    Clear
+                  </Button>
+                </div>
+              )}
+
               <div className="flex items-center gap-2 sm:ml-auto">
                 <Label
                   htmlFor="case-sort"
@@ -1030,6 +1054,7 @@ function queueFilterKey(state: CaseQueueState): string {
   return [
     state.tab,
     state.scope,
+    state.detection ?? "",
     state.range.from,
     state.range.to,
     state.field,

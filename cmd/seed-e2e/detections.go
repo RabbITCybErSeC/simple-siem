@@ -3,19 +3,44 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/detections/bruteforcelogin"
+	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
+	"github.com/RabbITCybErSeC/simple-siem/internal/cases"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/dataset"
 	"github.com/RabbITCybErSeC/simple-siem/internal/detection"
 	"github.com/RabbITCybErSeC/simple-siem/internal/ocsf"
+	"gorm.io/gorm"
 )
 
 const (
+	loginDetectionID = "brute-force-then-success"
+	loginDatasetName = "auth_events"
+	loginPipelineID  = "auth-events"
+	loginEventSource = "e2e-login"
+	loginUserName    = "e2e-login-user"
+	loginHostName    = "e2e-login-host"
+	loginSourceIP    = "203.0.113.7"
+	loginFailures    = 10
+	loginRetention   = 72 * time.Hour
+	loginWindowSize  = 15 * time.Minute
+	loginEvery       = 5 * time.Minute
+
 	e2eDatasetName         = "e2e_events"
 	e2eExpiringDatasetName = "e2e_expiring"
 )
+
+type loginMatchResult struct {
+	CaseRef
+	RunID     string    `json:"runId"`
+	WindowEnd time.Time `json:"windowEnd"`
+}
 
 // seedDetection describes one detection that exists only in the seed, so it
 // can never reach the production registry. Dataset is its only input.
@@ -57,6 +82,192 @@ var expiryDetection = seedDetection{
 // seedDetections is every seed detection in registration order. Concat copies,
 // so a later append to corpusDetections cannot alias this slice.
 var seedDetections = slices.Concat(corpusDetections, []seedDetection{expiryDetection})
+
+// seedLoginMatch writes one window of failed logons followed by a success and
+// runs the real compiled login detection over it as a scheduled ENABLED run.
+func seedLoginMatch(ctx context.Context, databaseConnection *gorm.DB, publicURL string,
+	now time.Time, logger *slog.Logger) (loginMatchResult, error) {
+	retention := config.Duration(loginRetention)
+	registry, err := detection.ValidateRegistrations([]detection.Registration{bruteforcelogin.Registration},
+		config.Files{Pipelines: []config.Pipeline{{
+			ID: loginPipelineID,
+			Outputs: map[string]config.Output{
+				loginDatasetName: {Retention: &retention},
+			},
+		}}})
+	if err != nil {
+		return loginMatchResult{}, fmt.Errorf("validate the login detection: %w", err)
+	}
+
+	windowEnd := now.UTC().Truncate(loginEvery)
+	records, err := loginMatchRecords(windowEnd)
+	if err != nil {
+		return loginMatchResult{}, err
+	}
+	store := dataset.NewPostgresStore(databaseConnection)
+	if err := writeLoginEvents(ctx, databaseConnection, store, records, windowEnd); err != nil {
+		return loginMatchResult{}, err
+	}
+	runner := &detection.Runner{
+		Database: databaseConnection,
+		Store:    store,
+		Registry: registry,
+		Logger:   logger,
+		Alerts: &alerts.Service{
+			Hooks: cases.NewService(databaseConnection, publicURL, maxSeedCasesPerHour),
+		},
+	}
+	result, err := runner.RunWindow(ctx, registry.Registrations[loginDetectionID], windowEnd,
+		detection.RunOptions{Scheduled: true})
+	if err != nil {
+		return loginMatchResult{}, fmt.Errorf("run the login detection: %w", err)
+	}
+	if result.Status != detection.RunStatusOK || result.Mode != detection.RunModeEnabled ||
+		result.AlertsCreated != 1 {
+		return loginMatchResult{}, fmt.Errorf(
+			"login match run = %s/%s with %d alerts, want an OK ENABLED run creating one alert",
+			result.Status, result.Mode, result.AlertsCreated)
+	}
+
+	var reference CaseRef
+	err = databaseConnection.WithContext(ctx).Raw(`
+		SELECT cases.id::text AS id, cases.case_number AS number
+		FROM cases
+		JOIN case_alerts ON case_alerts.case_id = cases.id
+		JOIN alerts ON alerts.id = case_alerts.alert_id
+		WHERE alerts.detection_id = ?
+		ORDER BY cases.case_number DESC
+		LIMIT 1`, loginDetectionID).Scan(&reference).Error
+	if err != nil {
+		return loginMatchResult{}, fmt.Errorf("read the login match case: %w", err)
+	}
+	if reference.ID == "" {
+		return loginMatchResult{}, errors.New("the login match created no case")
+	}
+	return loginMatchResult{CaseRef: reference, RunID: result.RunID, WindowEnd: windowEnd}, nil
+}
+
+func loginMatchRecords(windowEnd time.Time) ([]dataset.Record, error) {
+	records := make([]dataset.Record, 0, loginFailures+1)
+	start := windowEnd.Add(-10 * time.Minute)
+	for index := 0; index < loginFailures; index++ {
+		eventTime := start.Add(time.Duration(index) * 30 * time.Second)
+		record, err := loginRecord(eventTime, fmt.Sprintf("login-failure-%d", index+1), ocsf.StatusFailure)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, record)
+	}
+	successTime := windowEnd.Add(-time.Minute)
+	success, err := loginRecord(successTime, "login-success", ocsf.StatusSuccess)
+	if err != nil {
+		return nil, err
+	}
+	return append(records, success), nil
+}
+
+func loginRecord(eventTime time.Time, documentID string, status ocsf.StatusID) (dataset.Record, error) {
+	event := ocsf.NewAuthentication(eventTime, ocsf.ActivityLogon)
+	auth, ok := event.AsAuthentication()
+	if !ok {
+		return dataset.Record{}, errors.New("login event is not an authentication event")
+	}
+	auth.User.Name = loginUserName
+	auth.DstEndpoint.Hostname = loginHostName
+	auth.SrcEndpoint.IP = loginSourceIP
+	auth.StatusID = status
+	auth.StatusDetail = "Failed password"
+	if status == ocsf.StatusSuccess {
+		auth.StatusDetail = "Accepted password"
+	}
+	enriched, problems := ocsf.EnrichAndValidate(event)
+	if len(problems) != 0 {
+		return dataset.Record{}, fmt.Errorf("build login event %s: %v", documentID, problems)
+	}
+	return dataset.Record{
+		Key: dataset.SourceKey{
+			FetcherInstanceID: loginEventSource,
+			Index:             "auth",
+			DocumentID:        documentID,
+		},
+		EventTime: eventTime,
+		Event:     enriched,
+		RunID:     "e2e-login-match",
+	}, nil
+}
+
+func writeLoginEvents(ctx context.Context, databaseConnection *gorm.DB, store dataset.Store,
+	records []dataset.Record, watermark time.Time) error {
+	err := runStoreTransaction(ctx, databaseConnection, loginDatasetName, "register",
+		func(ctx context.Context, transaction *gorm.DB) error {
+			return store.RegisterDataset(ctx, transaction, dataset.Dataset{
+				Name:            loginDatasetName,
+				PipelineID:      loginPipelineID,
+				Retention:       loginRetention,
+				AllowedLateness: 0,
+			})
+		})
+	if err != nil {
+		return err
+	}
+	return runStoreTransaction(ctx, databaseConnection, loginDatasetName, "write",
+		func(ctx context.Context, transaction *gorm.DB) error {
+			return store.WriteBatch(ctx, transaction, loginDatasetName, dataset.Batch{
+				RunID:          "e2e-login-match",
+				Records:        records,
+				FetchWatermark: watermark,
+			})
+		})
+}
+
+// setDetectionState moves the login detection between e2e-only fixture states
+// without adding a product route.
+func setDetectionState(ctx context.Context, databaseConnection *gorm.DB, state string) error {
+	database := databaseConnection.WithContext(ctx)
+	switch state {
+	case "failed":
+		var lastDone time.Time
+		if err := database.Raw(`
+			SELECT window_end FROM detection_runs
+			WHERE detection_id = ? AND trigger = 'SCHEDULED' AND status = 'OK'
+			ORDER BY window_end DESC LIMIT 1`, loginDetectionID).Scan(&lastDone).Error; err != nil {
+			return fmt.Errorf("read the last completed login window: %w", err)
+		}
+		if lastDone.IsZero() {
+			return errors.New("the login detection has no completed scheduled window")
+		}
+		windowEnd := lastDone.Add(loginEvery)
+		var databaseNow time.Time
+		if err := database.Raw("SELECT now()").Scan(&databaseNow).Error; err != nil {
+			return fmt.Errorf("read the database clock: %w", err)
+		}
+		err := database.Exec(`
+			INSERT INTO detection_runs (detection_id, detection_version, status,
+			                            window_start, window_end, revision, rows_read,
+			                            proposals, mode, trigger, error, started_at, finished_at)
+			VALUES (?, '1.0.0', 'FAILED', ?, ?, 1, 0, 0, 'ENABLED', 'SCHEDULED',
+			        'detection evaluation failed', ?, ?)`,
+			loginDetectionID, windowEnd.Add(-loginWindowSize), windowEnd,
+			databaseNow, databaseNow).Error
+		if err != nil {
+			return fmt.Errorf("record the failed login run: %w", err)
+		}
+		return nil
+	case "disabled":
+		err := database.Exec(`
+			INSERT INTO detection_runtime (detection_id, status, reason)
+			VALUES (?, 'DISABLED', 'e2e fixture')
+			ON CONFLICT (detection_id) DO UPDATE
+			SET status = 'DISABLED', reason = 'e2e fixture', changed_at = now(),
+			    version = detection_runtime.version + 1`, loginDetectionID).Error
+		if err != nil {
+			return fmt.Errorf("disable the login detection: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown detection state %q", state)
+	}
+}
 
 // seedCatalog compiles the seed detections once: in registration order for
 // validation and keyed by manifest ID for the window runs.

@@ -1338,6 +1338,123 @@ func TestReleaseWorkflowVerifiesBeforePromotion(t *testing.T) {
 	}
 }
 
+func TestSeedLoginMatch(t *testing.T) {
+	fixture := newSeedFixture(t)
+	fixture.setOnCall(t, fixture.aliceID, true)
+	now := fixedNow()
+
+	result, err := seedLoginMatch(t.Context(), fixture.database, fixture.publicURL, now, testLogger())
+	if err != nil {
+		t.Fatalf("seedLoginMatch() error = %v", err)
+	}
+	wantWindowEnd := now.Truncate(5 * time.Minute)
+	if !result.WindowEnd.Equal(wantWindowEnd) {
+		t.Errorf("windowEnd = %s, want %s", result.WindowEnd, wantWindowEnd)
+	}
+	if result.ID == "" || result.Number < 1 || result.RunID == "" {
+		t.Fatalf("result = %+v, want a case and run", result)
+	}
+
+	var run struct {
+		DetectionID   string `gorm:"column:detection_id"`
+		Status        string `gorm:"column:status"`
+		Mode          string `gorm:"column:mode"`
+		Trigger       string `gorm:"column:trigger"`
+		AlertsCreated int    `gorm:"column:alerts_created"`
+	}
+	if err := fixture.database.Raw(`
+		SELECT detection_id, status, mode, trigger, alerts_created
+		FROM detection_runs WHERE id = ?`, result.RunID).Scan(&run).Error; err != nil {
+		t.Fatalf("read login match run: %v", err)
+	}
+	if run.DetectionID != "brute-force-then-success" || run.Status != "OK" ||
+		run.Mode != "ENABLED" || run.Trigger != "SCHEDULED" || run.AlertsCreated != 1 {
+		t.Errorf("run = %+v, want a scheduled ENABLED OK match with one alert", run)
+	}
+
+	var storedCase struct {
+		DetectionID string  `gorm:"column:detection_id"`
+		Title       string  `gorm:"column:title"`
+		AssigneeID  *string `gorm:"column:assignee_user_id"`
+	}
+	if err := fixture.database.Raw(`
+		SELECT detection_id, title, assignee_user_id::text AS assignee_user_id
+		FROM cases WHERE id = ?`, result.ID).Scan(&storedCase).Error; err != nil {
+		t.Fatalf("read login match case: %v", err)
+	}
+	if storedCase.DetectionID != "brute-force-then-success" ||
+		storedCase.Title != "10 failed logons, then a success" {
+		t.Errorf("case = %+v, want the login detection case", storedCase)
+	}
+	if storedCase.AssigneeID == nil || *storedCase.AssigneeID != fixture.aliceID {
+		t.Errorf("case assignee = %v, want the on-call analyst", storedCase.AssigneeID)
+	}
+
+	var watermark time.Time
+	if err := fixture.database.Raw(
+		"SELECT dataset_watermark FROM datasets WHERE name = 'auth_events'").Scan(&watermark).Error; err != nil {
+		t.Fatalf("read auth_events watermark: %v", err)
+	}
+	if !watermark.Equal(wantWindowEnd) {
+		t.Errorf("auth_events watermark = %s, want %s", watermark, wantWindowEnd)
+	}
+
+	var evidenceCount int
+	if err := fixture.database.Raw(`
+		SELECT alerts.evidence_count FROM alerts
+		JOIN case_alerts ON case_alerts.alert_id = alerts.id
+		WHERE case_alerts.case_id = ?`, result.ID).Scan(&evidenceCount).Error; err != nil {
+		t.Fatalf("read login match evidence count: %v", err)
+	}
+	if evidenceCount != 11 {
+		t.Errorf("evidence count = %d, want 11 (10 failures and a success)", evidenceCount)
+	}
+}
+
+func TestDetectionStateFixtures(t *testing.T) {
+	fixture := newSeedFixture(t)
+	fixture.setOnCall(t, fixture.aliceID, true)
+	now := fixedNow()
+	if _, err := seedLoginMatch(t.Context(), fixture.database, fixture.publicURL, now, testLogger()); err != nil {
+		t.Fatalf("seedLoginMatch() error = %v", err)
+	}
+
+	if err := setDetectionState(t.Context(), fixture.database, "failed"); err != nil {
+		t.Fatalf("setDetectionState(failed) error = %v", err)
+	}
+	summaries, err := detection.LastRuns(t.Context(), fixture.database, []string{"brute-force-then-success"})
+	if err != nil {
+		t.Fatalf("LastRuns() error = %v", err)
+	}
+	if summary := summaries["brute-force-then-success"]; summary.Status != detection.RunStatusFailed ||
+		summary.Trigger != detection.TriggerScheduled || summary.Mode != detection.RunModeEnabled {
+		t.Errorf("last run after failed state = %+v, want a failed scheduled ENABLED run", summary)
+	}
+	progress, err := detection.ScheduledProgress(t.Context(), fixture.database, []string{"brute-force-then-success"})
+	if err != nil {
+		t.Fatalf("ScheduledProgress() error = %v", err)
+	}
+	if failures := progress["brute-force-then-success"].Failures; failures != 1 {
+		t.Errorf("scheduled failures = %d, want 1", failures)
+	}
+
+	if err := setDetectionState(t.Context(), fixture.database, "disabled"); err != nil {
+		t.Fatalf("setDetectionState(disabled) error = %v", err)
+	}
+	var status string
+	if err := fixture.database.Raw(
+		"SELECT status FROM detection_runtime WHERE detection_id = 'brute-force-then-success'").Scan(&status).Error; err != nil {
+		t.Fatalf("read detection runtime: %v", err)
+	}
+	if status != "DISABLED" {
+		t.Errorf("runtime status = %q, want DISABLED", status)
+	}
+
+	if err := setDetectionState(t.Context(), fixture.database, "bogus"); err == nil {
+		t.Error("setDetectionState(bogus) error = nil, want an invalid state error")
+	}
+}
+
 // logicalLine is one shell command with the line number it starts on.
 type logicalLine struct {
 	number int

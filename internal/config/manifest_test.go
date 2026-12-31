@@ -70,6 +70,28 @@ func TestParseDetectionManifest(t *testing.T) {
 			want: &want,
 		},
 		{
+			name: "analyst guidance and access tags",
+			replacements: [][2]string{{
+				"tags: [attack.t1110]\n",
+				"tags: [attack.t1110]\n" +
+					"riskDescription: A successful login may indicate account takeover.\n" +
+					"analystSteps:\n" +
+					"  - Verify the account against the evidence.\n" +
+					"  - Confirm the login with the owner.\n" +
+					"accessTags: [identity, hr]\n",
+			}},
+			want: func() *DetectionManifest {
+				expected := want
+				expected.RiskDescription = "A successful login may indicate account takeover."
+				expected.AnalystSteps = []string{
+					"Verify the account against the evidence.",
+					"Confirm the login with the owner.",
+				}
+				expected.AccessTags = []string{"identity", "hr"}
+				return &expected
+			}(),
+		},
+		{
 			name:         "unknown key",
 			replacements: [][2]string{{"id: brute-force-then-success\n", "id: brute-force-then-success\nunknownKey: true\n"}},
 			wantErrors:   []string{"unknown field", "unknownKey"},

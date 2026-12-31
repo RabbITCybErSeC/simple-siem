@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
@@ -71,6 +72,9 @@ type Runner struct {
 	Registry Registry
 	Logger   *slog.Logger
 	Alerts   *alerts.Service
+
+	activeMutex sync.Mutex
+	active      map[string]int
 }
 
 func (failure inactiveError) Error() string {
@@ -140,6 +144,8 @@ func (runner *Runner) RunWindow(ctx context.Context, registration Registration, 
 		if err != nil {
 			return err
 		}
+		runner.beginRun(manifest.ID)
+		defer runner.endRun(manifest.ID)
 
 		window := Window{
 			Start:    windowStart,
@@ -599,6 +605,38 @@ func formatInstant(value time.Time) string {
 	return value.UTC().Format(time.RFC3339)
 }
 
+// IsRunning reports whether this runner is evaluating a window of the
+// detection right now.
+// shortcut: active runs are tracked per process; multi-replica reads can miss
+// a run started by another replica until run rows record starts.
+func (runner *Runner) IsRunning(detectionID string) bool {
+	if runner == nil {
+		return false
+	}
+	runner.activeMutex.Lock()
+	defer runner.activeMutex.Unlock()
+	return runner.active[detectionID] > 0
+}
+
+func (runner *Runner) beginRun(detectionID string) {
+	runner.activeMutex.Lock()
+	defer runner.activeMutex.Unlock()
+	if runner.active == nil {
+		runner.active = make(map[string]int)
+	}
+	runner.active[detectionID]++
+}
+
+func (runner *Runner) endRun(detectionID string) {
+	runner.activeMutex.Lock()
+	defer runner.activeMutex.Unlock()
+	if runner.active[detectionID] <= 1 {
+		delete(runner.active, detectionID)
+		return
+	}
+	runner.active[detectionID]--
+}
+
 // RunBound is the longest a NoWait run can take: the evaluation budget plus
 // the persistence allowance. The API compares it with the write timeout.
 func RunBound(manifest config.DetectionManifest) time.Duration {
@@ -619,7 +657,7 @@ func LastRuns(ctx context.Context, db *gorm.DB, detectionIDs []string) (map[stri
 	err := db.WithContext(ctx).Raw(`
 		SELECT runs.* FROM unnest(`+array+`) AS ids(detection_id)
 		CROSS JOIN LATERAL (
-			SELECT id, detection_id, status, mode, trigger, proposals,
+			SELECT id, detection_id, status, mode, trigger, proposals, started_at, finished_at,
 			       greatest(0, (extract(epoch FROM finished_at - started_at) * 1000)::bigint) AS duration_ms
 			FROM detection_runs
 			WHERE detection_runs.detection_id = ids.detection_id
@@ -638,6 +676,8 @@ func LastRuns(ctx context.Context, db *gorm.DB, detectionIDs []string) (map[stri
 			Trigger:    Trigger(row.Trigger),
 			Proposals:  row.Proposals,
 			DurationMs: row.DurationMs,
+			StartedAt:  row.StartedAt.UTC(),
+			FinishedAt: row.FinishedAt.UTC(),
 		}
 	}
 	return summaries, nil

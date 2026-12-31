@@ -94,9 +94,27 @@ func TestDetectionReads(t *testing.T) {
 		if item["inactiveReason"] == nil {
 			t.Error("inactive detection inactiveReason = nil, want the registry warning")
 		}
+		if item["health"] != "WAITING_FOR_INPUT" {
+			t.Errorf("inactive detection health = %v, want WAITING_FOR_INPUT", item["health"])
+		}
+		if item["running"] != false {
+			t.Errorf("inactive detection running = %v, want false", item["running"])
+		}
+		if item["windowWatermark"] != nil {
+			t.Errorf("inactive detection windowWatermark = %v, want null", item["windowWatermark"])
+		}
+		if item["consecutiveFailures"] != float64(0) {
+			t.Errorf("inactive detection consecutiveFailures = %v, want 0", item["consecutiveFailures"])
+		}
 		inputs := item["inputs"].([]any)
 		if watermark := inputs[0].(map[string]any)["watermark"]; watermark != nil {
 			t.Errorf("inactive detection input watermark = %v, want null", watermark)
+		}
+		if steps, ok := item["analystSteps"].([]any); !ok || len(steps) == 0 {
+			t.Errorf("inactive detection analystSteps = %v, want the manifest steps", item["analystSteps"])
+		}
+		if tags, ok := item["accessTags"].([]any); !ok || len(tags) != 1 || tags[0] != "identity" {
+			t.Errorf("inactive detection accessTags = %v, want [identity]", item["accessTags"])
 		}
 	})
 
@@ -144,6 +162,33 @@ func TestDetectionReads(t *testing.T) {
 			item["severity"] != "HIGH" || item["status"] != "SHADOW" || item["activeVersion"] != "1.0.0" {
 			t.Errorf("detection item = %v, want the manifest and SHADOW runtime status", item)
 		}
+		if item["description"] == "" || item["owner"] != "secops" {
+			t.Errorf("detection description/owner = %v/%v, want manifest metadata", item["description"], item["owner"])
+		}
+		if item["riskDescription"] != "A successful login after repeated failures may indicate account takeover." {
+			t.Errorf("detection riskDescription = %v, want the manifest risk", item["riskDescription"])
+		}
+		if steps, ok := item["analystSteps"].([]any); !ok || len(steps) != 3 {
+			t.Errorf("detection analystSteps = %v, want three steps", item["analystSteps"])
+		}
+		if tags, ok := item["accessTags"].([]any); !ok || len(tags) != 1 || tags[0] != "identity" {
+			t.Errorf("detection accessTags = %v, want [identity]", item["accessTags"])
+		}
+		if attack, ok := item["tags"].([]any); !ok || len(attack) != 1 || attack[0] != "attack.t1110" {
+			t.Errorf("detection tags = %v, want [attack.t1110]", item["tags"])
+		}
+		if item["health"] != "OK" {
+			t.Errorf("detection health = %v, want OK with a ready input", item["health"])
+		}
+		if item["running"] != false {
+			t.Errorf("detection running = %v, want false", item["running"])
+		}
+		if item["consecutiveFailures"] != float64(0) {
+			t.Errorf("detection consecutiveFailures = %v, want 0", item["consecutiveFailures"])
+		}
+		if item["windowWatermark"] != base.Add(-10*time.Minute).Format(time.RFC3339) {
+			t.Errorf("detection windowWatermark = %v, want the input watermark", item["windowWatermark"])
+		}
 		if item["inactiveReason"] != nil {
 			t.Errorf("detection inactiveReason = %v, want null", item["inactiveReason"])
 		}
@@ -172,6 +217,10 @@ func TestDetectionReads(t *testing.T) {
 		if lastRun["id"] != runID || lastRun["status"] != "OK" || lastRun["mode"] != "SHADOW" ||
 			lastRun["trigger"] != "MANUAL" || lastRun["proposals"] != float64(1) || lastRun["durationMs"] != float64(1500) {
 			t.Errorf("detection lastRun = %v, want the inserted run", lastRun)
+		}
+		if lastRun["startedAt"] != base.Add(-50*time.Minute).Format(time.RFC3339) ||
+			lastRun["finishedAt"] != base.Add(-50*time.Minute).Add(1500*time.Millisecond).Format(time.RFC3339) {
+			t.Errorf("detection lastRun times = %v/%v, want started/finished", lastRun["startedAt"], lastRun["finishedAt"])
 		}
 		alerting, ok := item["alerting"].(map[string]any)
 		if !ok {
@@ -321,6 +370,159 @@ func permissionDenialOccurrences(t *testing.T, db *gorm.DB) int64 {
 		t.Fatalf("count permission denial occurrences: %v", err)
 	}
 	return count
+}
+
+func TestDetectionReadinessAndFailures(t *testing.T) {
+	fixture := newRuntimeFixture(t, roleReader)
+	base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+
+	read := func(t *testing.T) map[string]any {
+		t.Helper()
+		response := sendJSONWithHeaders(fixture.router, http.MethodGet,
+			"/api/v1/detections/"+runtimeDetectionID, bearer(fixture.token(t, roleReader)), "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET detection = %d: %s", response.Code, response.Body)
+		}
+		var item map[string]any
+		decodeJSON(t, response, &item)
+		return item
+	}
+
+	withoutInput := read(t)
+	if withoutInput["health"] != "WAITING_FOR_INPUT" {
+		t.Errorf("health without input = %v, want WAITING_FOR_INPUT", withoutInput["health"])
+	}
+	if withoutInput["windowWatermark"] != nil {
+		t.Errorf("windowWatermark without input = %v, want null", withoutInput["windowWatermark"])
+	}
+	if withoutInput["lastRun"] != nil {
+		t.Errorf("lastRun without runs = %v, want null", withoutInput["lastRun"])
+	}
+
+	registerRuntimeDataset(t, fixture, base, base)
+	ready := read(t)
+	if ready["health"] != "OK" {
+		t.Errorf("health with ready input = %v, want OK", ready["health"])
+	}
+	if ready["windowWatermark"] != base.Format(time.RFC3339) {
+		t.Errorf("windowWatermark with ready input = %v, want %s", ready["windowWatermark"], base.Format(time.RFC3339))
+	}
+
+	failedAt := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	if err := fixture.db.Exec(`
+		INSERT INTO detection_runs (detection_id, detection_version, status,
+		                            window_start, window_end, revision, rows_read,
+		                            proposals, mode, trigger, error, started_at, finished_at)
+		VALUES (?, '1.0.0', 'FAILED', ?, ?, 1, 0, 0, 'ENABLED', 'SCHEDULED', 'detection evaluation failed', ?, ?)`,
+		runtimeDetectionID, base.Add(5*time.Minute), base.Add(20*time.Minute),
+		failedAt, failedAt.Add(time.Second)).Error; err != nil {
+		t.Fatalf("insert failed scheduled run: %v", err)
+	}
+	failing := read(t)
+	if failing["health"] != "FAILING" {
+		t.Errorf("health with a failed scheduled window = %v, want FAILING", failing["health"])
+	}
+	if failing["consecutiveFailures"] != float64(1) {
+		t.Errorf("consecutiveFailures = %v, want 1", failing["consecutiveFailures"])
+	}
+	lastRun, ok := failing["lastRun"].(map[string]any)
+	if !ok || lastRun["status"] != "FAILED" || lastRun["trigger"] != "SCHEDULED" || lastRun["mode"] != "ENABLED" {
+		t.Errorf("lastRun after a failed run = %v, want the recorded FAILED run", failing["lastRun"])
+	}
+	if failing["status"] != "ENABLED" {
+		t.Errorf("mode after a failed run = %v, want ENABLED distinct from health", failing["status"])
+	}
+}
+
+func TestDetectionRunningIsSeparateFromModeAndLastRun(t *testing.T) {
+	fixture := newRuntimeFixture(t, roleReader)
+	manifest := testFixtureManifest("blocking-read", "Blocking read")
+	parsed, err := config.ParseDetectionManifest(manifest)
+	if err != nil {
+		t.Fatalf("ParseDetectionManifest: %v", err)
+	}
+	logic := &blockingFixtureDetection{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	registration := detection.Registration{Manifest: manifest, Logic: logic}
+	registry := detection.Registry{
+		Manifests:     map[string]config.DetectionManifest{parsed.ID: parsed},
+		Registrations: map[string]detection.Registration{parsed.ID: registration},
+		Inactive:      map[string]string{},
+	}
+	dependencies := detectionDependencies(fixture, registry)
+	router := api.NewRouter(dependencies)
+	windowEnd := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	registerDetectionDataset(t, fixture, windowEnd)
+	priorStart := windowEnd.Add(-time.Hour)
+	var priorRunID string
+	if err := fixture.db.Raw(`
+		INSERT INTO detection_runs (detection_id, detection_version, status,
+		                            window_start, window_end, revision, rows_read,
+		                            proposals, mode, trigger, started_at, finished_at)
+		VALUES (?, '1.0.0', 'OK', ?, ?, 1, 0, 0, 'ENABLED', 'SCHEDULED', ?, ?)
+		RETURNING id::text`,
+		parsed.ID, priorStart, priorStart.Add(15*time.Minute),
+		priorStart, priorStart.Add(time.Second)).Scan(&priorRunID).Error; err != nil {
+		t.Fatalf("insert prior run: %v", err)
+	}
+	if err := fixture.db.Exec(
+		"INSERT INTO detection_runtime (detection_id, status) VALUES (?, 'DISABLED')", parsed.ID,
+	).Error; err != nil {
+		t.Fatalf("disable detection: %v", err)
+	}
+
+	finished := make(chan error, 1)
+	go func() {
+		_, runErr := dependencies.Detections.RunWindow(context.Background(), registration,
+			windowEnd, detection.RunOptions{})
+		finished <- runErr
+	}()
+	select {
+	case <-logic.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the blocking detection did not start")
+	}
+
+	read := func(t *testing.T) map[string]any {
+		t.Helper()
+		response := sendJSONWithHeaders(router, http.MethodGet,
+			"/api/v1/detections/"+parsed.ID, bearer(fixture.token(t, roleReader)), "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET running detection = %d: %s", response.Code, response.Body)
+		}
+		var item map[string]any
+		decodeJSON(t, response, &item)
+		return item
+	}
+	during := read(t)
+	if during["running"] != true {
+		t.Errorf("running during evaluation = %v, want true", during["running"])
+	}
+	if during["status"] != "DISABLED" {
+		t.Errorf("mode during evaluation = %v, want DISABLED distinct from running", during["status"])
+	}
+	duringLast, ok := during["lastRun"].(map[string]any)
+	if !ok || duringLast["id"] != priorRunID || duringLast["status"] != "OK" {
+		t.Errorf("lastRun during evaluation = %v, want the prior completed run %s", during["lastRun"], priorRunID)
+	}
+
+	close(logic.release)
+	if err := <-finished; err != nil {
+		t.Fatalf("RunWindow() error = %v", err)
+	}
+	after := read(t)
+	if after["running"] != false {
+		t.Errorf("running after evaluation = %v, want false", after["running"])
+	}
+	afterLast, ok := after["lastRun"].(map[string]any)
+	if !ok || afterLast["id"] == priorRunID || afterLast["status"] != "OK" {
+		t.Errorf("lastRun after evaluation = %v, want the newly completed run", after["lastRun"])
+	}
+	if afterLast["mode"] != "SHADOW" {
+		t.Errorf("completed run mode = %v, want SHADOW recorded for a disabled detection", afterLast["mode"])
+	}
 }
 
 func TestDetectionRuns(t *testing.T) {

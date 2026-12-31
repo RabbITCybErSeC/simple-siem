@@ -1,0 +1,8 @@
+id: e2e-auth
+fetcherType: elasticsearch
+version: 0.1.0
+description: Placeholder query for the e2e configuration.
+rawQuery:
+  query:
+    term:
+      event.category: authentication

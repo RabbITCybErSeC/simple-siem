@@ -33,6 +33,12 @@ function stubSignedIn(
       if (path === "/api/v1/auth/logout") {
         return logout();
       }
+      if (path === "/api/v1/detections") {
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (path !== "/api/v1/me") {
         throw new Error(`unexpected request ${path}`);
       }
@@ -271,6 +277,28 @@ describe("AppShell", () => {
     await waitFor(() => {
       expect(document.title).toBe("Cases · Simple SIEM");
     });
+  });
+});
+
+describe("Detections navigation", () => {
+  it("links to Detections in the sidebar and opens it from the palette", async () => {
+    const router = renderShell("/cases");
+    await screen.findByRole("heading", { name: "Cases" });
+    const link = screen.getByRole("link", { name: "Detections" });
+    expect(link).toHaveAttribute("href", "/detections");
+
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    const input = await screen.findByPlaceholderText("Type a command…");
+    fireEvent.change(input, { target: { value: "detections" } });
+    expect(await screen.findByText("Go to Detections")).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/detections");
+    });
+    expect(
+      await screen.findByRole("heading", { name: "Detections" }),
+    ).toBeInTheDocument();
   });
 });
 
