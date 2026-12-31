@@ -174,6 +174,7 @@ const (
 	detectionCapacityMessage = "too many detection runs in progress; try again later"
 	detectionEvaluateMessage = "detection evaluation failed"
 	detectionTimeoutMessage  = "evaluation timed out"
+	detectionBudgetMessage   = "detection budget exceeded"
 )
 
 type detectionHandler struct {
@@ -521,18 +522,19 @@ func (handler detectionHandler) run(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
-// sanitizeDetectionError keeps the documented budget, timeout, and shutdown
-// messages and hides everything a detection's own code produced: clients get no
-// raw evaluation errors or Go stack frames. The full text stays in the run row
-// and the logs.
+// sanitizeDetectionError maps persisted evaluation failures to fixed public
+// messages, keeping the known budget, timeout, and shutdown categories without
+// echoing detection diagnostics, stack frames, or extra context. The full text
+// stays in the run row and the logs.
 func sanitizeDetectionError(message string) string {
 	switch {
 	case strings.HasPrefix(message, "panic:"):
 		return detection.PanicMessage
 	case strings.HasPrefix(message, "evaluation timed out"):
 		return detectionTimeoutMessage
-	case strings.Contains(message, "budget exceeded"):
-		return message
+	case strings.Contains(message, "budget exceeded"),
+		strings.Contains(message, "exceeds budget"):
+		return detectionBudgetMessage
 	case message == detection.ErrServerShutdown.Error(),
 		message == detection.SkipReasonFailedAttempts,
 		message == detection.SkipReasonRetention,

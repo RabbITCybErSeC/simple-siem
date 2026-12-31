@@ -1136,6 +1136,129 @@ func TestFixtureTests(t *testing.T) {
 	})
 }
 
+func TestDetectionBudgetErrorsExposeOnlyCanonicalMessage(t *testing.T) {
+	const (
+		canonicalBudgetError    = "detection budget exceeded"
+		syntheticPrivateContext = "synthetic-private-context"
+	)
+	budgetErrors := []struct {
+		id      string
+		name    string
+		message string
+	}{
+		{id: "budget-row", name: "valid row budget limit",
+			message: "row budget exceeded: more than 1000 rows"},
+		{id: "budget-row-context", name: "row budget limit with extra context",
+			message: "row budget exceeded: more than 1000 rows; " + syntheticPrivateContext},
+		{id: "budget-proposal", name: "valid proposal budget limit",
+			message: "proposal count 11 exceeds budget 10"},
+		{id: "budget-evidence-context", name: "evidence budget limit with extra context",
+			message: "proposal 1: evidence count 11 exceeds budget 10: " + syntheticPrivateContext},
+		{id: "budget-phrase", name: "diagnostic containing budget phrase",
+			message: syntheticPrivateContext + " reported budget exceeded"},
+	}
+
+	t.Run("run history", func(t *testing.T) {
+		fixture := newRuntimeFixture(t, roleReader)
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+		ids := make(map[string]string, len(budgetErrors))
+		for index, test := range budgetErrors {
+			ids[test.id] = insertApiHistoryRun(t, fixture.db, runtimeDetectionID, "FAILED", "SHADOW",
+				base.Add(time.Duration(index)*time.Minute), 1, test.message)
+		}
+		response := sendJSONWithHeaders(fixture.router, http.MethodGet,
+			"/api/v1/detections/"+runtimeDetectionID+"/runs?pageSize=50",
+			bearer(fixture.token(t, roleReader)), "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET detection history = %d: %s", response.Code, response.Body)
+		}
+		var page struct {
+			Data []struct {
+				ID    string  `json:"id"`
+				Error *string `json:"error"`
+			} `json:"data"`
+		}
+		decodeJSON(t, response, &page)
+		errorsByID := make(map[string]*string, len(page.Data))
+		for _, item := range page.Data {
+			errorsByID[item.ID] = item.Error
+		}
+		for _, test := range budgetErrors {
+			errorValue, found := errorsByID[ids[test.id]]
+			if !found || errorValue == nil {
+				t.Errorf("%s history error = %v (row found %v), want %q",
+					test.name, errorValue, found, canonicalBudgetError)
+				continue
+			}
+			if *errorValue != canonicalBudgetError {
+				t.Errorf("%s history error = %q, want %q", test.name, *errorValue, canonicalBudgetError)
+			}
+		}
+		if strings.Contains(response.Body.String(), syntheticPrivateContext) {
+			t.Errorf("history body leaked synthetic private context: %s", response.Body)
+		}
+	})
+
+	t.Run("manual run", func(t *testing.T) {
+		fixture := newRuntimeFixture(t, roleSecurity)
+		windowEnd := time.Date(2026, 5, 11, 10, 15, 0, 0, time.UTC)
+		registerDetectionDataset(t, fixture, windowEnd)
+		for _, test := range budgetErrors {
+			manifest := testFixtureManifest(test.id, test.name)
+			parsed, err := config.ParseDetectionManifest(manifest)
+			if err != nil {
+				t.Fatalf("ParseDetectionManifest(%s): %v", test.id, err)
+			}
+			registration := detection.Registration{
+				Manifest: manifest,
+				Logic:    failingMessageDetection{message: test.message},
+			}
+			registry := detection.Registry{
+				Manifests:     map[string]config.DetectionManifest{parsed.ID: parsed},
+				Registrations: map[string]detection.Registration{parsed.ID: registration},
+				Inactive:      map[string]string{},
+			}
+			router := api.NewRouter(detectionDependencies(fixture, registry))
+			response := sendJSONWithHeaders(router, http.MethodPost,
+				"/api/v1/detections/"+parsed.ID+"/runs", bearer(fixture.token(t, roleSecurity)),
+				runBody(windowEnd.Add(-15*time.Minute), windowEnd))
+			if response.Code != http.StatusOK {
+				t.Fatalf("%s manual run = %d: %s", test.name, response.Code, response.Body)
+			}
+			var run detectionRunBody
+			decodeJSON(t, response, &run)
+			if run.Status != string(detection.RunStatusFailed) {
+				t.Errorf("%s manual run status = %q, want FAILED", test.name, run.Status)
+			}
+			if run.Error == nil {
+				t.Errorf("%s manual run error = nil, want %q", test.name, canonicalBudgetError)
+			} else if *run.Error != canonicalBudgetError {
+				t.Errorf("%s manual run error = %q, want %q", test.name, *run.Error, canonicalBudgetError)
+			}
+			if strings.Contains(response.Body.String(), syntheticPrivateContext) {
+				t.Errorf("%s manual response leaked synthetic private context: %s", test.name, response.Body)
+			}
+			var stored string
+			if err := fixture.db.Raw(
+				"SELECT coalesce(error, '') FROM detection_runs WHERE detection_id = ?",
+				parsed.ID).Scan(&stored).Error; err != nil {
+				t.Fatalf("read %s stored run error: %v", test.name, err)
+			}
+			if stored != test.message {
+				t.Errorf("%s stored run error = %q, want full diagnostic %q", test.name, stored, test.message)
+			}
+		}
+	})
+}
+
+type failingMessageDetection struct {
+	message string
+}
+
+func (logic failingMessageDetection) Evaluate(context.Context, detection.Window) ([]detection.Proposal, error) {
+	return nil, errors.New(logic.message)
+}
+
 type redactionFixtureDetection struct{}
 
 func (redactionFixtureDetection) Evaluate(_ context.Context, window detection.Window) ([]detection.Proposal, error) {
