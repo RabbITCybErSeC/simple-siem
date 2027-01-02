@@ -9,7 +9,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ApiError } from "../../../api/client";
-import { useCurrentUser } from "../../auth/session";
+import { hasPermission, useCurrentUser } from "../../auth/session";
 import { Badge } from "../../../components/ui/badge";
 import { Button } from "../../../components/ui/button";
 import { Input } from "../../../components/ui/input";
@@ -149,6 +149,8 @@ export function CaseDetail({
   }, [hiddenForAccessLoss, queryClient, caseNumber]);
   const detail = accessLost ? undefined : detailQuery.data;
   const { data: currentUser } = useCurrentUser();
+  const canWrite = hasPermission(currentUser, "case:write");
+  const canClose = hasPermission(currentUser, "case:close");
   const {
     mutate: assignCaseMutation,
     isPending: assignPending,
@@ -218,16 +220,17 @@ export function CaseDetail({
   };
 
   const closeDialogOpen =
-    closeOpen ||
-    (closeRequested && detail !== undefined && detail.status !== "CLOSED");
+    canClose &&
+    (closeOpen ||
+      (closeRequested && detail !== undefined && detail.status !== "CLOSED"));
 
-  // A requested close that the loaded case cannot satisfy (already closed)
-  // must not leak into the next case.
+  // A requested close that this account or case cannot satisfy must not leak
+  // into the next case.
   useEffect(() => {
-    if (closeRequested && detail?.status === "CLOSED") {
+    if (closeRequested && (!canClose || detail?.status === "CLOSED")) {
       onCloseRequestHandled?.();
     }
-  }, [closeRequested, detail, onCloseRequestHandled]);
+  }, [canClose, closeRequested, detail, onCloseRequestHandled]);
 
   const assign = useCallback(
     (assigneeId: string | null) => {
@@ -257,7 +260,7 @@ export function CaseDetail({
     assign(assignedToMe ? null : currentUser.id);
   }, [assign, assignedToMe, currentUser]);
 
-  const canStartWork = assignedToMe && detail?.status === "OPEN";
+  const canStartWork = canWrite && assignedToMe && detail?.status === "OPEN";
 
   // The palette runs the same actions as the pane, so the detail stays the
   // single owner of assign, close, copy link, and the layout toggle. Row and
@@ -271,15 +274,21 @@ export function CaseDetail({
         onLayoutChange(layout === "full" ? "split" : "full"),
     };
     if (detail !== undefined && detail.status !== "CLOSED") {
-      commands.assignLabel = assignedToMe ? "Unassign" : "Assign to me";
-      commands.assign = assignCase;
-      commands.close = () => setCloseOpen(true);
+      if (canWrite) {
+        commands.assignLabel = assignedToMe ? "Unassign" : "Assign to me";
+        commands.assign = assignCase;
+      }
+      if (canClose) {
+        commands.close = () => setCloseOpen(true);
+      }
     }
     setCaseCommands(commands);
     return () => setCaseCommands(undefined);
   }, [
     assignCase,
     assignedToMe,
+    canClose,
+    canWrite,
     caseNumber,
     copyLink,
     detail,
@@ -377,7 +386,7 @@ export function CaseDetail({
                 {detail.assignee?.displayName ?? "Unassigned"}
               </span>
             </div>
-            {detail.status === "CLOSED" ? null : (
+            {detail.status === "CLOSED" || (!canWrite && !canClose) ? null : (
               <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
                 {currentUser !== undefined && canStartWork ? (
                   <Button
@@ -388,21 +397,25 @@ export function CaseDetail({
                     Start work
                   </Button>
                 ) : null}
-                <Button
-                  type="button"
-                  variant={canStartWork ? "outline" : undefined}
-                  disabled={assignPending || currentUser === undefined}
-                  onClick={assignCase}
-                >
-                  {assignedToMe ? "Unassign" : "Assign to me"}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => setCloseOpen(true)}
-                >
-                  Close case
-                </Button>
+                {canWrite ? (
+                  <Button
+                    type="button"
+                    variant={canStartWork ? "outline" : undefined}
+                    disabled={assignPending || currentUser === undefined}
+                    onClick={assignCase}
+                  >
+                    {assignedToMe ? "Unassign" : "Assign to me"}
+                  </Button>
+                ) : null}
+                {canClose ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setCloseOpen(true)}
+                  >
+                    Close case
+                  </Button>
+                ) : null}
               </div>
             )}
           </div>

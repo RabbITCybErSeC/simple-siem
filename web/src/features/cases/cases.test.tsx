@@ -49,6 +49,7 @@ const USER = {
   email: "analyst@example.test",
   displayName: "Alice Analyst",
   roles: ["ANALYST"],
+  permissions: ["alert:read", "case:close", "case:read", "case:write"],
 };
 
 const COUNTS: CaseCounts = {
@@ -245,6 +246,7 @@ function listResponse(
 
 function stubApi(
   responders: {
+    me?: () => Response;
     list?: Responder;
     counts?: Responder;
     histogram?: Responder;
@@ -263,7 +265,7 @@ function stubApi(
     vi.fn<FetchFunction>(async (input, init) => {
       const url = new URL(input.toString(), "http://localhost");
       if (url.pathname === "/api/v1/me") {
-        return jsonResponse(USER);
+        return (responders.me ?? (() => jsonResponse(USER)))();
       }
       requests.push(`${url.pathname}${url.search}`);
       recorded.push({
@@ -2780,6 +2782,30 @@ describe("case selection", () => {
 
     expect(rowCheckbox(table, 312)).toHaveAttribute("aria-checked", "false");
     expect(selectionToolbar()).not.toBeInTheDocument();
+  });
+
+  it("hides selection and row actions for a read-only account", async () => {
+    const { router } = renderCases("/cases?scope=all", {
+      me: () =>
+        jsonResponse({
+          ...USER,
+          permissions: ["alert:read", "case:read"],
+        }),
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, All",
+    });
+    await within(table).findByText("Brute force → success");
+    expect(within(table).queryByRole("checkbox")).not.toBeInTheDocument();
+    const row = caseRow(table, 312);
+    row.focus();
+    fireEvent.keyDown(row, { key: "x" });
+    fireEvent.keyDown(row, { key: "a" });
+    fireEvent.keyDown(row, { key: "e" });
+
+    expect(selectionToolbar()).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/cases");
   });
 
   it("selects the page from the header and shows the mixed state", async () => {

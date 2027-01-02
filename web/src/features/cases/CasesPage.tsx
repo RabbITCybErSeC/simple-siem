@@ -22,7 +22,7 @@ import {
 import { NotFoundPage } from "../shell/AppShell";
 import { hasOpenOverlay, isTextEntryTarget } from "../shell/shortcuts";
 import { useTimeZone } from "../shell/timeZone";
-import { useCurrentUser } from "../auth/session";
+import { hasPermission, useCurrentUser } from "../auth/session";
 import { CaseTable } from "./CaseTable";
 import {
   CaseActionAlert,
@@ -170,6 +170,8 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const navigate = useNavigate();
   const timeZone = useTimeZone();
   const { data: currentUser } = useCurrentUser();
+  const canWrite = hasPermission(currentUser, "case:write");
+  const canClose = hasPermission(currentUser, "case:close");
   const assignRowMutation = useAssignCase();
   const filterKey = queueFilterKey(state);
   const caseAccess = useCaseAccessState();
@@ -534,7 +536,9 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const isSlowChecking = slowCheckView === filterKey;
   const listedIds = new Set(cases.map((item) => item.id));
   const selectedIds = new Set(
-    [...selection.ids].filter((id) => listedIds.has(id)),
+    canClose
+      ? [...selection.ids].filter((id) => listedIds.has(id))
+      : [],
   );
   const selectedCases = cases.filter((item) => selectedIds.has(item.id));
   const bulkCloseOpen = selection.bulkCloseOpen;
@@ -1040,11 +1044,12 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
                         : undefined
                     }
                     loadingMore={listQuery.isFetchingNextPage}
+                    selectable={canClose}
                     onSelectCase={selectCase}
                     onSelectAll={selectPage}
                     onOpen={openCase}
-                    onAssign={assignRow}
-                    onClose={requestClose}
+                    onAssign={canWrite ? assignRow : undefined}
+                    onClose={canClose ? requestClose : undefined}
                   />
                 </div>
 
@@ -1076,7 +1081,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
       <BulkCloseDialog
         key={bulkCloseKey}
         cases={selectedCases}
-        open={bulkCloseOpen}
+        open={canClose && bulkCloseOpen}
         onOpenChange={setBulkCloseOpen}
         onClosed={(closedIds) => {
           changeSelection((ids) =>

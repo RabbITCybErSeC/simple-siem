@@ -39,6 +39,7 @@ const USER = {
   email: "analyst@example.test",
   displayName: "Alice Analyst",
   roles: ["ANALYST"],
+  permissions: ["alert:read", "case:close", "case:read", "case:write"],
 };
 
 const ALICE = { id: "user_1", displayName: "Alice Analyst" };

@@ -51,6 +51,7 @@ export interface CaseTableProps {
   loading: boolean;
   error: Error | null;
   selectedIds: ReadonlySet<string>;
+  selectable: boolean;
   onRetry: () => void;
   onScopeChange: (scope: CaseScope) => void;
   onLoadMore?: () => void;
@@ -64,6 +65,11 @@ export interface CaseTableProps {
 
 interface StateRowProps {
   children: ReactNode;
+  colSpan: number;
+}
+
+interface SkeletonRowsProps {
+  selectable: boolean;
 }
 
 interface CaseRowProps {
@@ -74,6 +80,7 @@ interface CaseRowProps {
   active: boolean;
   isOpen: boolean;
   selected: boolean;
+  selectable: boolean;
   onFocus: () => void;
   onSelect: (item: CaseSummary, selected: boolean) => void;
   onOpen: ((item: CaseSummary) => void) | undefined;
@@ -139,6 +146,7 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
       loading,
       error,
       selectedIds,
+      selectable,
       onRetry,
       onScopeChange,
       onLoadMore,
@@ -238,7 +246,7 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
           onAssign?.(target);
           return;
         case "x":
-          if (target === undefined) {
+          if (target === undefined || !selectable) {
             return;
           }
           event.preventDefault();
@@ -274,23 +282,25 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
           </TableCaption>
           <TableHeader className="bg-muted/50 text-xs font-medium">
             <TableRow className="h-9">
-              <TableHead className="w-10">
-                <Checkbox
-                  aria-label="Select all on this page"
-                  disabled={error !== null}
-                  checked={
-                    allSelected
-                      ? true
-                      : selectedCount > 0
-                        ? "indeterminate"
-                        : false
-                  }
-                  className="data-indeterminate:border-primary data-indeterminate:bg-primary data-indeterminate:text-primary-foreground data-indeterminate:[&_svg]:hidden data-indeterminate:before:h-0.5 data-indeterminate:before:w-2 data-indeterminate:before:rounded-full data-indeterminate:before:bg-current"
-                  onCheckedChange={(checked) =>
-                    onSelectAll(checked === true)
-                  }
-                />
-              </TableHead>
+              {selectable ? (
+                <TableHead className="w-10">
+                  <Checkbox
+                    aria-label="Select all on this page"
+                    disabled={error !== null}
+                    checked={
+                      allSelected
+                        ? true
+                        : selectedCount > 0
+                          ? "indeterminate"
+                          : false
+                    }
+                    className="data-indeterminate:border-primary data-indeterminate:bg-primary data-indeterminate:text-primary-foreground data-indeterminate:[&_svg]:hidden data-indeterminate:before:h-0.5 data-indeterminate:before:w-2 data-indeterminate:before:rounded-full data-indeterminate:before:bg-current"
+                    onCheckedChange={(checked) =>
+                      onSelectAll(checked === true)
+                    }
+                  />
+                </TableHead>
+              ) : null}
               <TableHead className="w-px text-muted-foreground">
                 Number
               </TableHead>
@@ -313,9 +323,9 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
           </TableHeader>
           <TableBody onKeyDown={handleRowKeyDown}>
             {loading ? (
-              <SkeletonRows />
+              <SkeletonRows selectable={selectable} />
             ) : error !== null ? (
-              <StateRow>
+              <StateRow colSpan={selectable ? 7 : 6}>
                 <EmptyState
                   tone="error"
                   icon={TriangleAlertIcon}
@@ -324,7 +334,7 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
                 />
               </StateRow>
             ) : cases.length === 0 ? (
-              <StateRow>
+              <StateRow colSpan={selectable ? 7 : 6}>
                 <EmptyState
                   icon={InboxIcon}
                   title={emptyMessage(tab, scope)}
@@ -357,6 +367,7 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
                   active={index === currentIndex}
                   isOpen={item.caseNumber === openCaseNumber}
                   selected={selectedIds.has(item.id)}
+                  selectable={selectable}
                   onFocus={() => setActiveId(item.id)}
                   onSelect={onSelectCase}
                   onOpen={onOpen}
@@ -382,10 +393,10 @@ export const CaseTable = forwardRef<CaseTableHandle, CaseTableProps>(
   },
 );
 
-function StateRow({ children }: StateRowProps) {
+function StateRow({ children, colSpan }: StateRowProps) {
   return (
     <TableRow>
-      <TableCell colSpan={7} className="p-0 whitespace-normal">
+      <TableCell colSpan={colSpan} className="p-0 whitespace-normal">
         {children}
       </TableCell>
     </TableRow>
@@ -400,6 +411,7 @@ function CaseRow({
   active,
   isOpen,
   selected,
+  selectable,
   onFocus,
   onSelect,
   onOpen,
@@ -436,13 +448,15 @@ function CaseRow({
         onOpen !== undefined && "cursor-pointer",
       )}
     >
-      <TableCell data-select-cell className="w-10">
-        <Checkbox
-          aria-label={`Select case #${item.caseNumber}`}
-          checked={selected}
-          onCheckedChange={(checked) => onSelect(item, checked === true)}
-        />
-      </TableCell>
+      {selectable ? (
+        <TableCell data-select-cell className="w-10">
+          <Checkbox
+            aria-label={`Select case #${item.caseNumber}`}
+            checked={selected}
+            onCheckedChange={(checked) => onSelect(item, checked === true)}
+          />
+        </TableCell>
+      ) : null}
       <TableCell className="w-px font-mono text-[13px]">
         #{item.caseNumber}
       </TableCell>
@@ -509,14 +523,16 @@ export function TimeCell({ value, timeZone, now }: TimeCellProps) {
   );
 }
 
-function SkeletonRows() {
+function SkeletonRows({ selectable }: SkeletonRowsProps) {
   return (
     <>
       {Array.from({ length: SKELETON_ROWS }, (_, index) => (
         <TableRow key={index} className="h-9">
-          <TableCell className="w-10">
-            <div className="skeleton size-4" />
-          </TableCell>
+          {selectable ? (
+            <TableCell className="w-10">
+              <div className="skeleton size-4" />
+            </TableCell>
+          ) : null}
           <TableCell className="w-px">
             <div className="skeleton h-4 w-9" />
           </TableCell>

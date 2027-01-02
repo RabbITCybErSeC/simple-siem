@@ -36,6 +36,7 @@ interface RequestLog {
 }
 
 interface Responders {
+  me?: () => Response | Promise<Response>;
   detail?: () => Response | Promise<Response>;
   alerts?: (search: URLSearchParams) => Response | Promise<Response>;
   timeline?: (search: URLSearchParams) => Response | Promise<Response>;
@@ -56,6 +57,7 @@ const USER = {
   email: "analyst@example.test",
   displayName: "Alice Analyst",
   roles: ["ANALYST"],
+  permissions: ["alert:read", "case:close", "case:read", "case:write"],
 };
 
 const SUMMARY: CaseSummary = {
@@ -295,7 +297,7 @@ function stubApi(responders: Responders = {}): RenderDetailResult["api"] {
     vi.fn<FetchFunction>(async (input, init) => {
       const url = new URL(input.toString(), "http://localhost");
       if (url.pathname === "/api/v1/me") {
-        return jsonResponse(USER);
+        return (responders.me ?? (() => jsonResponse(USER)))();
       }
 
       const method = init?.method ?? "GET";
@@ -1437,6 +1439,40 @@ describe("review fixes: row assign and palette commands", () => {
     expect(screen.getByText("Toggle full page")).toBeInTheDocument();
     expect(screen.queryByText("Assign to me")).not.toBeInTheDocument();
     expect(screen.queryByText("Close case…")).not.toBeInTheDocument();
+    expect(input).toBeInTheDocument();
+  });
+});
+
+describe("read-only account actions", () => {
+  it("hides write actions and palette commands without write or close permissions", async () => {
+    renderDetail("/cases/312?scope=all", {
+      me: () =>
+        jsonResponse({
+          ...USER,
+          permissions: ["alert:read", "case:read"],
+        }),
+    });
+    const heading = await screen.findByRole("heading", {
+      name: "#312 Brute force → success",
+      level: 2,
+    });
+    const header = heading.closest("[data-case-header]");
+    if (!(header instanceof HTMLElement)) {
+      throw new Error("the heading is not inside the case header");
+    }
+    expect(
+      within(header).queryByRole("button", { name: "Close case" }),
+    ).toBeNull();
+    expect(
+      within(header).queryByRole("button", {
+        name: /Assign|Unassign|Start work/,
+      }),
+    ).toBeNull();
+
+    const input = await openPalette();
+    expect(screen.queryByText("Assign to me")).not.toBeInTheDocument();
+    expect(screen.queryByText("Close case…")).not.toBeInTheDocument();
+    expect(screen.getByText("Close case detail")).toBeInTheDocument();
     expect(input).toBeInTheDocument();
   });
 });
