@@ -191,7 +191,10 @@ export interface ScopeFixtureCase {
 }
 
 export interface ScopeFixture {
-  cases: Record<"identity" | "hr" | "mixed" | "unclassified", ScopeFixtureCase>;
+  cases: Record<
+    "identity" | "hr" | "mixed" | "unclassified" | "historical",
+    ScopeFixtureCase
+  >;
   users: Record<"identity" | "analyst" | "both" | "auditor", string>;
 }
 

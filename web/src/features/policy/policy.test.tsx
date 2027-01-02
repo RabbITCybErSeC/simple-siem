@@ -15,6 +15,7 @@ import type { MeResponse } from "../../api/types";
 import type { RoleDefinition } from "../admin/types";
 import { createQueryClient, loginPath } from "../auth/session";
 import type {
+  HistoricalMappingApplyResult,
   HistoricalMappingPreview,
   PolicyDocument,
   PolicyPreview,
@@ -328,15 +329,55 @@ function stubPolicyApi(options: StubOptions = {}) {
         }[];
       };
       const result: HistoricalMappingPreview = {
+        state: state.snapshot.state,
         revision: state.snapshot.revision,
+        fingerprint: `mapping-fingerprint-${state.snapshot.revision}`,
         rules: request.rules.map((rule) => ({
           ...rule,
           unresolvedAlerts: 1,
           unresolvedCases: 1,
+          excludedAlerts: 2,
         })),
         uncoveredAlerts: 0,
         resolvableCases: 1,
         remainingUnresolvedCases: 0,
+      };
+      return jsonResponse(result);
+    }
+    if (
+      url.pathname === "/api/v1/access-policy/historical-mappings/apply" &&
+      method === "POST"
+    ) {
+      const request = body as {
+        expectedRevision: number;
+        previewFingerprint: string;
+        rules: { detectionId: string; detectionVersion: string; accessTags: string[] }[];
+        confirmClassification: boolean;
+      };
+      const next: PolicySnapshot = {
+        ...state.snapshot,
+        activationPreview: {
+          ...state.snapshot.activationPreview,
+          fingerprint: "post-mapping-review-fingerprint-456",
+          unresolvedAlerts: Math.max(
+            0,
+            state.snapshot.activationPreview.unresolvedAlerts - 1,
+          ),
+          unresolvedCases: Math.max(
+            0,
+            state.snapshot.activationPreview.unresolvedCases - 1,
+          ),
+        },
+      };
+      state.snapshot = next;
+      const result: HistoricalMappingApplyResult = {
+        replayed: false,
+        classifiedAlerts: 1,
+        rules: request.rules.map((rule) => ({
+          ...rule,
+          classifiedAlerts: 1,
+        })),
+        snapshot: next,
       };
       return jsonResponse(result);
     }
@@ -1192,6 +1233,446 @@ describe("scoped enforcement activation", () => {
     fireEvent.click(loss);
     fireEvent.click(writers);
     expect(review).toBeEnabled();
+  });
+
+  it("previews, explicitly confirms and applies a reviewed mapping with refreshed activation preview", async () => {
+    const api = stubPolicyApi();
+    renderPolicy("/admin/policy");
+    await screen.findByRole("heading", {
+      name: "Scoped enforcement activation",
+    });
+    const loss = await screen.findByRole("checkbox", {
+      name: /I acknowledge that the accounts shown above/,
+    });
+    const writers = screen.getByRole("checkbox", {
+      name: /I confirm every running writer/,
+    });
+    fireEvent.click(loss);
+    fireEvent.click(writers);
+    expect(loss).toBeChecked();
+    expect(writers).toBeChecked();
+
+    fireEvent.change(screen.getByLabelText("Detection ID"), {
+      target: { value: "brute-force-then-success" },
+    });
+    fireEvent.change(screen.getByLabelText("Detection version"), {
+      target: { value: "1.0.0" },
+    });
+    fireEvent.change(screen.getByLabelText("Access tags"), {
+      target: { value: "identity, hr" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Preview mapping" }));
+    expect(await screen.findByText("mapping-fingerprint-2")).toBeVisible();
+    expect(screen.getByText(/Policy state PREVIEW/)).toBeVisible();
+    expect(
+      screen.getByText(/1 alerts · 1 cases · 2 excluded/),
+    ).toBeVisible();
+    expect(screen.getByText(/0 uncovered alerts/)).toBeVisible();
+    expect(
+      api.requests.find(
+        (request) =>
+          request.path ===
+          "/api/v1/access-policy/historical-mappings/preview",
+      )?.body,
+    ).toEqual({
+      rules: [
+        {
+          detectionId: "brute-force-then-success",
+          detectionVersion: "1.0.0",
+          accessTags: ["identity", "hr"],
+        },
+      ],
+    });
+    expect(
+      api.requests.some(
+        (request) =>
+          request.path ===
+          "/api/v1/access-policy/historical-mappings/apply",
+      ),
+    ).toBe(false);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Review historical classification" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Confirm historical classification",
+    });
+    expect(within(dialog).getByText("mapping-fingerprint-2")).toBeVisible();
+    expect(
+      within(dialog).getByText(/brute-force-then-success@1\.0\.0/),
+    ).toBeVisible();
+    const confirm = within(dialog).getByRole("button", {
+      name: "Classify historical alerts",
+    });
+    expect(confirm).toBeDisabled();
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", {
+        name: /I confirm these exact reviewed mappings/,
+      }),
+    );
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Confirm historical classification",
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await screen.findByText(
+        "Classified 1 historical alert. Activation preview refreshed; review activation again.",
+      ),
+    ).toBeVisible();
+    expect(
+      api.requests.find(
+        (request) =>
+          request.path ===
+          "/api/v1/access-policy/historical-mappings/apply",
+      )?.body,
+    ).toEqual({
+      expectedRevision: 2,
+      previewFingerprint: "mapping-fingerprint-2",
+      rules: [
+        {
+          detectionId: "brute-force-then-success",
+          detectionVersion: "1.0.0",
+          accessTags: ["identity", "hr"],
+        },
+      ],
+      confirmClassification: true,
+    });
+    expect(await screen.findByText(/post-mapping/)).toBeVisible();
+    expect(loss).not.toBeChecked();
+    expect(writers).not.toBeChecked();
+    expect(
+      screen.getByRole("button", { name: "Review activation" }),
+    ).toBeDisabled();
+    expect(
+      api.requests.some(
+        (request) => request.path === "/api/v1/access-policy/activate",
+      ),
+    ).toBe(false);
+  });
+
+  it("preserves confirmation and retries the exact classification after an audit failure", async () => {
+    const api = stubPolicyApi();
+    renderPolicy("/admin/policy");
+    await screen.findByRole("heading", {
+      name: "Scoped enforcement activation",
+    });
+    fireEvent.change(screen.getByLabelText("Detection ID"), {
+      target: { value: "brute-force-then-success" },
+    });
+    fireEvent.change(screen.getByLabelText("Detection version"), {
+      target: { value: "1.0.0" },
+    });
+    fireEvent.change(screen.getByLabelText("Access tags"), {
+      target: { value: "identity" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Preview mapping" }));
+    await screen.findByText("mapping-fingerprint-2");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Review historical classification" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Confirm historical classification",
+    });
+    const confirmation = within(dialog).getByRole("checkbox", {
+      name: /I confirm these exact reviewed mappings/,
+    });
+    fireEvent.click(confirmation);
+    let attempts = 0;
+    api.setOverride((request) => {
+      if (
+        request.method === "POST" &&
+        request.path ===
+          "/api/v1/access-policy/historical-mappings/apply"
+      ) {
+        attempts += 1;
+        if (attempts === 1) {
+          return errorResponse(
+            503,
+            "AUDIT_UNAVAILABLE",
+            "policy audit is unavailable",
+          );
+        }
+      }
+      return undefined;
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: "Classify historical alerts",
+      }),
+    );
+    expect(
+      await within(dialog).findByText(
+        "Policy audit is unavailable. No changes were saved. Try again.",
+      ),
+    ).toBeVisible();
+    expect(dialog).toBeVisible();
+    expect(confirmation).toBeChecked();
+    const retry = within(dialog).getByRole("button", {
+      name: "Try classification again",
+    });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Confirm historical classification",
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await screen.findByText(
+        "Classified 1 historical alert. Activation preview refreshed; review activation again.",
+      ),
+    ).toBeVisible();
+    const attemptsSent = api.requests.filter(
+      (request) =>
+        request.path ===
+        "/api/v1/access-policy/historical-mappings/apply",
+    );
+    expect(attemptsSent).toHaveLength(2);
+    expect(attemptsSent[1]?.body).toEqual(attemptsSent[0]?.body);
+  });
+
+  it("reports replay, handles stale previews, and clears protected content on denial", async () => {
+    const api = stubPolicyApi();
+    renderPolicy("/admin/policy");
+    await screen.findByRole("heading", {
+      name: "Scoped enforcement activation",
+    });
+    const previewMapping = async () => {
+      fireEvent.change(screen.getByLabelText("Detection ID"), {
+        target: { value: "brute-force-then-success" },
+      });
+      fireEvent.change(screen.getByLabelText("Detection version"), {
+        target: { value: "1.0.0" },
+      });
+      fireEvent.change(screen.getByLabelText("Access tags"), {
+        target: { value: "identity" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Preview mapping" }));
+      await screen.findByText("mapping-fingerprint-2");
+    };
+    await previewMapping();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Review historical classification" }),
+    );
+    let dialog = await screen.findByRole("dialog", {
+      name: "Confirm historical classification",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", {
+        name: /I confirm these exact reviewed mappings/,
+      }),
+    );
+    api.setOverride((request) => {
+      if (request.path === "/api/v1/access-policy/historical-mappings/apply") {
+        const result: HistoricalMappingApplyResult = {
+          replayed: true,
+          classifiedAlerts: 1,
+          rules: [
+            {
+              detectionId: "brute-force-then-success",
+              detectionVersion: "1.0.0",
+              accessTags: ["identity"],
+              classifiedAlerts: 1,
+            },
+          ],
+          snapshot: api.state.snapshot,
+        };
+        return jsonResponse(result);
+      }
+      return undefined;
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: "Classify historical alerts",
+      }),
+    );
+    expect(
+      await screen.findByText(
+        "These historical mappings were already applied. No changes were made.",
+      ),
+    ).toBeVisible();
+
+    await previewMapping();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Review historical classification" }),
+    );
+    dialog = await screen.findByRole("dialog", {
+      name: "Confirm historical classification",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", {
+        name: /I confirm these exact reviewed mappings/,
+      }),
+    );
+    api.setOverride((request) => {
+      if (request.path === "/api/v1/access-policy/historical-mappings/apply") {
+        return errorResponse(
+          409,
+          "VERSION_CONFLICT",
+          "the policy preview is out of date",
+        );
+      }
+      return undefined;
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: "Classify historical alerts",
+      }),
+    );
+    expect(
+      await within(dialog).findByText(
+        "The policy or historical records changed. Refresh the mapping preview before classifying.",
+      ),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", {
+        name: "Classify historical alerts",
+      }),
+    ).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Confirm historical classification",
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(/Mapping preview is stale\. Preview it again/),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Review historical classification" }),
+    ).toBeDisabled();
+
+    api.setOverride(undefined);
+    await previewMapping();
+    api.setOverride((request) => {
+      if (request.path === "/api/v1/access-policy/historical-mappings/apply") {
+        return errorResponse(403, "FORBIDDEN", "permission denied");
+      }
+      return undefined;
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Review historical classification" }),
+    );
+    dialog = await screen.findByRole("dialog", {
+      name: "Confirm historical classification",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", {
+        name: /I confirm these exact reviewed mappings/,
+      }),
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: "Classify historical alerts",
+      }),
+    );
+    expect(
+      await screen.findByRole("heading", {
+        name: "Administrator access is required.",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Scoped enforcement activation"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears mapping previews when rules change and blocks classification outside PREVIEW", async () => {
+    const api = stubPolicyApi();
+    renderPolicy("/admin/policy");
+    await screen.findByRole("heading", {
+      name: "Scoped enforcement activation",
+    });
+    fireEvent.change(screen.getByLabelText("Detection ID"), {
+      target: { value: "brute-force-then-success" },
+    });
+    fireEvent.change(screen.getByLabelText("Detection version"), {
+      target: { value: "1.0.0" },
+    });
+    fireEvent.change(screen.getByLabelText("Access tags"), {
+      target: { value: "identity" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Preview mapping" }));
+    await screen.findByText("mapping-fingerprint-2");
+    fireEvent.change(screen.getByLabelText("Access tags"), {
+      target: { value: "identity, hr" },
+    });
+    expect(screen.queryByText("mapping-fingerprint-2")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Review historical classification",
+      }),
+    ).not.toBeInTheDocument();
+
+    api.setOverride((request) => {
+      if (
+        request.method === "POST" &&
+        request.path ===
+          "/api/v1/access-policy/historical-mappings/preview"
+      ) {
+        return jsonResponse({
+          state: "ACTIVE",
+          revision: 2,
+          fingerprint: "mapping-fingerprint-active",
+          rules: [
+            {
+              detectionId: "brute-force-then-success",
+              detectionVersion: "1.0.0",
+              accessTags: ["hr", "identity"],
+              unresolvedAlerts: 1,
+              unresolvedCases: 1,
+              excludedAlerts: 0,
+            },
+          ],
+          uncoveredAlerts: 0,
+          resolvableCases: 1,
+          remainingUnresolvedCases: 0,
+        });
+      }
+      return undefined;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Preview mapping" }));
+    expect(
+      await screen.findByText("mapping-fingerprint-active"),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/Policy state ACTIVE/),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Review historical classification" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByText(
+        /Historical classification requires the policy to remain in PREVIEW/,
+      ),
+    ).toBeVisible();
+
+    api.setOverride(undefined);
+    api.state.snapshot = {
+      ...api.state.snapshot,
+      state: "ACTIVE",
+      activationFingerprint: "active-fingerprint",
+    };
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh activation review" }),
+    );
+    await screen.findByText(/Scoped enforcement is active/);
+    expect(
+      screen.queryByRole("button", { name: "Preview mapping" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Review historical classification",
+      }),
+    ).not.toBeInTheDocument();
   });
 
   it("returns focus to Review activation when Escape dismisses the dialog", async () => {

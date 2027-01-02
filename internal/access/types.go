@@ -62,6 +62,9 @@ var (
 	ErrPreviewStale             = errors.New("access preview is stale")
 	ErrConfirmationsRequired    = errors.New("activation confirmations are required")
 	ErrInvalidMapping           = errors.New("invalid historical mapping")
+	ErrMappingConfirmation      = errors.New("explicit classification confirmation is required")
+	ErrNoEligibleMapping        = errors.New("no eligible legacy alerts match the reviewed mapping")
+	ErrClassificationPreview    = errors.New("historical classification requires PREVIEW policy state")
 	ErrForbidden                = errors.New("administrator role required")
 	ErrRecoveryNotFound         = errors.New("recovery resource not found")
 	ErrInvalidRecoveryReason    = errors.New("reason must be 1 to 500 characters without control characters")
@@ -230,23 +233,52 @@ type HistoricalMappingRule struct {
 	AccessTags       []string
 }
 
-// HistoricalMappingEntry reports the unresolved records a rule matches.
+// HistoricalMappingEntry reports the eligible legacy records a rule would
+// classify and the same-key unresolved records it deliberately excludes.
 type HistoricalMappingEntry struct {
 	DetectionID      string
 	DetectionVersion string
 	AccessTags       []string
 	UnresolvedAlerts int64
 	UnresolvedCases  int64
+	ExcludedAlerts   int64
 }
 
 // HistoricalMappingPreview is a read-only report of what explicit rules would
 // cover. It writes no snapshots and changes no policy state.
 type HistoricalMappingPreview struct {
+	State                    string
 	Revision                 int64
+	Fingerprint              string
 	Rules                    []HistoricalMappingEntry
 	UncoveredAlerts          int64
 	ResolvableCases          int64
 	RemainingUnresolvedCases int64
+}
+
+// HistoricalMappingApplyRequest binds one confirmed classification to an
+// exact reviewed preview and policy revision.
+type HistoricalMappingApplyRequest struct {
+	ExpectedRevision      int64
+	PreviewFingerprint    string
+	Rules                 []HistoricalMappingRule
+	ConfirmClassification bool
+}
+
+// HistoricalMappingAppliedRule reports the eligible alerts one rule classified.
+type HistoricalMappingAppliedRule struct {
+	DetectionID      string
+	DetectionVersion string
+	AccessTags       []string
+	ClassifiedAlerts int64
+}
+
+// HistoricalMappingApplication is the result of one atomic classification.
+// Replayed reports an exact idempotent repeat that changed nothing.
+type HistoricalMappingApplication struct {
+	Replayed         bool
+	ClassifiedAlerts int64
+	Rules            []HistoricalMappingAppliedRule
 }
 
 // ActivationRequest binds an activation to a reviewed policy revision and

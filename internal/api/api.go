@@ -95,6 +95,7 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	accessPolicy.POST("/apply", policyRoutes.apply)
 	accessPolicy.POST("/activate", policyRoutes.activate)
 	accessPolicy.POST("/historical-mappings/preview", policyRoutes.historicalMappingPreview)
+	accessPolicy.POST("/historical-mappings/apply", policyRoutes.historicalMappingApply)
 
 	caseGroup := authenticated.Group("/cases")
 	caseReads := caseGroup.Group("", requirePermission(dependencies.Auth, dependencies.Logger, "case:read"))

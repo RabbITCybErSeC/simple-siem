@@ -2,6 +2,8 @@ import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
 import type {
+  HistoricalMappingPreview,
+  HistoricalMappingRule,
   PolicyDocument,
   PolicyPreview,
   PolicySnapshot,
@@ -9,7 +11,11 @@ import type {
 import { expectAccessible } from "./support/accessibility.ts";
 import { ContractGuard } from "./support/api.ts";
 import { API_PREFIX } from "./support/routes.ts";
-import { setupScopeFixture, type ScopeFixture } from "./support/seed.ts";
+import {
+  SCOPE_FIXTURE_PASSWORD,
+  setupScopeFixture,
+  type ScopeFixture,
+} from "./support/seed.ts";
 import {
   APP_ORIGIN,
   BROWSER_HEADERS,
@@ -89,6 +95,21 @@ async function applyPolicy(
   );
   expect(response.status(), "apply access policy").toBe(200);
   return (await response.json()) as PolicySnapshot;
+}
+
+async function previewHistoricalMapping(
+  request: APIRequestContext,
+  rules: HistoricalMappingRule[],
+): Promise<HistoricalMappingPreview> {
+  const response = await request.post(
+    `${APP_ORIGIN}${API_PREFIX}/access-policy/historical-mappings/preview`,
+    {
+      headers: BROWSER_HEADERS,
+      data: { rules },
+    },
+  );
+  expect(response.status(), "preview historical mapping").toBe(200);
+  return (await response.json()) as HistoricalMappingPreview;
 }
 
 async function expectRolePanesSideBySide(
@@ -469,6 +490,348 @@ test("keeps the roles panes side by side on desktop and recovers from an unknown
   await settleTheme(page, "light");
 });
 
+test("applies an explicitly reviewed historical mapping in PREVIEW with stale, failure, replay and denial checks", async ({
+  page,
+  browser,
+}) => {
+  mkdirSync(VISUALS_DIR, { recursive: true });
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await signIn(page, "admin");
+  const rules: HistoricalMappingRule[] = [
+    {
+      detectionId: "historical-mapping",
+      detectionVersion: "1.0.0",
+      accessTags: ["general"],
+    },
+  ];
+  const initial = await getPolicySnapshot(page.request);
+  expect(initial.state).toBe("PREVIEW");
+  const apiPreview = await previewHistoricalMapping(page.request, rules);
+  expect(apiPreview.state).toBe("PREVIEW");
+  expect(apiPreview.revision).toBe(initial.revision);
+  expect(apiPreview.fingerprint).not.toBe("");
+  expect(apiPreview.rules[0]?.unresolvedAlerts).toBe(1);
+  expect(apiPreview.rules[0]?.unresolvedCases).toBe(1);
+  expect(apiPreview.rules[0]?.excludedAlerts).toBe(1);
+  expect(apiPreview.uncoveredAlerts).toBeGreaterThan(0);
+  const uncoveredBefore = apiPreview.uncoveredAlerts;
+  expect(apiPreview.resolvableCases).toBe(1);
+
+  for (const viewport of [
+    { name: "390", size: VIEWPORTS.phone },
+    { name: "1440", size: VIEWPORTS.desktop },
+  ]) {
+    await page.setViewportSize(viewport.size);
+    for (const scheme of ["light", "dark"] as const) {
+      await page.goto("/admin/policy");
+      await expect(
+        page.getByRole("heading", { name: "Scoped enforcement activation" }),
+      ).toBeVisible();
+      await page.emulateMedia({ colorScheme: scheme });
+      await settleTheme(page, scheme);
+      await page.getByLabel("Detection ID").fill("historical-mapping");
+      await page.getByLabel("Detection version").fill("1.0.0");
+      await page.getByLabel("Access tags").fill("general");
+      await page.getByRole("button", { name: "Preview mapping" }).click();
+      await expect(page.getByText(apiPreview.fingerprint)).toBeVisible();
+      await expect(page.getByText(/Policy state PREVIEW/)).toBeVisible();
+      await expect(page.getByText(/1 eligible alerts/)).toContainText(
+        "1 excluded alerts",
+      );
+      await expectAccessible(page);
+      await expectNoSideScroll(
+        page,
+        `mapping preview ${viewport.name} ${scheme}`,
+      );
+      await page.screenshot({
+        path: resolve(
+          VISUALS_DIR,
+          `policy-mapping-preview-${viewport.name}-${scheme}.png`,
+        ),
+        fullPage: true,
+      });
+      await page
+        .getByRole("button", { name: "Review historical classification" })
+        .click();
+      const dialog = page.getByRole("dialog", {
+        name: "Confirm historical classification",
+      });
+      await expect(dialog).toBeVisible();
+      await expect(
+        dialog.getByRole("button", { name: "Classify historical alerts" }),
+      ).toBeDisabled();
+      await expectAccessible(page);
+      await dialog.screenshot({
+        path: resolve(
+          VISUALS_DIR,
+          `policy-mapping-dialog-${viewport.name}-${scheme}.png`,
+        ),
+      });
+      if (viewport.name === "390" && scheme === "light") {
+        await page.keyboard.press("Escape");
+        await expect(dialog).toBeHidden();
+        await expect(
+          page.getByRole("button", {
+            name: "Review historical classification",
+          }),
+        ).toBeFocused();
+      } else {
+        await dialog.getByRole("button", { name: "Cancel" }).click();
+        await expect(dialog).toBeHidden();
+      }
+    }
+  }
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await page.emulateMedia({ colorScheme: "light" });
+  await settleTheme(page, "light");
+
+  await page.goto("/admin/policy");
+  await expect(
+    page.getByRole("heading", { name: "Scoped enforcement activation" }),
+  ).toBeVisible();
+  await page.getByLabel("Detection ID").fill("historical-mapping");
+  await page.getByLabel("Detection version").fill("1.0.0");
+  await page.getByLabel("Access tags").fill("general");
+  await page.getByRole("button", { name: "Preview mapping" }).click();
+  await expect(page.getByText(apiPreview.fingerprint)).toBeVisible();
+  await expect(page.getByText(/Policy state PREVIEW/)).toBeVisible();
+  await expect(
+    page.locator("li", { hasText: "historical-mapping@1.0.0" }),
+  ).toContainText("1 excluded");
+
+  const stagedBeforeChange = await getPolicySnapshot(page.request);
+  await page
+    .getByRole("button", { name: "Review historical classification" })
+    .click();
+  let dialog = page.getByRole("dialog", {
+    name: "Confirm historical classification",
+  });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("checkbox", {
+    name: /I confirm these exact reviewed mappings/,
+  }).click();
+  const changedPolicy: PolicyDocument = {
+    version: 1,
+    roles: [
+      ...stagedBeforeChange.policy.roles,
+      { name: "HISTORY_PROBE", grants: [] },
+    ],
+  };
+  const bumped = await applyPolicy(
+    page.request,
+    stagedBeforeChange.revision,
+    changedPolicy,
+  );
+  expect(bumped.revision).toBe(stagedBeforeChange.revision + 1);
+  await dialog
+    .getByRole("button", { name: "Classify historical alerts" })
+    .click();
+  await expect(dialog.getByRole("alert")).toHaveText(
+    "The policy or historical records changed. Refresh the mapping preview before classifying.",
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Classify historical alerts" }),
+  ).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText(/Mapping preview is stale\./)).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Review historical classification" }),
+  ).toBeDisabled();
+
+  await page.getByRole("button", { name: "Refresh activation review" }).click();
+  await expect(
+    page.getByText(`Revision ${bumped.revision}`).first(),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Preview mapping" }).click();
+  const freshPreview = await previewHistoricalMapping(page.request, rules);
+  expect(freshPreview.revision).toBe(bumped.revision);
+  expect(freshPreview.fingerprint).not.toBe(apiPreview.fingerprint);
+  await expect(page.getByText(freshPreview.fingerprint)).toBeVisible();
+  const staged = await getPolicySnapshot(page.request);
+  expect(staged.revision).toBe(freshPreview.revision);
+
+  await page
+    .getByRole("button", { name: "Review historical classification" })
+    .click();
+  dialog = page.getByRole("dialog", {
+    name: "Confirm historical classification",
+  });
+  await expect(dialog).toBeVisible();
+  const confirmation = dialog.getByRole("checkbox", {
+    name: /I confirm these exact reviewed mappings/,
+  });
+  await confirmation.click();
+  await injectFault(
+    page,
+    "POST",
+    "/api/v1/access-policy/historical-mappings/apply",
+    {
+      status: 503,
+      body: {
+        error: {
+          code: "AUDIT_UNAVAILABLE",
+          message: "policy audit is unavailable",
+        },
+      },
+    },
+    { times: 1 },
+  );
+  await dialog
+    .getByRole("button", { name: "Classify historical alerts" })
+    .click();
+  await expect(dialog.getByRole("alert")).toHaveText(
+    "Policy audit is unavailable. No changes were saved. Try again.",
+  );
+  await expect(dialog).toBeVisible();
+  await expect(confirmation).toBeChecked();
+  const afterFailure = await getPolicySnapshot(page.request);
+  expect(afterFailure.activationPreview.fingerprint).toBe(
+    staged.activationPreview.fingerprint,
+  );
+  await page.screenshot({
+    path: resolve(VISUALS_DIR, "policy-mapping-failure-1440-light.png"),
+  });
+  const retry = dialog.getByRole("button", {
+    name: "Try classification again",
+  });
+  await expect(retry).toBeEnabled();
+  await retry.click();
+  await expect(dialog).toBeHidden();
+  await expect(
+    page.getByText(
+      "Classified 1 historical alert. Activation preview refreshed; review activation again.",
+    ),
+  ).toBeVisible();
+
+  const after = await getPolicySnapshot(page.request);
+  expect(after.state).toBe("PREVIEW");
+  expect(after.revision).toBe(freshPreview.revision);
+  expect(after.activationPreview.revision).toBe(freshPreview.revision);
+  expect(after.activationPreview.fingerprint).not.toBe(
+    staged.activationPreview.fingerprint,
+  );
+  expect(after.activationPreview.unresolvedAlerts).toBe(
+    staged.activationPreview.unresolvedAlerts - 1,
+  );
+  expect(after.activationPreview.unresolvedCases).toBe(
+    staged.activationPreview.unresolvedCases - 1,
+  );
+  await expect(
+    page.getByText(
+      `${after.activationPreview.fingerprint.slice(0, 12)}…`,
+    ),
+  ).toBeVisible();
+
+  const afterPreview = await previewHistoricalMapping(page.request, rules);
+  expect(afterPreview.rules[0]?.unresolvedAlerts).toBe(0);
+  expect(afterPreview.rules[0]?.excludedAlerts).toBe(1);
+  expect(afterPreview.uncoveredAlerts).toBe(uncoveredBefore);
+  expect(afterPreview.resolvableCases).toBe(0);
+  const historicalEntries = after.activationPreview.inventory.alerts.filter(
+    (entry) => entry.detectionId === "historical-mapping",
+  );
+  expect(historicalEntries).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        classification: "CLASSIFIED",
+        tags: ["general"],
+        count: 1,
+      }),
+      expect.objectContaining({
+        classification: "UNCLASSIFIED",
+        tags: [],
+        count: 1,
+      }),
+    ]),
+  );
+
+  const applyPayload = {
+    expectedRevision: freshPreview.revision,
+    previewFingerprint: freshPreview.fingerprint,
+    rules,
+    confirmClassification: true,
+  };
+  const replayResponse = await page.request.post(
+    `${APP_ORIGIN}${API_PREFIX}/access-policy/historical-mappings/apply`,
+    { headers: BROWSER_HEADERS, data: applyPayload },
+  );
+  expect(replayResponse.status(), "replayed mapping apply").toBe(200);
+  const replayBody = (await replayResponse.json()) as {
+    replayed: boolean;
+    classifiedAlerts: number;
+    snapshot: PolicySnapshot;
+  };
+  expect(replayBody.replayed).toBe(true);
+  expect(replayBody.classifiedAlerts).toBe(1);
+  expect(replayBody.snapshot.activationPreview.fingerprint).toBe(
+    after.activationPreview.fingerprint,
+  );
+  const auditResponse = await page.request.get(
+    `${APP_ORIGIN}${API_PREFIX}/audit-events?eventName=simple_siem.access.historical_mapping_classified&pageSize=100`,
+    { headers: BROWSER_HEADERS },
+  );
+  expect(auditResponse.status(), "read mapping audit events").toBe(200);
+  const auditBody = (await auditResponse.json()) as {
+    data: unknown[];
+    pagination: { totalItems: number };
+  };
+  expect(auditBody.pagination.totalItems).toBe(1);
+
+  const staleActivation = await page.request.post(
+    `${APP_ORIGIN}${API_PREFIX}/access-policy/activate`,
+    {
+      headers: BROWSER_HEADERS,
+      data: {
+        expectedRevision: staged.revision,
+        previewFingerprint: staged.activationPreview.fingerprint,
+        confirmAccessLoss: true,
+        confirmWritersUpgraded: true,
+      },
+    },
+  );
+  expect(staleActivation.status(), "stale activation preview").toBe(409);
+  const staleActivationBody = (await staleActivation.json()) as {
+    error: { code: string };
+  };
+  expect(staleActivationBody.error.code).toBe("VERSION_CONFLICT");
+  const stillPreview = await getPolicySnapshot(page.request);
+  expect(stillPreview.state).toBe("PREVIEW");
+
+  const userContext = await browser.newContext();
+  const userPage = await userContext.newPage();
+  try {
+    await signInFixture(
+      userPage,
+      "scope-identity@example.test",
+      SCOPE_FIXTURE_PASSWORD,
+    );
+    await userPage.goto("/admin/policy");
+    await expect(
+      userPage.getByRole("heading", {
+        name: "Administrator access is required.",
+      }),
+    ).toBeVisible();
+    await expect(
+      userPage.getByRole("button", { name: "Preview mapping" }),
+    ).toHaveCount(0);
+    const denied = await userPage.request.post(
+      `${APP_ORIGIN}${API_PREFIX}/access-policy/historical-mappings/apply`,
+      {
+        headers: BROWSER_HEADERS,
+        data: {
+          ...applyPayload,
+          expectedRevision: after.revision,
+          previewFingerprint: afterPreview.fingerprint,
+        },
+      },
+    );
+    expect(denied.status(), "non-admin mapping apply").toBe(403);
+  } finally {
+    await userContext.close();
+  }
+});
+
 test("reviews historical mappings and activates only after acknowledgements with failure retry", async ({
   page,
 }) => {
@@ -548,6 +911,38 @@ test("reviews historical mappings and activates only after acknowledgements with
   const activated = await getPolicySnapshot(page.request);
   expect(activated.state).toBe("ACTIVE");
   expect(activated.activatedAt).not.toBeNull();
+  const activeRules: HistoricalMappingRule[] = [
+    {
+      detectionId: "historical-mapping",
+      detectionVersion: "1.0.0",
+      accessTags: ["general"],
+    },
+  ];
+  const activePreview = await previewHistoricalMapping(
+    page.request,
+    activeRules,
+  );
+  expect(activePreview.state).toBe("ACTIVE");
+  const deniedActive = await page.request.post(
+    `${APP_ORIGIN}${API_PREFIX}/access-policy/historical-mappings/apply`,
+    {
+      headers: BROWSER_HEADERS,
+      data: {
+        expectedRevision: activePreview.revision,
+        previewFingerprint: activePreview.fingerprint,
+        rules: activeRules,
+        confirmClassification: true,
+      },
+    },
+  );
+  expect(deniedActive.status(), "ACTIVE mapping apply").toBe(409);
+  const deniedActiveBody = (await deniedActive.json()) as {
+    error: { code: string; message: string };
+  };
+  expect(deniedActiveBody.error.code).toBe("STATE_CONFLICT");
+  expect(deniedActiveBody.error.message).toContain("PREVIEW");
+  const stillActive = await getPolicySnapshot(page.request);
+  expect(stillActive.state).toBe("ACTIVE");
 });
 
 test("revoking a grant in the active policy removes access from an existing session", async ({

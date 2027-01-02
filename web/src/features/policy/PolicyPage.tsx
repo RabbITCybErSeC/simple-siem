@@ -33,7 +33,11 @@ import {
   TableRow,
 } from "../../components/ui/table";
 import { Textarea } from "../../components/ui/textarea";
-import { useHistoricalMappingPreview, useActivatePolicy } from "./queries";
+import {
+  useActivatePolicy,
+  useApplyHistoricalMapping,
+  useHistoricalMappingPreview,
+} from "./queries";
 import {
   describePolicyError,
   usePolicyWorkspace,
@@ -488,6 +492,7 @@ function ActivationSection({
     workspace;
   const activation = useActivatePolicy();
   const mappingPreview = useHistoricalMappingPreview();
+  const mappingApply = useApplyHistoricalMapping();
   const [lossConfirmedFor, setLossConfirmedFor] = useState<string | null>(null);
   const [writersConfirmedFor, setWritersConfirmedFor] = useState<string | null>(
     null,
@@ -503,6 +508,14 @@ function ActivationSection({
   const [mappingResult, setMappingResult] =
     useState<HistoricalMappingPreview | null>(null);
   const [mappingError, setMappingError] = useState<string | null>(null);
+  const [mappingStale, setMappingStale] = useState(false);
+  const [mappingNotice, setMappingNotice] = useState<string | null>(null);
+  const [mappingDialogOpen, setMappingDialogOpen] = useState(false);
+  const [mappingConfirmed, setMappingConfirmed] = useState(false);
+  const [mappingApplyError, setMappingApplyError] = useState<string | null>(
+    null,
+  );
+  const mappingReviewButtonRef = useRef<HTMLButtonElement>(null);
 
   const preview = snapshot.activationPreview;
   const activationReady =
@@ -514,10 +527,40 @@ function ActivationSection({
   const writersConfirmed =
     preview.fingerprint !== "" && writersConfirmedFor === preview.fingerprint;
 
+  const mappingEligibleAlerts =
+    mappingResult?.rules.reduce(
+      (total, rule) => total + rule.unresolvedAlerts,
+      0,
+    ) ?? 0;
+  const mappingExcludedAlerts =
+    mappingResult?.rules.reduce(
+      (total, rule) => total + rule.excludedAlerts,
+      0,
+    ) ?? 0;
+  const mappingStateBlocked =
+    mappingResult !== null &&
+    (mappingResult.state !== "PREVIEW" || snapshot.state !== "PREVIEW");
+  const mappingCurrent =
+    mappingResult !== null &&
+    !mappingStale &&
+    !mappingStateBlocked &&
+    mappingResult.revision === snapshot.revision;
+  const mappingReviewReady = mappingCurrent && mappingEligibleAlerts > 0;
+  const mappingReviewDisabled =
+    !mappingReviewReady || mappingPreview.isPending || mappingApply.isPending;
+
+  const resetMappingPreview = () => {
+    setMappingResult(null);
+    setMappingError(null);
+    setMappingStale(false);
+    setMappingNotice(null);
+    setMappingApplyError(null);
+    setMappingConfirmed(false);
+  };
+
   const submitMapping = async (event: FormEvent) => {
     event.preventDefault();
-    setMappingError(null);
-    setMappingResult(null);
+    resetMappingPreview();
     const tags = mappingTags
       .split(",")
       .map((tag) => tag.trim())
@@ -545,6 +588,58 @@ function ActivationSection({
         return;
       }
       setMappingError(describePolicyError(error, "mapping"));
+    }
+  };
+
+  const openMappingDialog = () => {
+    if (!mappingReviewReady || mappingApply.isPending) {
+      return;
+    }
+    setMappingApplyError(null);
+    setMappingConfirmed(false);
+    setMappingDialogOpen(true);
+  };
+
+  const applyMapping = async () => {
+    if (
+      mappingResult === null ||
+      !mappingCurrent ||
+      !mappingConfirmed ||
+      mappingApply.isPending
+    ) {
+      return;
+    }
+    setMappingApplyError(null);
+    try {
+      const applied = await mappingApply.mutateAsync({
+        expectedRevision: mappingResult.revision,
+        previewFingerprint: mappingResult.fingerprint,
+        rules: mappingResult.rules.map((rule) => ({
+          detectionId: rule.detectionId,
+          detectionVersion: rule.detectionVersion,
+          accessTags: rule.accessTags,
+        })),
+        confirmClassification: true,
+      });
+      setMappingDialogOpen(false);
+      setMappingResult(null);
+      setMappingStale(false);
+      setMappingApplyError(null);
+      setMappingConfirmed(false);
+      setMappingNotice(
+        applied.replayed
+          ? "These historical mappings were already applied. No changes were made."
+          : `Classified ${applied.classifiedAlerts} historical ${applied.classifiedAlerts === 1 ? "alert" : "alerts"}. Activation preview refreshed; review activation again.`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 403) {
+        denyAccess();
+        return;
+      }
+      if (error instanceof ApiError && error.code === "VERSION_CONFLICT") {
+        setMappingStale(true);
+      }
+      setMappingApplyError(describePolicyError(error, "mappingApply"));
     }
   };
 
@@ -777,9 +872,9 @@ function ActivationSection({
               Preview historical mapping
             </h3>
             <p className="text-xs text-muted-foreground">
-              Check what explicit reviewed mappings would cover. This is a
-              read-only preview; it writes no snapshots and changes no policy
-              state.
+              Check which explicit reviewed mappings cover eligible historical
+              alerts. Previewing writes nothing; applying requires an explicit
+              confirmation while the policy stays in PREVIEW.
             </p>
             <form
               className="mt-2 flex flex-col gap-3"
@@ -796,7 +891,10 @@ function ActivationSection({
                     value={mappingDetectionId}
                     autoComplete="off"
                     spellCheck={false}
-                    onChange={(event) => setMappingDetectionId(event.target.value)}
+                    onChange={(event) => {
+                      resetMappingPreview();
+                      setMappingDetectionId(event.target.value);
+                    }}
                   />
                 </Field>
                 <Field>
@@ -809,7 +907,10 @@ function ActivationSection({
                     autoComplete="off"
                     spellCheck={false}
                     placeholder="1.0.0"
-                    onChange={(event) => setMappingVersion(event.target.value)}
+                    onChange={(event) => {
+                      resetMappingPreview();
+                      setMappingVersion(event.target.value);
+                    }}
                   />
                 </Field>
                 <Field>
@@ -820,7 +921,10 @@ function ActivationSection({
                     autoComplete="off"
                     spellCheck={false}
                     placeholder="identity, hr"
-                    onChange={(event) => setMappingTags(event.target.value)}
+                    onChange={(event) => {
+                      resetMappingPreview();
+                      setMappingTags(event.target.value);
+                    }}
                   />
                 </Field>
               </FieldGroup>
@@ -847,24 +951,77 @@ function ActivationSection({
                 </Button>
               </div>
             </form>
+            {mappingNotice === null ? null : (
+              <p role="status" className="mt-3 text-sm text-muted-foreground">
+                {mappingNotice}
+              </p>
+            )}
             {mappingResult === null ? null : (
-              <div className="mt-3 rounded-lg border border-border bg-muted/40 p-3 text-sm">
+              <div className="mt-3 flex min-w-0 flex-col gap-2 rounded-lg border border-border bg-muted/40 p-3 text-sm">
+                <p className="break-words">
+                  Policy state {mappingResult.state} · revision{" "}
+                  {mappingResult.revision} · fingerprint{" "}
+                  <span className="font-mono text-[13px] break-all">
+                    {mappingResult.fingerprint}
+                  </span>
+                </p>
                 <p>
-                  Revision {mappingResult.revision} ·{" "}
                   {mappingResult.uncoveredAlerts} uncovered alerts ·{" "}
                   {mappingResult.resolvableCases} resolvable cases ·{" "}
                   {mappingResult.remainingUnresolvedCases} remaining unresolved
                   cases
                 </p>
-                <ul className="mt-2 flex flex-col gap-1 font-mono text-[13px]">
+                <p>
+                  {mappingEligibleAlerts} eligible alerts ·{" "}
+                  {mappingExcludedAlerts} excluded alerts
+                </p>
+                <ul className="flex flex-col gap-1 font-mono text-[13px]">
                   {mappingResult.rules.map((rule) => (
-                    <li key={`${rule.detectionId}@${rule.detectionVersion}`}>
+                    <li
+                      key={`${rule.detectionId}@${rule.detectionVersion}`}
+                      className="break-words"
+                    >
                       {rule.detectionId}@{rule.detectionVersion} ·{" "}
                       {rule.accessTags.join(", ")} · {rule.unresolvedAlerts}{" "}
-                      alerts · {rule.unresolvedCases} cases
+                      alerts · {rule.unresolvedCases} cases ·{" "}
+                      {rule.excludedAlerts} excluded
                     </li>
                   ))}
                 </ul>
+                {mappingStale ? (
+                  <p
+                    role="status"
+                    className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-foreground"
+                  >
+                    Mapping preview is stale. Preview it again before
+                    classifying.
+                  </p>
+                ) : mappingStateBlocked ? (
+                  <p className="text-sm text-muted-foreground">
+                    Historical classification requires the policy to remain in
+                    PREVIEW.
+                  </p>
+                ) : mappingResult.revision !== snapshot.revision ? (
+                  <p className="text-sm text-muted-foreground">
+                    The policy revision changed. Preview the mapping again
+                    before classifying.
+                  </p>
+                ) : mappingEligibleAlerts === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    No eligible historical alerts match these reviewed rules.
+                  </p>
+                ) : null}
+                <div>
+                  <Button
+                    ref={mappingReviewButtonRef}
+                    type="button"
+                    variant="outline"
+                    disabled={mappingReviewDisabled}
+                    onClick={openMappingDialog}
+                  >
+                    Review historical classification
+                  </Button>
+                </div>
               </div>
             )}
           </div>
@@ -997,6 +1154,117 @@ function ActivationSection({
                 : activationError === null
                   ? "Activate scoped enforcement"
                   : "Try activation again"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={mappingDialogOpen}
+        onOpenChange={(open) => {
+          if (mappingApply.isPending) {
+            return;
+          }
+          if (!open) {
+            setMappingApplyError(null);
+          }
+          setMappingDialogOpen(open);
+        }}
+      >
+        <DialogContent
+          className={DIALOG_LAYOUT}
+          onCloseAutoFocus={(event) => {
+            if (mappingReviewButtonRef.current === null) {
+              return;
+            }
+            event.preventDefault();
+            mappingReviewButtonRef.current.focus();
+          }}
+        >
+          <DialogHeader className="px-6 pt-6">
+            <DialogTitle>Confirm historical classification</DialogTitle>
+            <DialogDescription>
+              Classify only the exact reviewed historical alerts below. This
+              does not activate scoped enforcement; the refreshed activation
+              preview must be reviewed separately.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-4">
+            {mappingResult === null ? null : (
+              <>
+                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2 rounded-lg border border-border bg-muted/40 p-3 text-sm">
+                  <dt className="text-muted-foreground">Policy state</dt>
+                  <dd>{mappingResult.state}</dd>
+                  <dt className="text-muted-foreground">Revision</dt>
+                  <dd className="tabular-nums">{mappingResult.revision}</dd>
+                  <dt className="text-muted-foreground">Fingerprint</dt>
+                  <dd className="font-mono text-[13px] break-all">
+                    {mappingResult.fingerprint}
+                  </dd>
+                  <dt className="text-muted-foreground">Eligible alerts</dt>
+                  <dd className="tabular-nums">{mappingEligibleAlerts}</dd>
+                  <dt className="text-muted-foreground">Excluded alerts</dt>
+                  <dd className="tabular-nums">{mappingExcludedAlerts}</dd>
+                </dl>
+                <ul className="flex flex-col gap-1 font-mono text-[13px]">
+                  {mappingResult.rules.map((rule) => (
+                    <li
+                      key={`dialog-${rule.detectionId}@${rule.detectionVersion}`}
+                      className="break-words"
+                    >
+                      {rule.detectionId}@{rule.detectionVersion} ·{" "}
+                      {rule.accessTags.join(", ")} · {rule.unresolvedAlerts}{" "}
+                      alerts · {rule.excludedAlerts} excluded
+                    </li>
+                  ))}
+                </ul>
+                <div className="flex items-start gap-3">
+                  <Checkbox
+                    id="mapping-confirm-classification"
+                    checked={mappingConfirmed}
+                    onCheckedChange={(checked) =>
+                      setMappingConfirmed(checked === true)
+                    }
+                  />
+                  <Label
+                    htmlFor="mapping-confirm-classification"
+                    className="leading-snug"
+                  >
+                    I confirm these exact reviewed mappings may classify the
+                    matching historical alerts.
+                  </Label>
+                </div>
+              </>
+            )}
+            {mappingApplyError === null ? null : (
+              <p
+                role="alert"
+                className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-foreground"
+              >
+                {mappingApplyError}
+              </p>
+            )}
+          </div>
+          <DialogFooter className="mx-0 mb-0 flex-row justify-end gap-2 border-t px-6 py-4">
+            <DialogClose asChild>
+              <Button type="button" variant="outline">
+                Cancel
+              </Button>
+            </DialogClose>
+            <Button
+              type="button"
+              disabled={
+                mappingApply.isPending ||
+                !mappingConfirmed ||
+                !mappingReviewReady
+              }
+              onClick={() => void applyMapping()}
+            >
+              {mappingApply.isPending
+                ? "Classifying…"
+                : mappingApplyError !== null && !mappingStale
+                  ? "Try classification again"
+                  : "Classify historical alerts"}
             </Button>
           </DialogFooter>
         </DialogContent>

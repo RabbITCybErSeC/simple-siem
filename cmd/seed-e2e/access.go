@@ -25,11 +25,14 @@ type scopeFixtureResult struct {
 }
 
 type fixtureAlertSeed struct {
-	slug         string
-	title        string
-	tags         []string
-	unclassified bool
-	evidence     bool
+	slug             string
+	title            string
+	detectionID      string
+	detectionVersion string
+	tags             []string
+	unclassified     bool
+	legacy           bool
+	evidence         bool
 }
 
 func runScopeFixture(ctx context.Context, args []string, getenv func(string) string,
@@ -161,7 +164,38 @@ func setupScopeFixture(ctx context.Context, database *gorm.DB) (scopeFixtureResu
 	if err != nil {
 		return scopeFixtureResult{}, err
 	}
+	if err := ensureScopeFixtureNewUnclassifiedAlert(ctx, database); err != nil {
+		return scopeFixtureResult{}, err
+	}
 	return scopeFixtureResult{Cases: cases, Users: users}, nil
+}
+
+func ensureScopeFixtureNewUnclassifiedAlert(ctx context.Context, database *gorm.DB) error {
+	const identityHash = "scope-fixture-historical-new"
+	var existing string
+	if err := database.WithContext(ctx).Raw(
+		"SELECT id::text AS id FROM alerts WHERE identity_hash = ? LIMIT 1", identityHash,
+	).Scan(&existing).Error; err != nil {
+		return fmt.Errorf("find fixture new unclassified alert: %w", err)
+	}
+	if existing != "" {
+		return nil
+	}
+	const subject = `{"time":1778493660000,"class_uid":3002,"category_uid":3,"activity_id":1,"type_uid":300201,"severity_id":1,"metadata":{"version":"1.9.0","product":{"vendor_name":"test","name":"test"}},"user":{"name":"scope-fixture"},"dst_endpoint":{"hostname":"scope-host"}}`
+	if err := database.WithContext(ctx).Exec(`
+		INSERT INTO alerts (detection_id, detection_version, identity_hash, identity_schema_version,
+		                    identity, subject, summary, severity, status, coalescing,
+		                    first_event_at, last_event_at, evidence_count, occurrence_count,
+		                    access_classification, access_tags, access_legacy_snapshot)
+		VALUES ('historical-mapping', '1.0.0', ?, 1, '{}'::jsonb, ?::jsonb,
+		        'New unclassified historical-version alert', 'HIGH', 'OPEN', false,
+		        now() - interval '15 minutes', now() - interval '5 minutes', 1, 1,
+		        'UNCLASSIFIED', '[]'::jsonb, false)`,
+		identityHash, subject,
+	).Error; err != nil {
+		return fmt.Errorf("insert fixture new unclassified alert: %w", err)
+	}
+	return nil
 }
 
 func ensureScopeFixtureUsers(ctx context.Context, database *gorm.DB) (map[string]string, error) {
@@ -249,7 +283,12 @@ func ensureScopeFixtureCases(ctx context.Context, database *gorm.DB) (map[string
 		{slug: "identity", title: "Identity only case", tags: []string{"identity"}, evidence: true},
 		{slug: "hr", title: "HR only case", tags: []string{"hr"}},
 		{slug: "mixed", title: "Restricted mixed case", tags: []string{"hr", "identity"}, evidence: true},
-		{slug: "unclassified", title: "Legacy unclassified case", unclassified: true},
+		{slug: "unclassified", title: "Legacy unclassified case", unclassified: true, legacy: true},
+		{
+			slug: "historical", title: "Historical mapping case",
+			detectionID: "historical-mapping", detectionVersion: "1.0.0",
+			unclassified: true, legacy: true,
+		},
 	}
 	cases := make(map[string]CaseRef, len(specs))
 	for _, spec := range specs {
@@ -299,6 +338,14 @@ func ensureScopeFixtureCase(
 		encodedTags = string(raw)
 	}
 	const subject = `{"time":1778493660000,"class_uid":3002,"category_uid":3,"activity_id":1,"type_uid":300201,"severity_id":1,"metadata":{"version":"1.9.0","product":{"vendor_name":"test","name":"test"}},"user":{"name":"scope-fixture"},"dst_endpoint":{"hostname":"scope-host"}}`
+	detectionID := spec.detectionID
+	if detectionID == "" {
+		detectionID = "brute-force-then-success"
+	}
+	detectionVersion := spec.detectionVersion
+	if detectionVersion == "" {
+		detectionVersion = "1.0.0"
+	}
 
 	var result CaseRef
 	err := database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -307,12 +354,13 @@ func ensureScopeFixtureCase(
 			INSERT INTO alerts (detection_id, detection_version, identity_hash, identity_schema_version,
 			                    identity, subject, summary, severity, status, coalescing,
 			                    first_event_at, last_event_at, evidence_count, occurrence_count,
-			                    access_classification, access_tags)
-			VALUES ('brute-force-then-success', '1.0.0', ?, 1, '{}'::jsonb, ?::jsonb,
+			                    access_classification, access_tags, access_legacy_snapshot)
+			VALUES (?, ?, ?, 1, '{}'::jsonb, ?::jsonb,
 			        ?, 'HIGH', 'OPEN', false, now() - interval '15 minutes',
-			        now() - interval '5 minutes', 1, 1, ?, ?::jsonb)
+			        now() - interval '5 minutes', 1, 1, ?, ?::jsonb, ?)
 			RETURNING id::text AS id`,
-			identityHash, subject, spec.title, classification, encodedTags,
+			detectionID, detectionVersion, identityHash, subject, spec.title,
+			classification, encodedTags, spec.legacy,
 		).Scan(&alertID).Error; err != nil {
 			return fmt.Errorf("insert fixture alert %s: %w", spec.slug, err)
 		}
@@ -323,10 +371,10 @@ func ensureScopeFixtureCase(
 		if err := tx.Raw(`
 			INSERT INTO cases (title, status, severity, detection_id,
 			                   first_event_at, last_event_at)
-			VALUES (?, 'OPEN', 'HIGH', 'brute-force-then-success',
+			VALUES (?, 'OPEN', 'HIGH', ?,
 			        now() - interval '15 minutes', now() - interval '5 minutes')
 			RETURNING id::text AS id, case_number`,
-			spec.title,
+			spec.title, detectionID,
 		).Scan(&inserted).Error; err != nil {
 			return fmt.Errorf("insert fixture case %s: %w", spec.slug, err)
 		}

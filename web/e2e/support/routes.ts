@@ -114,6 +114,7 @@ const ROUTES = [
   route("POST /access-policy/apply"),
   route("POST /access-policy/activate"),
   route("POST /access-policy/historical-mappings/preview"),
+  route("POST /access-policy/historical-mappings/apply"),
 
   route("GET /cases", CASE_LIST_PARAMETERS),
   route("GET /cases/counts", CASE_COUNT_PARAMETERS),

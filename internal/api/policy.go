@@ -55,6 +55,13 @@ type historicalMappingRuleRequest struct {
 	AccessTags       *[]string `json:"accessTags"`
 }
 
+type historicalMappingApplyRequest struct {
+	ExpectedRevision      *int64                          `json:"expectedRevision"`
+	PreviewFingerprint    *string                         `json:"previewFingerprint"`
+	Rules                 *[]historicalMappingRuleRequest `json:"rules"`
+	ConfirmClassification *bool                           `json:"confirmClassification"`
+}
+
 type accessPolicyResponse struct {
 	State                 string                    `json:"state"`
 	Revision              int64                     `json:"revision"`
@@ -142,14 +149,31 @@ type historicalMappingEntryResponse struct {
 	AccessTags       []string `json:"accessTags"`
 	UnresolvedAlerts int64    `json:"unresolvedAlerts"`
 	UnresolvedCases  int64    `json:"unresolvedCases"`
+	ExcludedAlerts   int64    `json:"excludedAlerts"`
 }
 
 type historicalMappingPreviewResponse struct {
+	State                    string                           `json:"state"`
 	Revision                 int64                            `json:"revision"`
+	Fingerprint              string                           `json:"fingerprint"`
 	Rules                    []historicalMappingEntryResponse `json:"rules"`
 	UncoveredAlerts          int64                            `json:"uncoveredAlerts"`
 	ResolvableCases          int64                            `json:"resolvableCases"`
 	RemainingUnresolvedCases int64                            `json:"remainingUnresolvedCases"`
+}
+
+type historicalMappingAppliedRuleResponse struct {
+	DetectionID      string   `json:"detectionId"`
+	DetectionVersion string   `json:"detectionVersion"`
+	AccessTags       []string `json:"accessTags"`
+	ClassifiedAlerts int64    `json:"classifiedAlerts"`
+}
+
+type historicalMappingApplyResponse struct {
+	Replayed         bool                                   `json:"replayed"`
+	ClassifiedAlerts int64                                  `json:"classifiedAlerts"`
+	Rules            []historicalMappingAppliedRuleResponse `json:"rules"`
+	Snapshot         accessPolicyResponse                   `json:"snapshot"`
 }
 
 func (handler policyHandler) get(c *gin.Context) {
@@ -263,20 +287,9 @@ func (handler policyHandler) historicalMappingPreview(c *gin.Context) {
 	if !decodeJSONBodyLimit(c, &request, maxPolicyRequestBodyBytes) {
 		return
 	}
-	if request.Rules == nil || len(*request.Rules) > maxHistoricalMappingRules {
-		invalidParameter(c, "rules")
+	rules, ok := parseHistoricalMappingRules(c, request.Rules)
+	if !ok {
 		return
-	}
-	rules := make([]access.HistoricalMappingRule, 0, len(*request.Rules))
-	for _, rule := range *request.Rules {
-		if rule.DetectionID == nil || rule.DetectionVersion == nil || rule.AccessTags == nil {
-			invalidParameter(c, "rules")
-			return
-		}
-		rules = append(rules, access.HistoricalMappingRule{
-			DetectionID: *rule.DetectionID, DetectionVersion: *rule.DetectionVersion,
-			AccessTags: *rule.AccessTags,
-		})
 	}
 	preview, err := access.LoadHistoricalMappingPreview(c.Request.Context(), handler.database, rules)
 	if err != nil {
@@ -284,6 +297,67 @@ func (handler policyHandler) historicalMappingPreview(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, newHistoricalMappingPreviewResponse(preview))
+}
+
+func (handler policyHandler) historicalMappingApply(c *gin.Context) {
+	var request historicalMappingApplyRequest
+	if !decodeJSONBodyLimit(c, &request, maxPolicyRequestBodyBytes) {
+		return
+	}
+	expectedRevision, ok := policyExpectedRevision(c, request.ExpectedRevision)
+	if !ok {
+		return
+	}
+	fingerprint, ok := policyFingerprint(c, request.PreviewFingerprint)
+	if !ok {
+		return
+	}
+	rules, ok := parseHistoricalMappingRules(c, request.Rules)
+	if !ok {
+		return
+	}
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	client := clientInfo(c)
+	application, err := access.ApplyHistoricalMapping(c.Request.Context(), handler.database, access.PolicyActor{
+		UserID: actor.UserID, SessionID: actor.SessionID,
+		RequestID: client.RequestID, SourceIP: client.IP,
+	}, access.HistoricalMappingApplyRequest{
+		ExpectedRevision:      expectedRevision,
+		PreviewFingerprint:    fingerprint,
+		Rules:                 rules,
+		ConfirmClassification: request.ConfirmClassification != nil && *request.ConfirmClassification,
+	})
+	if err != nil {
+		handler.writeError(c, err)
+		return
+	}
+	snapshot, err := handler.loadSnapshot(c.Request.Context())
+	if err != nil {
+		handler.writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, newHistoricalMappingApplyResponse(application, snapshot))
+}
+
+func parseHistoricalMappingRules(
+	c *gin.Context, input *[]historicalMappingRuleRequest,
+) ([]access.HistoricalMappingRule, bool) {
+	if input == nil || len(*input) > maxHistoricalMappingRules {
+		invalidParameter(c, "rules")
+		return nil, false
+	}
+	rules := make([]access.HistoricalMappingRule, 0, len(*input))
+	for _, rule := range *input {
+		if rule.DetectionID == nil || rule.DetectionVersion == nil || rule.AccessTags == nil {
+			invalidParameter(c, "rules")
+			return nil, false
+		}
+		rules = append(rules, access.HistoricalMappingRule{
+			DetectionID: *rule.DetectionID, DetectionVersion: *rule.DetectionVersion,
+			AccessTags: *rule.AccessTags,
+		})
+	}
+	return rules, true
 }
 
 func (handler policyHandler) loadSnapshot(ctx context.Context) (accessPolicyResponse, error) {
@@ -342,6 +416,12 @@ func (handler policyHandler) writeError(c *gin.Context, err error) {
 		writeError(c, http.StatusConflict, codeStateConflict, err.Error())
 	case errors.Is(err, access.ErrConfirmationsRequired):
 		writeError(c, http.StatusBadRequest, codeValidationError, "both activation confirmations are required")
+	case errors.Is(err, access.ErrMappingConfirmation):
+		writeError(c, http.StatusBadRequest, codeValidationError, err.Error())
+	case errors.Is(err, access.ErrClassificationPreview):
+		writeError(c, http.StatusConflict, codeStateConflict, err.Error())
+	case errors.Is(err, access.ErrNoEligibleMapping):
+		writeError(c, http.StatusConflict, codeStateConflict, err.Error())
 	case errors.Is(err, access.ErrPolicyAuditUnavailable):
 		handler.logger.Error("policy audit unavailable",
 			"request_id", c.GetString(RequestIDKey),
@@ -477,13 +557,34 @@ func newHistoricalMappingPreviewResponse(preview access.HistoricalMappingPreview
 			DetectionID: rule.DetectionID, DetectionVersion: rule.DetectionVersion,
 			AccessTags:       nonNilPolicyStrings(rule.AccessTags),
 			UnresolvedAlerts: rule.UnresolvedAlerts, UnresolvedCases: rule.UnresolvedCases,
+			ExcludedAlerts: rule.ExcludedAlerts,
 		})
 	}
 	return historicalMappingPreviewResponse{
-		Revision: preview.Revision, Rules: rules,
+		State: preview.State, Revision: preview.Revision, Fingerprint: preview.Fingerprint,
+		Rules:                    rules,
 		UncoveredAlerts:          preview.UncoveredAlerts,
 		ResolvableCases:          preview.ResolvableCases,
 		RemainingUnresolvedCases: preview.RemainingUnresolvedCases,
+	}
+}
+
+func newHistoricalMappingApplyResponse(
+	application access.HistoricalMappingApplication, snapshot accessPolicyResponse,
+) historicalMappingApplyResponse {
+	rules := make([]historicalMappingAppliedRuleResponse, 0, len(application.Rules))
+	for _, rule := range application.Rules {
+		rules = append(rules, historicalMappingAppliedRuleResponse{
+			DetectionID: rule.DetectionID, DetectionVersion: rule.DetectionVersion,
+			AccessTags:       nonNilPolicyStrings(rule.AccessTags),
+			ClassifiedAlerts: rule.ClassifiedAlerts,
+		})
+	}
+	return historicalMappingApplyResponse{
+		Replayed:         application.Replayed,
+		ClassifiedAlerts: application.ClassifiedAlerts,
+		Rules:            rules,
+		Snapshot:         snapshot,
 	}
 }
 

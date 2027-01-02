@@ -82,7 +82,7 @@ export function canonicalPolicyJSON(policy: PolicyDocument): string {
 
 export function describePolicyError(
   error: unknown,
-  action: "preview" | "apply" | "activate" | "mapping",
+  action: "preview" | "apply" | "activate" | "mapping" | "mappingApply",
 ): string {
   if (error instanceof ApiError) {
     if (error.status === 403) {
@@ -92,6 +92,15 @@ export function describePolicyError(
       return "Policy audit is unavailable. No changes were saved. Try again.";
     }
     if (error.code === "VERSION_CONFLICT" || error.status === 409) {
+      if (action === "mappingApply") {
+        if (error.message.includes("eligible")) {
+          return "No eligible historical alerts match this reviewed mapping.";
+        }
+        if (error.message.includes("PREVIEW")) {
+          return "Historical classification requires the policy to remain in PREVIEW.";
+        }
+        return "The policy or historical records changed. Refresh the mapping preview before classifying.";
+      }
       if (error.message.includes("no changes")) {
         return "There are no changes to apply.";
       }
@@ -107,6 +116,9 @@ export function describePolicyError(
       return error.message;
     }
     if (error.code === "NETWORK_ERROR") {
+      if (action === "mappingApply") {
+        return "Cannot reach Simple SIEM. Your mapping preview is preserved; try again.";
+      }
       return "Cannot reach Simple SIEM. Your draft is preserved; try again.";
     }
   }
@@ -115,6 +127,9 @@ export function describePolicyError(
   }
   if (action === "mapping") {
     return "Could not preview historical mappings. Enter valid detection versions and tags.";
+  }
+  if (action === "mappingApply") {
+    return "Could not classify historical alerts. Nothing was changed; try again.";
   }
   return "The policy request failed. Your draft is preserved; try again.";
 }

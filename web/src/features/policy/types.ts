@@ -128,14 +128,38 @@ export interface HistoricalMappingEntry {
   accessTags: string[];
   unresolvedAlerts: number;
   unresolvedCases: number;
+  excludedAlerts: number;
 }
 
 export interface HistoricalMappingPreview {
+  state: "PREVIEW" | "ACTIVE";
   revision: number;
+  fingerprint: string;
   rules: HistoricalMappingEntry[];
   uncoveredAlerts: number;
   resolvableCases: number;
   remainingUnresolvedCases: number;
+}
+
+export interface HistoricalMappingApplyRequest {
+  expectedRevision: number;
+  previewFingerprint: string;
+  rules: HistoricalMappingRule[];
+  confirmClassification: boolean;
+}
+
+export interface HistoricalMappingAppliedRule {
+  detectionId: string;
+  detectionVersion: string;
+  accessTags: string[];
+  classifiedAlerts: number;
+}
+
+export interface HistoricalMappingApplyResult {
+  replayed: boolean;
+  classifiedAlerts: number;
+  rules: HistoricalMappingAppliedRule[];
+  snapshot: PolicySnapshot;
 }
 
 export type PolicySource =

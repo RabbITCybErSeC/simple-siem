@@ -3,6 +3,8 @@ import type { QueryClient } from "@tanstack/react-query";
 import { apiRequest, get } from "../../api/client";
 import type {
   ActivationRequest,
+  HistoricalMappingApplyRequest,
+  HistoricalMappingApplyResult,
   HistoricalMappingPreview,
   HistoricalMappingRule,
   PolicyApplyRequest,
@@ -56,6 +58,19 @@ export function useHistoricalMappingPreview() {
         "/access-policy/historical-mappings/preview",
         { rules },
       ),
+  });
+}
+
+export function useApplyHistoricalMapping() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (request: HistoricalMappingApplyRequest) =>
+      apiRequest<HistoricalMappingApplyResult>(
+        "POST",
+        "/access-policy/historical-mappings/apply",
+        request,
+      ),
+    onSuccess: (result) => storePolicySnapshot(queryClient, result.snapshot),
   });
 }
 

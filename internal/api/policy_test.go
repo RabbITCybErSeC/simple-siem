@@ -98,6 +98,49 @@ type policySnapshotBody struct {
 	} `json:"activationPreview"`
 }
 
+type historicalMappingPreviewBody struct {
+	State       string `json:"state"`
+	Revision    int64  `json:"revision"`
+	Fingerprint string `json:"fingerprint"`
+	Rules       []struct {
+		DetectionID      string   `json:"detectionId"`
+		DetectionVersion string   `json:"detectionVersion"`
+		AccessTags       []string `json:"accessTags"`
+		UnresolvedAlerts int64    `json:"unresolvedAlerts"`
+		UnresolvedCases  int64    `json:"unresolvedCases"`
+		ExcludedAlerts   int64    `json:"excludedAlerts"`
+	} `json:"rules"`
+	UncoveredAlerts          int64 `json:"uncoveredAlerts"`
+	ResolvableCases          int64 `json:"resolvableCases"`
+	RemainingUnresolvedCases int64 `json:"remainingUnresolvedCases"`
+}
+
+type historicalMappingApplyBody struct {
+	Replayed         bool  `json:"replayed"`
+	ClassifiedAlerts int64 `json:"classifiedAlerts"`
+	Rules            []struct {
+		DetectionID      string   `json:"detectionId"`
+		DetectionVersion string   `json:"detectionVersion"`
+		AccessTags       []string `json:"accessTags"`
+		ClassifiedAlerts int64    `json:"classifiedAlerts"`
+	} `json:"rules"`
+	Snapshot policySnapshotBody `json:"snapshot"`
+}
+
+type mappingAlertFixture struct {
+	Title            string
+	DetectionID      string
+	DetectionVersion string
+	Classification   string
+	Tags             []string
+	Legacy           bool
+}
+
+type mappingAlertSnapshot struct {
+	Classification string
+	Tags           []string
+}
+
 type httptestResponse struct {
 	code   int
 	body   []byte
@@ -139,6 +182,84 @@ func postJSON(t *testing.T, router http.Handler, path, token, body string) *http
 	t.Helper()
 	response := sendJSONWithHeaders(router, http.MethodPost, path, bearer(token), body)
 	return &httptestResponse{code: response.Code, body: response.Body.Bytes(), header: response.Header().Clone()}
+}
+
+func insertMappingAlert(t *testing.T, database *gorm.DB, seed mappingAlertFixture) string {
+	t.Helper()
+	classification := seed.Classification
+	if classification == "" {
+		classification = "UNCLASSIFIED"
+	}
+	tags := seed.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	if len(tags) > 0 {
+		normalized, err := access.NormalizeTags(tags)
+		if err != nil {
+			t.Fatalf("normalize mapping fixture tags %v: %v", tags, err)
+		}
+		tags = normalized
+	}
+	encodedTags, err := json.Marshal(tags)
+	if err != nil {
+		t.Fatalf("encode mapping fixture tags: %v", err)
+	}
+	const subject = `{"time":1778493660000,"class_uid":3002,"category_uid":3,"activity_id":1,"type_uid":300201,"severity_id":1,"metadata":{"version":"1.9.0","product":{"vendor_name":"test","name":"test"}},"user":{"name":"alice"},"dst_endpoint":{"hostname":"web01"}}`
+	var alertID string
+	err = database.Raw(`
+		INSERT INTO alerts (detection_id, detection_version, identity_hash, identity_schema_version,
+		                    identity, subject, summary, severity, status, first_event_at,
+		                    last_event_at, evidence_count, occurrence_count, access_classification,
+		                    access_tags, access_legacy_snapshot)
+		VALUES (?, ?, gen_random_uuid()::text, 1, '{}'::jsonb, ?::jsonb, ?, 'HIGH', 'OPEN',
+		        now() - interval '20 minutes', now() - interval '10 minutes', 1, 1, ?, ?::jsonb, ?)
+		RETURNING id::text AS id`,
+		seed.DetectionID, seed.DetectionVersion, subject, seed.Title, classification,
+		string(encodedTags), seed.Legacy,
+	).Scan(&alertID).Error
+	if err != nil {
+		t.Fatalf("insert mapping fixture alert %q: %v", seed.Title, err)
+	}
+	return alertID
+}
+
+func readMappingAlert(t *testing.T, database *gorm.DB, alertID string) mappingAlertSnapshot {
+	t.Helper()
+	var row struct {
+		Classification string `gorm:"column:access_classification"`
+		Tags           string `gorm:"column:access_tags"`
+	}
+	if err := database.Raw(`
+		SELECT access_classification, access_tags::text AS access_tags
+		FROM alerts WHERE id = ?`, alertID).Scan(&row).Error; err != nil {
+		t.Fatalf("read mapping alert %s: %v", alertID, err)
+	}
+	var tags []string
+	if err := json.Unmarshal([]byte(row.Tags), &tags); err != nil {
+		t.Fatalf("decode mapping alert %s tags %q: %v", alertID, row.Tags, err)
+	}
+	return mappingAlertSnapshot{Classification: row.Classification, Tags: tags}
+}
+
+func countTableRows(t *testing.T, database *gorm.DB, table string) int64 {
+	t.Helper()
+	var count int64
+	if err := database.Raw("SELECT count(*) FROM " + table).Scan(&count).Error; err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	return count
+}
+
+func countHistoricalMappingAuditEvents(t *testing.T, database *gorm.DB) int64 {
+	t.Helper()
+	var count int64
+	if err := database.Raw(`
+		SELECT count(*) FROM audit_events
+		WHERE event_name = 'simple_siem.access.historical_mapping_classified'`).Scan(&count).Error; err != nil {
+		t.Fatalf("count historical mapping audit events: %v", err)
+	}
+	return count
 }
 
 func previewPolicyJSON(
@@ -199,6 +320,7 @@ func TestPolicyEndpointsRequireAdminAndRoundTripYAML(t *testing.T) {
 		{"analyst apply", http.MethodPost, "/api/v1/access-policy/apply", `{"expectedRevision":1,"previewFingerprint":"x","policy":{"version":1,"roles":[]}}`},
 		{"analyst activate", http.MethodPost, "/api/v1/access-policy/activate", `{"expectedRevision":1,"previewFingerprint":"x","confirmAccessLoss":true,"confirmWritersUpgraded":true}`},
 		{"analyst mapping preview", http.MethodPost, "/api/v1/access-policy/historical-mappings/preview", `{"rules":[]}`},
+		{"analyst mapping apply", http.MethodPost, "/api/v1/access-policy/historical-mappings/apply", `{"expectedRevision":1,"previewFingerprint":"x","rules":[],"confirmClassification":true}`},
 		{"config editor read", http.MethodGet, "/api/v1/access-policy", ""},
 		{"config editor apply", http.MethodPost, "/api/v1/access-policy/apply", `{"expectedRevision":1,"previewFingerprint":"x","policy":{"version":1,"roles":[]}}`},
 	} {
@@ -668,7 +790,10 @@ func TestPolicyActivationPreviewAndHistoricalMappingsOverHTTP(t *testing.T) {
 	reader := apiCreateUser(t, service, admin, "policy-preview-reader@example.com", "Preview Reader", "READ_ONLY")
 	apiActivateUser(t, service, admin, reader.User.ID, "preview reader horse battery")
 
-	legacyAlert := insertScopedAlert(t, database, "Legacy policy alert", nil, true, nil)
+	legacyAlert := insertMappingAlert(t, database, mappingAlertFixture{
+		Title: "Legacy policy alert", DetectionID: "brute-force",
+		DetectionVersion: "1.0.0", Legacy: true,
+	})
 	_ = insertScopedCase(t, database, "Legacy policy case", legacyAlert)
 	identityAlert := insertScopedAlert(t, database, "Classified policy alert", []string{"identity"}, false, nil)
 	_ = insertScopedCase(t, database, "Classified policy case", identityAlert)
@@ -730,26 +855,16 @@ func TestPolicyActivationPreviewAndHistoricalMappingsOverHTTP(t *testing.T) {
 	if mappingResponse.code != http.StatusOK {
 		t.Fatalf("historical mapping preview = %d: %s", mappingResponse.code, mappingResponse.body)
 	}
-	var mappingBody struct {
-		Revision int64 `json:"revision"`
-		Rules    []struct {
-			DetectionID      string   `json:"detectionId"`
-			DetectionVersion string   `json:"detectionVersion"`
-			AccessTags       []string `json:"accessTags"`
-			UnresolvedAlerts int64    `json:"unresolvedAlerts"`
-			UnresolvedCases  int64    `json:"unresolvedCases"`
-		} `json:"rules"`
-		UncoveredAlerts          int64 `json:"uncoveredAlerts"`
-		ResolvableCases          int64 `json:"resolvableCases"`
-		RemainingUnresolvedCases int64 `json:"remainingUnresolvedCases"`
-	}
+	var mappingBody historicalMappingPreviewBody
 	decodeJSONBytes(t, mappingResponse.body, &mappingBody)
-	if mappingBody.Revision != stateBefore.Revision || len(mappingBody.Rules) != 1 ||
+	if mappingBody.State != "PREVIEW" || mappingBody.Revision != stateBefore.Revision ||
+		mappingBody.Fingerprint == "" || len(mappingBody.Rules) != 1 ||
 		mappingBody.Rules[0].UnresolvedAlerts != 1 || mappingBody.Rules[0].UnresolvedCases != 1 ||
+		mappingBody.Rules[0].ExcludedAlerts != 0 ||
 		!slices.Equal(mappingBody.Rules[0].AccessTags, []string{"hr", "identity"}) ||
 		mappingBody.UncoveredAlerts != 0 || mappingBody.ResolvableCases != 1 ||
 		mappingBody.RemainingUnresolvedCases != 0 {
-		t.Errorf("mapping preview = %+v, want one resolved legacy alert/case without writing", mappingBody)
+		t.Errorf("mapping preview = %+v, want bound one resolved legacy alert/case without writing", mappingBody)
 	}
 	stateAfter, _ := getPolicySnapshot(t, router, adminToken)
 	var auditAfter int64
@@ -846,5 +961,460 @@ func TestPolicyActivationPreviewAndHistoricalMappingsOverHTTP(t *testing.T) {
 	again := postJSON(t, router, "/api/v1/access-policy/activate", adminToken, activationBody)
 	if again.code != http.StatusConflict || !strings.Contains(string(again.body), "STATE_CONFLICT") {
 		t.Errorf("second activation = %d: %s", again.code, again.body)
+	}
+}
+
+func TestHistoricalMappingApplyHTTPFlowStaleReplayRollbackAndActivation(t *testing.T) {
+	router, service, database, _ := newAPIRouter(t)
+	admin, adminToken := apiAdmin(t, router, service)
+
+	histAlert := insertMappingAlert(t, database, mappingAlertFixture{
+		Title: "Historical mapping alert", DetectionID: "det-hist",
+		DetectionVersion: "1.0.0", Legacy: true,
+	})
+	_ = insertScopedCase(t, database, "Historical mapping case", histAlert)
+	newAlert := insertMappingAlert(t, database, mappingAlertFixture{
+		Title: "New unclassified alert", DetectionID: "det-hist",
+		DetectionVersion: "1.0.0",
+	})
+	taggedAlert := insertMappingAlert(t, database, mappingAlertFixture{
+		Title: "Tagged legacy alert", DetectionID: "det-hist",
+		DetectionVersion: "1.0.0", Tags: []string{"identity"}, Legacy: true,
+	})
+	invalidAlert := insertMappingAlert(t, database, mappingAlertFixture{
+		Title: "Invalid legacy alert", DetectionID: "det-hist",
+		DetectionVersion: "1.0.0", Classification: "INVALID", Legacy: true,
+	})
+	malformedAlert := insertMappingAlert(t, database, mappingAlertFixture{
+		Title: "Malformed legacy alert", DetectionID: "Bad ID",
+		DetectionVersion: "1.0", Legacy: true,
+	})
+	rollbackAlert := insertMappingAlert(t, database, mappingAlertFixture{
+		Title: "Rollback mapping alert", DetectionID: "det-rollback",
+		DetectionVersion: "1.0.0", Legacy: true,
+	})
+	_ = insertScopedCase(t, database, "Rollback mapping case", rollbackAlert)
+
+	const rolePolicy = `{"version":1,"roles":[{"name":"MAPPING_READER","grants":[
+		{"accessTag":"identity","permissions":["case:read","alert:read"]}]}]}`
+	rolePreview, _ := previewPolicyJSON(t, router, adminToken, 1, rolePolicy)
+	applyPolicyJSON(t, router, adminToken, 1, rolePreview.Fingerprint, rolePolicy)
+	const detHistRules = `[{"detectionId":"det-hist","detectionVersion":"1.0.0","accessTags":["identity","hr"]}]`
+	previewResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/preview", adminToken,
+		`{"rules":`+detHistRules+`}`)
+	if previewResponse.code != http.StatusOK {
+		t.Fatalf("mapping preview = %d: %s", previewResponse.code, previewResponse.body)
+	}
+	var mappingPreview historicalMappingPreviewBody
+	decodeJSONBytes(t, previewResponse.body, &mappingPreview)
+	if mappingPreview.State != "PREVIEW" || mappingPreview.Revision != 2 ||
+		mappingPreview.Fingerprint == "" || len(mappingPreview.Rules) != 1 ||
+		mappingPreview.Rules[0].UnresolvedAlerts != 1 ||
+		mappingPreview.Rules[0].UnresolvedCases != 1 ||
+		mappingPreview.Rules[0].ExcludedAlerts != 3 ||
+		!slices.Equal(mappingPreview.Rules[0].AccessTags, []string{"hr", "identity"}) ||
+		mappingPreview.UncoveredAlerts != 5 || mappingPreview.ResolvableCases != 1 ||
+		mappingPreview.RemainingUnresolvedCases != 1 {
+		t.Fatalf("mapping preview = %+v, want bound rev2 with one eligible and three excluded alerts", mappingPreview)
+	}
+	if snapshot := readMappingAlert(t, database, histAlert); snapshot.Classification != "UNCLASSIFIED" || len(snapshot.Tags) != 0 {
+		t.Errorf("preview rewrote historical alert = %+v", snapshot)
+	}
+	if auditCount := countHistoricalMappingAuditEvents(t, database); auditCount != 0 {
+		t.Errorf("preview wrote %d mapping audit events", auditCount)
+	}
+	if count := countTableRows(t, database, "access_historical_mapping_applications"); count != 0 {
+		t.Errorf("preview wrote %d mapping applications", count)
+	}
+
+	for _, test := range []struct {
+		name string
+		body string
+	}{
+		{"missing rules", `{}`},
+		{"missing access tags", `{"rules":[{"detectionId":"det-hist","detectionVersion":"1.0.0"}]}`},
+		{"invalid version", `{"rules":[{"detectionId":"det-hist","detectionVersion":"1.0","accessTags":["identity"]}]}`},
+		{"invalid tag", `{"rules":[{"detectionId":"det-hist","detectionVersion":"1.0.0","accessTags":["Identity"]}]}`},
+		{"duplicate rules", `{"rules":[{"detectionId":"det-hist","detectionVersion":"1.0.0","accessTags":["identity"]},{"detectionId":"det-hist","detectionVersion":"1.0.0","accessTags":["hr"]}]}`},
+		{"unknown field", `{"rules":[],"extra":true}`},
+	} {
+		t.Run("preview "+test.name, func(t *testing.T) {
+			response := postJSON(t, router,
+				"/api/v1/access-policy/historical-mappings/preview", adminToken, test.body)
+			if response.code != http.StatusBadRequest ||
+				!strings.Contains(string(response.body), "VALIDATION_ERROR") {
+				t.Errorf("mapping preview %s = %d: %s", test.name, response.code, response.body)
+			}
+		})
+	}
+	for _, test := range []struct {
+		name string
+		body string
+	}{
+		{"missing confirmation", fmt.Sprintf(
+			`{"expectedRevision":2,"previewFingerprint":%q,"rules":%s}`, mappingPreview.Fingerprint, detHistRules)},
+		{"false confirmation", fmt.Sprintf(
+			`{"expectedRevision":2,"previewFingerprint":%q,"rules":%s,"confirmClassification":false}`, mappingPreview.Fingerprint, detHistRules)},
+		{"missing rules", fmt.Sprintf(
+			`{"expectedRevision":2,"previewFingerprint":%q,"confirmClassification":true}`, mappingPreview.Fingerprint)},
+		{"invalid tags", fmt.Sprintf(
+			`{"expectedRevision":2,"previewFingerprint":%q,"rules":[{"detectionId":"det-hist","detectionVersion":"1.0.0","accessTags":["Identity"]}],"confirmClassification":true}`, mappingPreview.Fingerprint)},
+		{"duplicate rules", fmt.Sprintf(
+			`{"expectedRevision":2,"previewFingerprint":%q,"rules":[{"detectionId":"det-hist","detectionVersion":"1.0.0","accessTags":["identity"]},{"detectionId":"det-hist","detectionVersion":"1.0.0","accessTags":["hr"]}],"confirmClassification":true}`, mappingPreview.Fingerprint)},
+		{"missing expected revision", fmt.Sprintf(
+			`{"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`, mappingPreview.Fingerprint, detHistRules)},
+		{"zero expected revision", fmt.Sprintf(
+			`{"expectedRevision":0,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`, mappingPreview.Fingerprint, detHistRules)},
+		{"missing fingerprint", fmt.Sprintf(
+			`{"expectedRevision":2,"rules":%s,"confirmClassification":true}`, detHistRules)},
+		{"unknown field", fmt.Sprintf(
+			`{"expectedRevision":2,"previewFingerprint":%q,"rules":%s,"confirmClassification":true,"extra":true}`, mappingPreview.Fingerprint, detHistRules)},
+	} {
+		t.Run("apply "+test.name, func(t *testing.T) {
+			response := postJSON(t, router,
+				"/api/v1/access-policy/historical-mappings/apply", adminToken, test.body)
+			if response.code != http.StatusBadRequest ||
+				!strings.Contains(string(response.body), "VALIDATION_ERROR") {
+				t.Errorf("mapping apply %s = %d: %s", test.name, response.code, response.body)
+			}
+		})
+	}
+	if count := countTableRows(t, database, "access_historical_mapping_applications"); count != 0 {
+		t.Errorf("invalid apply wrote %d mapping applications", count)
+	}
+	if snapshot := readMappingAlert(t, database, histAlert); snapshot.Classification != "UNCLASSIFIED" {
+		t.Errorf("invalid apply changed historical alert = %+v", snapshot)
+	}
+
+	const secondPolicy = `{"version":1,"roles":[
+		{"name":"MAPPING_READER","grants":[{"accessTag":"identity","permissions":["case:read","alert:read"]}]},
+		{"name":"MAPPING_REVIEWER","grants":[]}
+	]}`
+	secondPreview, _ := previewPolicyJSON(t, router, adminToken, 2, secondPolicy)
+	applyPolicyJSON(t, router, adminToken, 2, secondPreview.Fingerprint, secondPolicy)
+	staleRevisionResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, fmt.Sprintf(
+			`{"expectedRevision":2,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`,
+			mappingPreview.Fingerprint, detHistRules))
+	if staleRevisionResponse.code != http.StatusConflict ||
+		!strings.Contains(string(staleRevisionResponse.body), "VERSION_CONFLICT") {
+		t.Errorf("apply after policy revision change = %d: %s",
+			staleRevisionResponse.code, staleRevisionResponse.body)
+	}
+	if snapshot := readMappingAlert(t, database, histAlert); snapshot.Classification != "UNCLASSIFIED" {
+		t.Errorf("stale revision apply changed historical alert = %+v", snapshot)
+	}
+
+	freshPreviewResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/preview", adminToken,
+		`{"rules":`+detHistRules+`}`)
+	if freshPreviewResponse.code != http.StatusOK {
+		t.Fatalf("fresh mapping preview = %d: %s", freshPreviewResponse.code, freshPreviewResponse.body)
+	}
+	var currentPreview historicalMappingPreviewBody
+	decodeJSONBytes(t, freshPreviewResponse.body, &currentPreview)
+	if currentPreview.Revision != 3 || currentPreview.Fingerprint == "" ||
+		currentPreview.Fingerprint == mappingPreview.Fingerprint {
+		t.Fatalf("fresh mapping preview = %+v, want new fingerprint at revision 3", currentPreview)
+	}
+	wrongFingerprint := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, fmt.Sprintf(
+			`{"expectedRevision":3,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`,
+			strings.Repeat("a", 64), detHistRules))
+	if wrongFingerprint.code != http.StatusConflict ||
+		!strings.Contains(string(wrongFingerprint.body), "VERSION_CONFLICT") {
+		t.Errorf("apply with wrong fingerprint = %d: %s", wrongFingerprint.code, wrongFingerprint.body)
+	}
+	wrongRevision := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, fmt.Sprintf(
+			`{"expectedRevision":2,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`,
+			currentPreview.Fingerprint, detHistRules))
+	if wrongRevision.code != http.StatusConflict ||
+		!strings.Contains(string(wrongRevision.body), "VERSION_CONFLICT") {
+		t.Errorf("apply with wrong revision = %d: %s", wrongRevision.code, wrongRevision.body)
+	}
+	if err := database.Exec(
+		"UPDATE alerts SET version = version + 1 WHERE id = ?", histAlert).Error; err != nil {
+		t.Fatalf("change mapping target version: %v", err)
+	}
+	changedTarget := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, fmt.Sprintf(
+			`{"expectedRevision":3,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`,
+			currentPreview.Fingerprint, detHistRules))
+	if changedTarget.code != http.StatusConflict ||
+		!strings.Contains(string(changedTarget.body), "VERSION_CONFLICT") {
+		t.Errorf("apply after target change = %d: %s", changedTarget.code, changedTarget.body)
+	}
+	if snapshot := readMappingAlert(t, database, histAlert); snapshot.Classification != "UNCLASSIFIED" {
+		t.Errorf("changed-target apply changed historical alert = %+v", snapshot)
+	}
+	changedPreviewResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/preview", adminToken,
+		`{"rules":`+detHistRules+`}`)
+	if changedPreviewResponse.code != http.StatusOK {
+		t.Fatalf("changed-target mapping preview = %d: %s", changedPreviewResponse.code, changedPreviewResponse.body)
+	}
+	previousFingerprint := currentPreview.Fingerprint
+	decodeJSONBytes(t, changedPreviewResponse.body, &currentPreview)
+	if currentPreview.Fingerprint == previousFingerprint {
+		t.Errorf("mapping preview fingerprint did not change after target version update")
+	}
+
+	const rollbackRules = `[{"detectionId":"det-rollback","detectionVersion":"1.0.0","accessTags":["identity"]}]`
+	rollbackPreviewResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/preview", adminToken,
+		`{"rules":`+rollbackRules+`}`)
+	if rollbackPreviewResponse.code != http.StatusOK {
+		t.Fatalf("rollback mapping preview = %d: %s", rollbackPreviewResponse.code, rollbackPreviewResponse.body)
+	}
+	var rollbackPreview historicalMappingPreviewBody
+	decodeJSONBytes(t, rollbackPreviewResponse.body, &rollbackPreview)
+	if rollbackPreview.Rules[0].UnresolvedAlerts != 1 {
+		t.Fatalf("rollback mapping preview = %+v, want one eligible alert", rollbackPreview)
+	}
+	if err := database.Exec(`
+		CREATE FUNCTION fail_historical_mapping_api() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.event_name = 'simple_siem.access.historical_mapping_classified' THEN
+				RAISE EXCEPTION 'mapping audit unavailable';
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql`).Error; err != nil {
+		t.Fatalf("create historical mapping audit failure function: %v", err)
+	}
+	if err := database.Exec(`
+		CREATE TRIGGER fail_historical_mapping_api_trigger BEFORE INSERT ON audit_events
+		FOR EACH ROW EXECUTE FUNCTION fail_historical_mapping_api()`).Error; err != nil {
+		t.Fatalf("create historical mapping audit failure trigger: %v", err)
+	}
+	failedApply := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, fmt.Sprintf(
+			`{"expectedRevision":3,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`,
+			rollbackPreview.Fingerprint, rollbackRules))
+	if failedApply.code != http.StatusServiceUnavailable ||
+		!strings.Contains(string(failedApply.body), "AUDIT_UNAVAILABLE") {
+		t.Errorf("mapping apply with audit failure = %d: %s", failedApply.code, failedApply.body)
+	}
+	if snapshot := readMappingAlert(t, database, rollbackAlert); snapshot.Classification != "UNCLASSIFIED" || len(snapshot.Tags) != 0 {
+		t.Errorf("audit failure left alert changed = %+v", snapshot)
+	}
+	if count := countTableRows(t, database, "access_historical_mapping_applications"); count != 0 {
+		t.Errorf("audit failure left %d mapping applications", count)
+	}
+	if count := countTableRows(t, database, "access_historical_mapping_targets"); count != 0 {
+		t.Errorf("audit failure left %d mapping targets", count)
+	}
+	if count := countHistoricalMappingAuditEvents(t, database); count != 0 {
+		t.Errorf("audit failure left %d mapping audit events", count)
+	}
+	if err := database.Exec("DROP TRIGGER fail_historical_mapping_api_trigger ON audit_events").Error; err != nil {
+		t.Fatalf("drop historical mapping audit failure trigger: %v", err)
+	}
+
+	beforeApply, _ := getPolicySnapshot(t, router, adminToken)
+	grantsBefore := countTableRows(t, database, "access_grants")
+	applyBody := fmt.Sprintf(
+		`{"expectedRevision":3,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`,
+		currentPreview.Fingerprint, detHistRules)
+	applyResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, applyBody)
+	if applyResponse.code != http.StatusOK {
+		t.Fatalf("mapping apply = %d: %s", applyResponse.code, applyResponse.body)
+	}
+	assertNoStoreForBody(t, applyResponse.header)
+	var applied historicalMappingApplyBody
+	decodeJSONBytes(t, applyResponse.body, &applied)
+	if applied.Replayed || applied.ClassifiedAlerts != 1 || len(applied.Rules) != 1 ||
+		applied.Rules[0].DetectionID != "det-hist" ||
+		applied.Rules[0].DetectionVersion != "1.0.0" ||
+		!slices.Equal(applied.Rules[0].AccessTags, []string{"hr", "identity"}) ||
+		applied.Rules[0].ClassifiedAlerts != 1 {
+		t.Errorf("mapping apply result = %+v, want one classified alert with canonical tags", applied)
+	}
+	if applied.Snapshot.State != "PREVIEW" || applied.Snapshot.Revision != 3 ||
+		len(applied.Snapshot.Policy.Roles) != 2 ||
+		applied.Snapshot.ActivationPreview.UnresolvedAlerts != beforeApply.ActivationPreview.UnresolvedAlerts-1 ||
+		applied.Snapshot.ActivationPreview.UnresolvedCases != beforeApply.ActivationPreview.UnresolvedCases-1 ||
+		applied.Snapshot.ActivationPreview.Fingerprint == beforeApply.ActivationPreview.Fingerprint {
+		t.Errorf("mapping apply snapshot = %+v, want refreshed PREVIEW activation preview without revision change", applied.Snapshot)
+	}
+	if countTableRows(t, database, "access_grants") != grantsBefore {
+		t.Error("mapping apply changed access grants")
+	}
+	classified := readMappingAlert(t, database, histAlert)
+	if classified.Classification != "CLASSIFIED" || !slices.Equal(classified.Tags, []string{"hr", "identity"}) {
+		t.Errorf("historical alert after apply = %+v, want CLASSIFIED [hr identity]", classified)
+	}
+	for _, unchanged := range []struct {
+		name string
+		id   string
+		want mappingAlertSnapshot
+	}{
+		{"new unclassified", newAlert, mappingAlertSnapshot{Classification: "UNCLASSIFIED", Tags: []string{}}},
+		{"tagged legacy", taggedAlert, mappingAlertSnapshot{Classification: "UNCLASSIFIED", Tags: []string{"identity"}}},
+		{"invalid legacy", invalidAlert, mappingAlertSnapshot{Classification: "INVALID", Tags: []string{}}},
+		{"malformed legacy", malformedAlert, mappingAlertSnapshot{Classification: "UNCLASSIFIED", Tags: []string{}}},
+		{"rollback legacy", rollbackAlert, mappingAlertSnapshot{Classification: "UNCLASSIFIED", Tags: []string{}}},
+	} {
+		got := readMappingAlert(t, database, unchanged.id)
+		if got.Classification != unchanged.want.Classification ||
+			!slices.Equal(got.Tags, unchanged.want.Tags) {
+			t.Errorf("%s alert after apply = %+v, want %+v", unchanged.name, got, unchanged.want)
+		}
+	}
+	if countTableRows(t, database, "access_historical_mapping_applications") != 1 ||
+		countTableRows(t, database, "access_historical_mapping_targets") != 1 ||
+		countHistoricalMappingAuditEvents(t, database) != 1 {
+		t.Error("mapping apply did not write exactly one application, target and audit event")
+	}
+
+	replayResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, applyBody)
+	if replayResponse.code != http.StatusOK {
+		t.Fatalf("mapping replay = %d: %s", replayResponse.code, replayResponse.body)
+	}
+	var replayed historicalMappingApplyBody
+	decodeJSONBytes(t, replayResponse.body, &replayed)
+	if !replayed.Replayed || replayed.ClassifiedAlerts != 1 ||
+		replayed.Snapshot.ActivationPreview.Fingerprint != applied.Snapshot.ActivationPreview.Fingerprint ||
+		replayed.Snapshot.Revision != applied.Snapshot.Revision {
+		t.Errorf("mapping replay = %+v, want idempotent replay with refreshed preview", replayed)
+	}
+	if countTableRows(t, database, "access_historical_mapping_applications") != 1 ||
+		countTableRows(t, database, "access_historical_mapping_targets") != 1 ||
+		countHistoricalMappingAuditEvents(t, database) != 1 {
+		t.Error("mapping replay wrote extra records or audit events")
+	}
+
+	staleActivation := postJSON(t, router, "/api/v1/access-policy/activate", adminToken, fmt.Sprintf(
+		`{"expectedRevision":3,"previewFingerprint":%q,"confirmAccessLoss":true,"confirmWritersUpgraded":true}`,
+		beforeApply.ActivationPreview.Fingerprint))
+	if staleActivation.code != http.StatusConflict ||
+		!strings.Contains(string(staleActivation.body), "VERSION_CONFLICT") {
+		t.Errorf("activation with pre-mapping preview = %d: %s", staleActivation.code, staleActivation.body)
+	}
+
+	rollbackFreshResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/preview", adminToken,
+		`{"rules":`+rollbackRules+`}`)
+	if rollbackFreshResponse.code != http.StatusOK {
+		t.Fatalf("fresh rollback mapping preview = %d: %s", rollbackFreshResponse.code, rollbackFreshResponse.body)
+	}
+	decodeJSONBytes(t, rollbackFreshResponse.body, &rollbackPreview)
+	rollbackApply := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, fmt.Sprintf(
+			`{"expectedRevision":3,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`,
+			rollbackPreview.Fingerprint, rollbackRules))
+	if rollbackApply.code != http.StatusOK {
+		t.Fatalf("rollback mapping apply = %d: %s", rollbackApply.code, rollbackApply.body)
+	}
+	var rollbackApplied historicalMappingApplyBody
+	decodeJSONBytes(t, rollbackApply.body, &rollbackApplied)
+	if rollbackApplied.Replayed || rollbackApplied.ClassifiedAlerts != 1 ||
+		rollbackApplied.Snapshot.ActivationPreview.UnresolvedAlerts != 4 ||
+		rollbackApplied.Snapshot.ActivationPreview.UnresolvedCases != 0 {
+		t.Errorf("rollback mapping apply = %+v, want one classified alert and four remaining unresolved alerts", rollbackApplied)
+	}
+	rollbackSnapshot := readMappingAlert(t, database, rollbackAlert)
+	if rollbackSnapshot.Classification != "CLASSIFIED" ||
+		!slices.Equal(rollbackSnapshot.Tags, []string{"identity"}) {
+		t.Errorf("rollback alert after apply = %+v, want CLASSIFIED [identity]", rollbackSnapshot)
+	}
+	if countTableRows(t, database, "access_historical_mapping_applications") != 2 ||
+		countTableRows(t, database, "access_historical_mapping_targets") != 2 ||
+		countHistoricalMappingAuditEvents(t, database) != 2 {
+		t.Error("second mapping apply did not write exactly one more application, target and audit event")
+	}
+
+	const missingRules = `[{"detectionId":"det-missing","detectionVersion":"9.9.9","accessTags":["identity"]}]`
+	missingPreviewResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/preview", adminToken,
+		`{"rules":`+missingRules+`}`)
+	if missingPreviewResponse.code != http.StatusOK {
+		t.Fatalf("missing-rule mapping preview = %d: %s", missingPreviewResponse.code, missingPreviewResponse.body)
+	}
+	var missingPreview historicalMappingPreviewBody
+	decodeJSONBytes(t, missingPreviewResponse.body, &missingPreview)
+	noEligible := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, fmt.Sprintf(
+			`{"expectedRevision":3,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`,
+			missingPreview.Fingerprint, missingRules))
+	if noEligible.code != http.StatusConflict ||
+		!strings.Contains(string(noEligible.body), "STATE_CONFLICT") ||
+		!strings.Contains(string(noEligible.body), "no eligible") {
+		t.Errorf("mapping apply with no eligible alerts = %d: %s", noEligible.code, noEligible.body)
+	}
+
+	activationResponse := postJSON(t, router, "/api/v1/access-policy/activate", adminToken, fmt.Sprintf(
+		`{"expectedRevision":3,"previewFingerprint":%q,"confirmAccessLoss":true,"confirmWritersUpgraded":true}`,
+		rollbackApplied.Snapshot.ActivationPreview.Fingerprint))
+	if activationResponse.code != http.StatusOK {
+		t.Fatalf("activate after mappings = %d: %s", activationResponse.code, activationResponse.body)
+	}
+	activated := decodePolicySnapshot(t, activationResponse.body)
+	if activated.State != "ACTIVE" || activated.Revision != 4 {
+		t.Errorf("activated after mappings = %+v, want ACTIVE revision 4", activated)
+	}
+	activePreviewResponse := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/preview", adminToken,
+		`{"rules":`+detHistRules+`}`)
+	if activePreviewResponse.code != http.StatusOK {
+		t.Fatalf("active mapping preview = %d: %s", activePreviewResponse.code, activePreviewResponse.body)
+	}
+	var activePreview historicalMappingPreviewBody
+	decodeJSONBytes(t, activePreviewResponse.body, &activePreview)
+	if activePreview.State != "ACTIVE" || activePreview.Revision != 4 {
+		t.Errorf("active mapping preview = %+v, want ACTIVE revision 4", activePreview)
+	}
+	activeApply := postJSON(t, router,
+		"/api/v1/access-policy/historical-mappings/apply", adminToken, fmt.Sprintf(
+			`{"expectedRevision":4,"previewFingerprint":%q,"rules":%s,"confirmClassification":true}`,
+			activePreview.Fingerprint, detHistRules))
+	if activeApply.code != http.StatusConflict ||
+		!strings.Contains(string(activeApply.body), "STATE_CONFLICT") ||
+		!strings.Contains(string(activeApply.body), "PREVIEW") {
+		t.Errorf("mapping apply in ACTIVE = %d: %s", activeApply.code, activeApply.body)
+	}
+	if countHistoricalMappingAuditEvents(t, database) != 2 {
+		t.Error("refused ACTIVE mapping apply wrote audit events")
+	}
+	if afterActive := readMappingAlert(t, database, histAlert); afterActive.Classification != "CLASSIFIED" {
+		t.Errorf("ACTIVE refusal changed classified alert = %+v", afterActive)
+	}
+	finalState, _ := getPolicySnapshot(t, router, adminToken)
+	if finalState.State != "ACTIVE" || finalState.Revision != 4 {
+		t.Errorf("policy after ACTIVE mapping refusal = %+v, want ACTIVE revision 4", finalState)
+	}
+
+	var auditRows []struct {
+		ActorID    string `gorm:"column:actor_id"`
+		Action     string `gorm:"column:action"`
+		TargetType string `gorm:"column:target_type"`
+		TargetID   string `gorm:"column:target_id"`
+		Changes    string `gorm:"column:changes"`
+	}
+	if err := database.Raw(`
+		SELECT actor_id::text AS actor_id, action, target_type, target_id, changes::text AS changes
+		FROM audit_events
+		WHERE event_name = 'simple_siem.access.historical_mapping_classified'
+		ORDER BY created_at, id`).Scan(&auditRows).Error; err != nil {
+		t.Fatalf("read historical mapping audit: %v", err)
+	}
+	if len(auditRows) != 2 {
+		t.Fatalf("historical mapping audit rows = %d, want 2", len(auditRows))
+	}
+	for _, row := range auditRows {
+		var changes map[string]any
+		if err := json.Unmarshal([]byte(row.Changes), &changes); err != nil {
+			t.Fatalf("decode mapping audit changes %s: %v", row.Changes, err)
+		}
+		if row.ActorID != admin.UserID || row.Action != "classify_historical_alerts" ||
+			row.TargetType != "ACCESS_POLICY" || row.TargetID != "access_policy" ||
+			changes["classifiedAlerts"] != float64(1) ||
+			changes["previewRevision"] != float64(3) {
+			t.Errorf("historical mapping audit row = %+v changes %+v", row, changes)
+		}
 	}
 }

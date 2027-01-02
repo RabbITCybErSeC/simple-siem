@@ -1065,16 +1065,6 @@ func insertAlertWith(db *gorm.DB, seed alertSeed) (string, error) {
 		seed.DetectionVersion = "1.0.0"
 	}
 	var alertID string
-	if seed.Legacy {
-		err := db.Raw(`
-			INSERT INTO alerts (detection_id, detection_version, identity_hash, identity_schema_version,
-			                    identity, subject, summary, severity, status, coalescing,
-			                    first_event_at, last_event_at, evidence_count, occurrence_count)
-			VALUES (?, ?, gen_random_uuid()::text, 1, '{}'::jsonb, '{}'::jsonb, 'Seed alert', 'HIGH',
-			        'OPEN', false, now() - interval '5 minutes', now(), 1, 1)
-			RETURNING id::text`, seed.DetectionID, seed.DetectionVersion).Scan(&alertID).Error
-		return alertID, err
-	}
 	classification := seed.Classification
 	if classification == "" {
 		classification = string(access.ClassificationUnclassified)
@@ -1091,10 +1081,10 @@ func insertAlertWith(db *gorm.DB, seed alertSeed) (string, error) {
 		INSERT INTO alerts (detection_id, detection_version, identity_hash, identity_schema_version,
 		                    identity, subject, summary, severity, status, coalescing,
 		                    first_event_at, last_event_at, evidence_count, occurrence_count,
-		                    access_classification, access_tags)
+		                    access_classification, access_tags, access_legacy_snapshot)
 		VALUES (?, ?, gen_random_uuid()::text, 1, '{}'::jsonb, '{}'::jsonb, 'Seed alert', 'HIGH',
-		        'OPEN', false, now() - interval '5 minutes', now(), 1, 1, ?, ?::jsonb)
-		RETURNING id::text`, seed.DetectionID, seed.DetectionVersion, classification, string(encoded)).Scan(&alertID).Error
+		        'OPEN', false, now() - interval '5 minutes', now(), 1, 1, ?, ?::jsonb, ?)
+		RETURNING id::text`, seed.DetectionID, seed.DetectionVersion, classification, string(encoded), seed.Legacy).Scan(&alertID).Error
 	return alertID, err
 }
 
