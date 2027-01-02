@@ -463,7 +463,7 @@ func ReplaceGrants(ctx context.Context, database *gorm.DB, actorUserID string, e
 			Action:        "replace_grants",
 			Changes:       changes,
 		}); err != nil {
-			return fmt.Errorf("record access policy audit: %w", err)
+			return fmt.Errorf("%w: %v", ErrPolicyAuditUnavailable, err)
 		}
 		return nil
 	})

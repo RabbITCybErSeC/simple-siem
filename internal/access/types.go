@@ -36,7 +36,12 @@ const (
 	ResourceCase  = "CASE"
 	ResourceAlert = "ALERT"
 
+	PolicyVersion          = 1
+	MaxRoleNameLength      = 64
 	MaxTagLength           = 64
+	MaxPolicyYAMLBytes     = 32 << 10
+	MaxPolicyRoles         = 100
+	MaxPolicyGrants        = 1000
 	MaxRecoveryReasonRunes = 500
 )
 
@@ -44,6 +49,12 @@ var (
 	ErrInvalidTag               = errors.New("invalid access tag")
 	ErrInvalidAction            = errors.New("invalid access action")
 	ErrInvalidPolicy            = errors.New("invalid access policy")
+	ErrInvalidPolicyYAML        = errors.New("invalid access policy YAML")
+	ErrUnsupportedPolicyVersion = errors.New("unsupported access policy version")
+	ErrPolicyTooLarge           = errors.New("access policy exceeds size limit")
+	ErrRoleInUse                = errors.New("role is assigned to users")
+	ErrPolicyUnchanged          = errors.New("access policy has no changes")
+	ErrPolicyAuditUnavailable   = errors.New("policy audit is unavailable")
 	ErrRevisionConflict         = errors.New("access policy revision is stale")
 	ErrUnknownRole              = errors.New("unknown role")
 	ErrGrantExceedsCeiling      = errors.New("grant exceeds built-in role ceiling")
@@ -77,6 +88,72 @@ type Grant struct {
 	Role       string
 	AccessTag  string
 	Permission Action
+}
+
+// TagGrants is the YAML/JSON grouping of permissions for one access tag.
+type TagGrants struct {
+	AccessTag   string   `json:"accessTag" yaml:"accessTag"`
+	Permissions []Action `json:"permissions" yaml:"permissions"`
+}
+
+// RolePolicy is one role in the versioned policy document. Built-in roles
+// keep their seeded global permissions; custom roles derive their global
+// permissions from these scoped grants.
+type RolePolicy struct {
+	Name   string      `json:"name" yaml:"name"`
+	Grants []TagGrants `json:"grants" yaml:"grants"`
+}
+
+// Policy is the versioned role and scoped-grant document exchanged as YAML and
+// edited in the console. It never contains identities or credentials.
+type Policy struct {
+	Version int          `json:"version" yaml:"version"`
+	Roles   []RolePolicy `json:"roles" yaml:"roles"`
+}
+
+// PolicyDiff describes the roles and grants added or removed by a proposal.
+type PolicyDiff struct {
+	AddedRoles    []string
+	RemovedRoles  []string
+	AddedGrants   []Grant
+	RemovedGrants []Grant
+}
+
+// IsEmpty reports whether the proposal leaves the stored policy unchanged.
+func (diff PolicyDiff) IsEmpty() bool {
+	return len(diff.AddedRoles) == 0 && len(diff.RemovedRoles) == 0 &&
+		len(diff.AddedGrants) == 0 && len(diff.RemovedGrants) == 0
+}
+
+// PolicyAccountImpact is one active account whose effective scoped grants
+// would change if a proposed policy were applied.
+type PolicyAccountImpact struct {
+	UserID        string
+	DisplayName   string
+	Roles         []string
+	AddedGrants   []Grant
+	RemovedGrants []Grant
+}
+
+// PolicyPreview is a read-only preview of a staged policy change, bound to
+// the current policy revision and the proposed document.
+type PolicyPreview struct {
+	State            PolicyState
+	Current          Policy
+	Proposed         Policy
+	Stale            bool
+	Diff             PolicyDiff
+	AffectedAccounts []PolicyAccountImpact
+	Fingerprint      string
+}
+
+// PolicyActor is the authenticated administrator and request metadata of a
+// policy write or activation.
+type PolicyActor struct {
+	UserID    string
+	SessionID string
+	RequestID string
+	SourceIP  net.IP
 }
 
 // PolicyState is the singleton staged access policy.
@@ -123,6 +200,15 @@ type AffectedAccount struct {
 	DisplayName   string
 	Roles         []string
 	DeniedActions []Action
+}
+
+// PolicySnapshot is a consistent read of the staged policy, its bounded YAML
+// export, and the current activation preview at one database snapshot.
+type PolicySnapshot struct {
+	State   PolicyState
+	Policy  Policy
+	YAML    string
+	Preview Preview
 }
 
 // Preview is the read-only PREVIEW report bound to one policy revision.

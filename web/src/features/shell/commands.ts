@@ -17,6 +17,7 @@ export interface ShellCommandContext {
   canReadDetections?: boolean;
   canReadUsers?: boolean;
   canRecover?: boolean;
+  canManagePolicy?: boolean;
   onNavigate: (path: string) => void;
   onThemeChange: (preference: ThemePreference) => void;
   onTimeZoneChange: (setting: TimeZoneSetting) => void;
@@ -118,6 +119,26 @@ export function buildShellCommands(
             keywords: ["admin", "recovery", "audited", "unclassified"],
             movesFocus: true,
             run: () => context.onNavigate("/admin/recovery"),
+          },
+        ]
+      : []),
+    ...(context.canManagePolicy === true
+      ? [
+          {
+            id: "go-roles",
+            label: "Go to Roles",
+            group: "Navigation" as const,
+            keywords: ["admin", "roles", "grants", "access", "tags"],
+            movesFocus: true,
+            run: () => context.onNavigate("/admin/roles"),
+          },
+          {
+            id: "go-policy",
+            label: "Go to Policy",
+            group: "Navigation" as const,
+            keywords: ["admin", "policy", "yaml", "preview", "activation"],
+            movesFocus: true,
+            run: () => context.onNavigate("/admin/policy"),
           },
         ]
       : []),

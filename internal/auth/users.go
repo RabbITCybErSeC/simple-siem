@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/access"
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
 	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
@@ -192,13 +193,30 @@ func (service *Service) ListRoles(ctx context.Context) ([]RoleWithPermissions, e
 	if err != nil {
 		return nil, fmt.Errorf("list roles: %w", err)
 	}
+	grants, err := access.ListGrants(ctx, service.database)
+	if err != nil {
+		return nil, err
+	}
+	grantsByRole := make(map[string][]RoleGrant)
+	for _, grant := range grants {
+		grantsByRole[grant.Role] = append(grantsByRole[grant.Role], RoleGrant{
+			AccessTag:  grant.AccessTag,
+			Permission: string(grant.Permission),
+		})
+	}
 
 	roles := make([]RoleWithPermissions, 0, len(rows))
 	for _, row := range rows {
+		roleGrants := grantsByRole[row.Name]
+		if roleGrants == nil {
+			roleGrants = []RoleGrant{}
+		}
 		roles = append(roles, RoleWithPermissions{
 			Name:        row.Name,
 			Description: row.Description,
 			Permissions: splitNames(row.Permissions),
+			BuiltIn:     access.BuiltinRole(row.Name),
+			Grants:      roleGrants,
 		})
 	}
 	return roles, nil

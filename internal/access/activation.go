@@ -164,7 +164,7 @@ func ActivatePolicy(
 				"unresolvedCases":    preview.UnresolvedCases,
 			},
 		}); err != nil {
-			return fmt.Errorf("record access policy activation audit: %w", err)
+			return fmt.Errorf("%w: %v", ErrPolicyAuditUnavailable, err)
 		}
 		return nil
 	})

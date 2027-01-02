@@ -35,7 +35,13 @@ export type Role =
   | "SECURITY_ENGINEER"
   | "ANALYST"
   | "READ_ONLY"
-  | "SERVICE";
+  | "SERVICE"
+  | (string & {});
+
+export interface RoleGrant {
+  accessTag: string;
+  permissions: string[];
+}
 
 export type UserStatus = "ACTIVE" | "DISABLED" | "INVITED";
 

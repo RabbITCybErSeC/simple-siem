@@ -1,9 +1,11 @@
-import type { User } from "../../api/types";
+import type { RoleGrant, User } from "../../api/types";
 
 export interface RoleDefinition {
   name: string;
   description: string;
   permissions: string[];
+  builtIn?: boolean;
+  grants?: RoleGrant[];
 }
 
 export interface RoleListResponse {

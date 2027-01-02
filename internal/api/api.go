@@ -48,6 +48,7 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 	account := accountHandler{service: dependencies.Auth, logger: dependencies.Logger, policy: policy}
 	auditEvents := auditHandler{database: dependencies.AuditDatabase, logger: dependencies.Logger}
 	recovery := recoveryHandler{database: dependencies.AuditDatabase, auth: dependencies.Auth, logger: dependencies.Logger}
+	policyRoutes := policyHandler{database: dependencies.AuditDatabase, auth: dependencies.Auth, logger: dependencies.Logger}
 	caseHandlers := caseHandler{service: dependencies.Cases, auth: dependencies.Auth, logger: dependencies.Logger}
 	alertHandlers := alertHandler{reader: dependencies.Alerts, logger: dependencies.Logger}
 	v1 := router.Group("/api/v1")
@@ -88,6 +89,12 @@ func NewRouter(dependencies Dependencies) *gin.Engine {
 		requirePermission(dependencies.Auth, dependencies.Logger, "case:read"), recovery.caseRead)
 	authenticated.POST("/recovery/alerts/:alertId",
 		requirePermission(dependencies.Auth, dependencies.Logger, "alert:read"), recovery.alertRead)
+	accessPolicy := authenticated.Group("/access-policy", requireAdmin(dependencies.Auth, dependencies.Logger))
+	accessPolicy.GET("", policyRoutes.get)
+	accessPolicy.POST("/preview", policyRoutes.preview)
+	accessPolicy.POST("/apply", policyRoutes.apply)
+	accessPolicy.POST("/activate", policyRoutes.activate)
+	accessPolicy.POST("/historical-mappings/preview", policyRoutes.historicalMappingPreview)
 
 	caseGroup := authenticated.Group("/cases")
 	caseReads := caseGroup.Group("", requirePermission(dependencies.Auth, dependencies.Logger, "case:read"))

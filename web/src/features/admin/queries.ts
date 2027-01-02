@@ -12,17 +12,19 @@ export const adminQueryKey = ["admin"] as const;
 const USERS_QUERY_KEY = [...adminQueryKey, "users"] as const;
 const ROLES_QUERY_KEY = [...adminQueryKey, "roles"] as const;
 const ME_QUERY_KEY = ["me"] as const;
+const USERS_PAGE_SIZE = 50;
 
 function userDetailKey(userId: string) {
   return [...USERS_QUERY_KEY, "detail", userId] as const;
 }
 
-// shortcut: the user list loads only its first page; add paging controls once
-// the API spec documents GET /users page and pageSize query parameters.
-export function useUsersList() {
+export function useUsersList(page: number) {
   return useQuery({
-    queryKey: [...USERS_QUERY_KEY, "list"],
-    queryFn: () => get<UserListResponse>("/users"),
+    queryKey: [...USERS_QUERY_KEY, "list", page, USERS_PAGE_SIZE],
+    queryFn: () =>
+      get<UserListResponse>(
+        `/users?page=${page}&pageSize=${USERS_PAGE_SIZE}`,
+      ),
   });
 }
 

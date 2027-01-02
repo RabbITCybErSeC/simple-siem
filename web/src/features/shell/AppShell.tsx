@@ -1,10 +1,12 @@
 import {
   ActivityIcon,
+  FileTextIcon,
   Inbox,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
   SearchIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
   UsersIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -50,6 +52,18 @@ const navigationItems: NavigationItem[] = [
     path: "/admin/users",
     icon: UsersIcon,
     permission: "user:read",
+  },
+  {
+    label: "Roles",
+    path: "/admin/roles",
+    icon: ShieldCheckIcon,
+    role: "ADMIN",
+  },
+  {
+    label: "Policy",
+    path: "/admin/policy",
+    icon: FileTextIcon,
+    role: "ADMIN",
   },
   {
     label: "Recovery",
@@ -161,6 +175,7 @@ export function AppShell() {
     canReadDetections,
     canReadUsers,
     canRecover,
+    canManagePolicy: canRecover,
     onNavigate: (path) => {
       void navigate(path);
     },

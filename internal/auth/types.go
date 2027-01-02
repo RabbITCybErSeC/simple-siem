@@ -220,11 +220,20 @@ type UserWithRoles struct {
 	Roles []string
 }
 
-// RoleWithPermissions is one role and the permissions it grants.
+// RoleGrant is one scoped access tag and permission held by a role.
+type RoleGrant struct {
+	AccessTag  string
+	Permission string
+}
+
+// RoleWithPermissions is one role, its global permissions, its built-in
+// status, and its scoped access grants.
 type RoleWithPermissions struct {
 	Name        string
 	Description string
 	Permissions []string
+	BuiltIn     bool
+	Grants      []RoleGrant
 }
 
 type CreateUserRequest struct {

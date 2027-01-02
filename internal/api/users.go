@@ -273,13 +273,38 @@ func (users userHandler) roles(c *gin.Context) {
 
 	data := make([]roleResponse, 0, len(roles))
 	for _, role := range roles {
+		permissions := role.Permissions
+		if permissions == nil {
+			permissions = []string{}
+		}
 		data = append(data, roleResponse{
 			Name:        role.Name,
 			Description: role.Description,
-			Permissions: role.Permissions,
+			Permissions: permissions,
+			BuiltIn:     role.BuiltIn,
+			Grants:      roleGrantResponses(role.Grants),
 		})
 	}
 	c.JSON(http.StatusOK, rolesResponse{Data: data})
+}
+
+func roleGrantResponses(grants []auth.RoleGrant) []roleGrantResponse {
+	byTag := make(map[string][]string)
+	for _, grant := range grants {
+		byTag[grant.AccessTag] = append(byTag[grant.AccessTag], grant.Permission)
+	}
+	tags := make([]string, 0, len(byTag))
+	for tag := range byTag {
+		tags = append(tags, tag)
+	}
+	slices.Sort(tags)
+	responses := make([]roleGrantResponse, 0, len(tags))
+	for _, tag := range tags {
+		permissions := byTag[tag]
+		slices.Sort(permissions)
+		responses = append(responses, roleGrantResponse{AccessTag: tag, Permissions: permissions})
+	}
+	return responses
 }
 
 func (users userHandler) assignRole(c *gin.Context) {

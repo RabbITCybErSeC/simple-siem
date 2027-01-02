@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -237,6 +238,19 @@ func requirePermission(service *auth.Service, logger *slog.Logger, permissions .
 				continue
 			}
 			denyPermission(c, service, logger, actor, permissions...)
+			return
+		}
+		c.Next()
+	}
+}
+
+// requireAdmin rejects policy administration routes for any actor that does
+// not hold the ADMIN role, regardless of other permissions.
+func requireAdmin(service *auth.Service, logger *slog.Logger) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		actor := c.MustGet(ActorKey).(auth.Actor)
+		if !slices.Contains(actor.Roles, auth.RoleAdmin) {
+			denyPermission(c, service, logger, actor, "role:admin")
 			return
 		}
 		c.Next()

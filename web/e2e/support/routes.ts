@@ -91,7 +91,7 @@ const ROUTES = [
   route("POST /me/sessions/:sessionId/revoke"),
   route("GET /me/login-history", ["page", "pageSize"]),
 
-  route("GET /users"),
+  route("GET /users", ["status", "page", "pageSize"]),
   route("POST /users"),
   route("GET /users/:userId"),
   route("PATCH /users/:userId"),
@@ -108,6 +108,12 @@ const ROUTES = [
   route("GET /audit-events/:auditEventId"),
   route("POST /recovery/cases/:caseId"),
   route("POST /recovery/alerts/:alertId"),
+
+  route("GET /access-policy"),
+  route("POST /access-policy/preview"),
+  route("POST /access-policy/apply"),
+  route("POST /access-policy/activate"),
+  route("POST /access-policy/historical-mappings/preview"),
 
   route("GET /cases", CASE_LIST_PARAMETERS),
   route("GET /cases/counts", CASE_COUNT_PARAMETERS),

@@ -254,10 +254,17 @@ type useResetTokenRequest struct {
 	Password string `json:"password"`
 }
 
-type roleResponse struct {
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
+type roleGrantResponse struct {
+	AccessTag   string   `json:"accessTag"`
 	Permissions []string `json:"permissions"`
+}
+
+type roleResponse struct {
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	Permissions []string            `json:"permissions"`
+	BuiltIn     bool                `json:"builtIn"`
+	Grants      []roleGrantResponse `json:"grants"`
 }
 
 type rolesResponse struct {

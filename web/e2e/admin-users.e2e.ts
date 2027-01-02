@@ -8,6 +8,7 @@ import {
   chooseOption,
   expect,
   expectNoSideScroll,
+  injectFault,
   settleTheme,
   signIn,
   TEST_USERS,
@@ -16,6 +17,18 @@ import {
 } from "./support/test.ts";
 
 const TEST_PASSWORD = TEST_USERS.analyst.password;
+const PAGINATION_TARGET_NAME = "Pagination User 51";
+const PAGINATION_TARGET_EMAIL = "pagination.user51@example.test";
+
+interface PaginatedUsers {
+  data: User[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    totalPages: number;
+  };
+}
 
 async function expectAccessibleInBothThemes(page: Page): Promise<void> {
   await page.emulateMedia({ colorScheme: "light" });
@@ -56,6 +69,63 @@ async function signInAs(
     data: { email, password },
   });
   expect(response.status(), `sign in as ${email}`).toBe(200);
+}
+
+async function ensureUserPosition51(
+  request: APIRequestContext,
+): Promise<User> {
+  const secondPageResponse = await request.get(
+    `${API_PREFIX}/users?page=2&pageSize=50`,
+    { headers: BROWSER_HEADERS },
+  );
+  expect(secondPageResponse.status(), "read second user page").toBe(200);
+  const secondPage = (await secondPageResponse.json()) as PaginatedUsers;
+  const existing = secondPage.data.find(
+    (item) => item.email === PAGINATION_TARGET_EMAIL,
+  );
+  if (existing !== undefined) {
+    return existing;
+  }
+
+  const firstPageResponse = await request.get(
+    `${API_PREFIX}/users?page=1&pageSize=1`,
+    { headers: BROWSER_HEADERS },
+  );
+  expect(firstPageResponse.status(), "read user total").toBe(200);
+  const total = ((await firstPageResponse.json()) as PaginatedUsers).pagination
+    .totalItems;
+  expect(total, "room before user 51").toBeLessThanOrEqual(50);
+  const fillersNeeded = 50 - total;
+  for (let start = 0; start < fillersNeeded; start += 10) {
+    const count = Math.min(10, fillersNeeded - start);
+    const created = await Promise.all(
+      Array.from({ length: count }, (_, offset) => {
+        const position = total + start + offset + 1;
+        return request.post(`${API_PREFIX}/users`, {
+          headers: BROWSER_HEADERS,
+          data: {
+            email: `pagination.user${position}@example.test`,
+            displayName: `Pagination User ${position}`,
+            roles: ["READ_ONLY"],
+          },
+        });
+      }),
+    );
+    for (const response of created) {
+      expect(response.status(), "create pagination filler").toBe(201);
+    }
+  }
+
+  const targetResponse = await request.post(`${API_PREFIX}/users`, {
+    headers: BROWSER_HEADERS,
+    data: {
+      email: PAGINATION_TARGET_EMAIL,
+      displayName: PAGINATION_TARGET_NAME,
+      roles: ["READ_ONLY"],
+    },
+  });
+  expect(targetResponse.status(), "create user 51").toBe(201);
+  return (await targetResponse.json()) as User;
 }
 
 test("admin provisions an analyst, revokes access across sessions, and last admin stays protected", async ({
@@ -365,6 +435,203 @@ test("an administrator whose role is removed loses the open users screen on refr
         .getByRole("link", { name: "Users" }),
     ).toHaveCount(0);
     expect(secondGuard.violations, "second admin API contract").toEqual([]);
+  } finally {
+    await secondContext.close();
+  }
+});
+
+test("pages beyond 50 users with keyboard selection, recovery, and narrow layouts", async ({
+  page,
+  request,
+}) => {
+  const listRequests: URL[] = [];
+  page.on("request", (outgoing) => {
+    if (
+      outgoing.method() === "GET" &&
+      new URL(outgoing.url()).pathname === `${API_PREFIX}/users`
+    ) {
+      listRequests.push(new URL(outgoing.url()));
+    }
+  });
+
+  await signIn(request, "admin");
+  const target = await ensureUserPosition51(request);
+  await signIn(page, "admin");
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await page.goto("/admin/users");
+
+  const table = page.getByRole("table", { name: "Users" });
+  await expect(table.getByRole("link", { name: "Ada Admin" })).toBeVisible();
+  await expect(
+    table.getByRole("link", { name: PAGINATION_TARGET_NAME }),
+  ).toHaveCount(0);
+  expect(listRequests[0]?.searchParams.get("page")).toBe("1");
+  expect(listRequests[0]?.searchParams.get("pageSize")).toBe("50");
+  await expect(page.getByText("51 users")).toBeVisible();
+  await expect(page.getByText("Page 1 of 2")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Previous page" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Next page" })).toBeEnabled();
+  await expectNoSideScroll(page, "first user page at 1440px");
+  await expectAccessibleInBothThemes(page);
+
+  await injectFault(
+    page,
+    "GET",
+    `${API_PREFIX}/users`,
+    {
+      status: 500,
+      body: { error: { code: "INTERNAL_ERROR", message: "boom", details: {} } },
+    },
+    { times: 3 },
+  );
+  await page.getByRole("button", { name: "Next page" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/admin\/users\?page=2$/);
+  await expect(page.getByText("Could not load users.")).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(table.getByRole("link", { name: "Ada Admin" })).toHaveCount(0);
+  const retry = page.getByRole("button", { name: "Retry" });
+  await retry.focus();
+  await page.keyboard.press("Enter");
+
+  const targetLink = table.getByRole("link", { name: PAGINATION_TARGET_NAME });
+  await expect(targetLink).toBeVisible();
+  expect(
+    listRequests.some(
+      (url) =>
+        url.searchParams.get("page") === "2" &&
+        url.searchParams.get("pageSize") === "50",
+    ),
+  ).toBe(true);
+  await expect(page.getByText("Page 2 of 2")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Previous page" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Next page" })).toBeDisabled();
+  await expectNoSideScroll(page, "second user page at 1440px");
+  await expectAccessibleInBothThemes(page);
+
+  await targetLink.focus();
+  await page.keyboard.press("Enter");
+  const detail = page.getByRole("region", { name: "User details" });
+  const detailHeading = detail.getByRole("heading", {
+    name: PAGINATION_TARGET_NAME,
+  });
+  await expect(detailHeading).toBeFocused();
+  await expect(page).toHaveURL(
+    new RegExp(`/admin/users\\?page=2&user=${target.id}$`),
+  );
+  await expectNoSideScroll(page, "selected paged user at 1440px");
+  await expectAccessibleInBothThemes(page);
+
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(/\/admin\/users\?page=2$/);
+  await expect(page.getByRole("region", { name: "User details" })).toHaveCount(
+    0,
+  );
+  await expect(targetLink).toBeFocused();
+
+  await page.setViewportSize(VIEWPORTS.phone);
+  await expect(targetLink).toBeVisible();
+  await expectNoSideScroll(page, "second user page at 390px");
+  await expectAccessibleInBothThemes(page);
+  await targetLink.focus();
+  await page.keyboard.press("Enter");
+  await expect(detailHeading).toBeFocused();
+  await expect(page.getByRole("region", { name: "User list" })).toBeHidden();
+  const back = detail.getByRole("button", { name: "Back to users" });
+  await expect(back).toBeVisible();
+  await expectNoSideScroll(page, "paged user detail at 390px");
+  await expectAccessibleInBothThemes(page);
+  await back.focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/admin\/users\?page=2$/);
+  await expect(targetLink).toBeFocused();
+
+  await page.setViewportSize(VIEWPORTS.desktop);
+  await page.getByRole("button", { name: "Previous page" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/admin\/users$/);
+  await expect(table.getByRole("link", { name: "Ada Admin" })).toBeVisible();
+
+  await page.goto("/admin/users?page=3");
+  await expect(page.getByText("No users on this page.")).toBeVisible();
+  await expect(page.getByText("Available pages: 1 to 2.")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Go to first page" }),
+  ).toBeVisible();
+  await expectNoSideScroll(page, "out-of-range user page at 1440px");
+  await expectAccessibleInBothThemes(page);
+  await page.getByRole("button", { name: "Previous page" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/admin\/users\?page=2$/);
+  await expect(table.getByRole("link", { name: PAGINATION_TARGET_NAME })).toBeVisible();
+});
+
+test("a revoked administrator loses cached paged users on refresh", async ({
+  page,
+  browser,
+  request,
+}) => {
+  await signIn(request, "admin");
+  await ensureUserPosition51(request);
+  const created = await request.post(`${API_PREFIX}/users`, {
+    headers: BROWSER_HEADERS,
+    data: {
+      email: "paged.admin@example.test",
+      displayName: "Paged Admin",
+      roles: ["ADMIN"],
+    },
+  });
+  expect(created.status(), "create paged admin").toBe(201);
+  const pagedAdmin = (await created.json()) as User;
+  await activateUser(request, pagedAdmin.id, TEST_PASSWORD);
+
+  await signIn(page, "admin");
+  await page.goto("/admin/users");
+  await expect(
+    page.getByRole("table", { name: "Users" }).getByRole("link", { name: "Ada Admin" }),
+  ).toBeVisible();
+
+  const secondContext = await browser.newContext();
+  const secondPage = await secondContext.newPage();
+  const secondGuard = new ContractGuard(secondPage);
+  try {
+    await signInAs(secondPage, "paged.admin@example.test", TEST_PASSWORD);
+    await secondPage.goto("/admin/users");
+    await expect(
+      secondPage.getByRole("link", { name: "Ada Admin" }),
+    ).toBeVisible();
+    await secondPage.getByRole("button", { name: "Next page" }).click();
+    await expect(secondPage).toHaveURL(/\/admin\/users\?page=2$/);
+    const table = secondPage.getByRole("table", { name: "Users" });
+    await expect(
+      table.getByRole("link", { name: PAGINATION_TARGET_NAME }),
+    ).toBeVisible();
+    await expect(
+      table.getByRole("link", { name: "Paged Admin" }),
+    ).toBeVisible();
+
+    const removed = await request.delete(
+      `${API_PREFIX}/users/${pagedAdmin.id}/roles/ADMIN`,
+      { headers: BROWSER_HEADERS },
+    );
+    expect(removed.status(), "remove paged admin role").toBe(200);
+    await secondPage.getByRole("button", { name: "Refresh users" }).click();
+    await expect(
+      secondPage.getByText("You do not have permission to view users."),
+    ).toBeVisible();
+    await expect(
+      secondPage.getByRole("table", { name: "Users" }),
+    ).toHaveCount(0);
+    await expect(
+      secondPage.getByRole("link", { name: PAGINATION_TARGET_NAME }),
+    ).toHaveCount(0);
+    await expect(
+      secondPage
+        .getByRole("navigation", { name: "Main" })
+        .getByRole("link", { name: "Users" }),
+    ).toHaveCount(0);
+    expect(secondGuard.violations, "paged admin API contract").toEqual([]);
   } finally {
     await secondContext.close();
   }

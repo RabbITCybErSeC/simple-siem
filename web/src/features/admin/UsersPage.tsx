@@ -1,6 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeftIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   PlusIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
@@ -59,7 +61,10 @@ interface AdminActionFailure {
 interface UserListTableProps {
   data: UserListResponse | undefined;
   loading: boolean;
+  fetching: boolean;
+  page: number;
   selectedUserId: string | undefined;
+  onPageChange: (page: number) => void;
   onRetry: () => void;
 }
 
@@ -73,6 +78,7 @@ interface DetailPanelProps {
   rolesFailed: boolean;
   onRetryRoles: () => void;
   permissions: string[];
+  scopedAccess: { accessTag: string; permissions: string[] }[];
   availableRoles: RoleDefinition[];
   roleToAssign: string;
   onRoleToAssignChange: (role: string) => void;
@@ -95,6 +101,7 @@ interface DetailPanelProps {
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_USER_PAGE = 100_000;
 const SKELETON_ROWS = 5;
 
 const STATUS_LABELS: Record<UserStatus, string> = {
@@ -160,6 +167,7 @@ function UsersAdminWorkspace({
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const page = parseUserPage(location.search);
   const selectedUserId = parseSelectedUserId(location.search);
   const canWriteUsers = hasPermission(currentUser, "user:write");
   const canAssignRoles = hasPermission(currentUser, "role:assign");
@@ -175,7 +183,7 @@ function UsersAdminWorkspace({
   const pendingDetailFocus = useRef(false);
   const createdSelection = useRef<string | undefined>(undefined);
 
-  const listQuery = useUsersList();
+  const listQuery = useUsersList(page);
   const rolesQuery = useRoles();
   const detailQuery = useUserDetail(selectedUserId);
   const assignRoleMutation = useAssignRole();
@@ -240,11 +248,11 @@ function UsersAdminWorkspace({
       ) {
         return;
       }
-      navigate(adminUsersPath());
+      navigate(adminUsersPath(page));
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [navigate, selectedUserId]);
+  }, [navigate, page, selectedUserId]);
 
   if (forbidden) {
     return null;
@@ -257,6 +265,10 @@ function UsersAdminWorkspace({
     selectedUser === undefined || roles === undefined
       ? []
       : effectivePermissions(selectedUser.roles, roles);
+  const scopedAccess =
+    selectedUser === undefined || roles === undefined
+      ? []
+      : effectiveScopedAccess(selectedUser.roles, roles);
   const availableRoles =
     selectedUser === undefined || roles === undefined
       ? []
@@ -371,7 +383,11 @@ function UsersAdminWorkspace({
   };
 
   const closeDetail = () => {
-    navigate(adminUsersPath());
+    navigate(adminUsersPath(page));
+  };
+
+  const changePage = (nextPage: number) => {
+    navigate(adminUsersPath(nextPage, selectedUserId));
   };
 
   return (
@@ -451,7 +467,10 @@ function UsersAdminWorkspace({
             <UserListTable
               data={listData}
               loading={listQuery.isPending}
+              fetching={listQuery.isFetching}
+              page={page}
               selectedUserId={selectedUserId}
+              onPageChange={changePage}
               onRetry={() => void listQuery.refetch()}
             />
           </section>
@@ -469,6 +488,7 @@ function UsersAdminWorkspace({
               rolesFailed={rolesQuery.isError}
               onRetryRoles={() => void rolesQuery.refetch()}
               permissions={permissions}
+              scopedAccess={scopedAccess}
               availableRoles={availableRoles}
               roleToAssign={roleToAssign}
               onRoleToAssignChange={setRoleToAssign}
@@ -505,7 +525,7 @@ function UsersAdminWorkspace({
               setActionFailure(null);
               setRoleToAssign("");
               setActionMessage(`Created ${created.displayName}.`);
-              navigate(adminUsersPath(created.id));
+              navigate(adminUsersPath(page, created.id));
             }}
           />
         ) : null}
@@ -524,6 +544,7 @@ function DetailPanel({
   rolesFailed,
   onRetryRoles,
   permissions,
+  scopedAccess,
   availableRoles,
   roleToAssign,
   onRoleToAssignChange,
@@ -769,19 +790,52 @@ function DetailPanel({
           </p>
         ) : roles === undefined ? (
           <RolesError onRetry={onRetryRoles} />
-        ) : permissions.length === 0 ? (
+        ) : permissions.length === 0 && scopedAccess.length === 0 ? (
           <p className="text-sm">No permissions.</p>
         ) : (
-          <ul
-            aria-label="Effective permissions"
-            className="grid gap-1 rounded-lg border border-border bg-muted/40 p-3 sm:grid-cols-2"
-          >
-            {permissions.map((permission) => (
-              <li key={permission} className="font-mono text-[13px]">
-                {permission}
-              </li>
-            ))}
-          </ul>
+          <>
+            {permissions.length === 0 ? (
+              <p className="text-sm">No global permissions.</p>
+            ) : (
+              <ul
+                aria-label="Effective permissions"
+                className="grid gap-1 rounded-lg border border-border bg-muted/40 p-3 sm:grid-cols-2"
+              >
+                {permissions.map((permission) => (
+                  <li key={permission} className="font-mono text-[13px]">
+                    {permission}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="flex flex-col gap-1">
+              <p className="text-xs font-medium text-muted-foreground">
+                Scoped access by tag
+              </p>
+              {scopedAccess.length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  No scoped access grants.
+                </p>
+              ) : (
+                <ul
+                  aria-label="Effective scoped access"
+                  className="flex flex-col gap-1 rounded-lg border border-border bg-muted/40 p-3"
+                >
+                  {scopedAccess.map((entry) => (
+                    <li key={entry.accessTag} className="text-sm break-words">
+                      <span className="font-mono text-[13px] font-medium">
+                        {entry.accessTag}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {" "}
+                        · {entry.permissions.join(", ")}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </>
         )}
       </section>
 
@@ -843,9 +897,27 @@ function DetailPanel({
 function UserListTable({
   data,
   loading,
+  fetching,
+  page,
   selectedUserId,
+  onPageChange,
   onRetry,
 }: UserListTableProps) {
+  const pagination = data?.pagination;
+  const pageOutOfRange =
+    data !== undefined &&
+    data.data.length === 0 &&
+    data.pagination.totalPages > 0 &&
+    page > data.pagination.totalPages;
+  const currentPage =
+    pagination === undefined
+      ? 1
+      : Math.min(page, Math.max(pagination.totalPages, 1));
+  const previousPage =
+    pagination !== undefined && pageOutOfRange
+      ? pagination.totalPages
+      : currentPage - 1;
+
   return (
     <>
       <div className="@container/table overflow-hidden rounded-xl border border-border">
@@ -887,11 +959,28 @@ function UserListTable({
             ) : data.data.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={4}>
-                  <EmptyState
-                    icon={UsersIcon}
-                    title="No users found."
-                    description="No accounts are available in this view."
-                  />
+                  {pageOutOfRange ? (
+                    <EmptyState
+                      icon={TriangleAlertIcon}
+                      title="No users on this page."
+                      description={`Available pages: 1 to ${data.pagination.totalPages}.`}
+                      action={
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => onPageChange(1)}
+                        >
+                          Go to first page
+                        </Button>
+                      }
+                    />
+                  ) : (
+                    <EmptyState
+                      icon={UsersIcon}
+                      title="No users found."
+                      description="No accounts are available in this view."
+                    />
+                  )}
                 </TableCell>
               </TableRow>
             ) : (
@@ -909,7 +998,7 @@ function UserListTable({
                 >
                   <TableCell className="w-full max-w-0 min-w-32 truncate font-medium">
                     <Link
-                      to={adminUsersPath(item.id)}
+                      to={adminUsersPath(page, item.id)}
                       aria-current={
                         item.id === selectedUserId ? "page" : undefined
                       }
@@ -933,11 +1022,44 @@ function UserListTable({
           </TableBody>
         </Table>
       </div>
-      {data !== undefined && data.pagination.totalPages > 1 ? (
-        <p className="mt-2 text-xs text-muted-foreground">
-          Showing {data.data.length} of {data.pagination.totalItems} users. Only
-          the first page is available in this view.
-        </p>
+      {pagination !== undefined && pagination.totalItems > 0 ? (
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-muted-foreground">
+          <span className="tabular-nums">
+            {pagination.totalItems}{" "}
+            {pagination.totalItems === 1 ? "user" : "users"}
+          </span>
+          {pagination.totalPages > 0 && !pageOutOfRange ? (
+            <span className="tabular-nums" aria-live="polite">
+              Page {currentPage} of {pagination.totalPages}
+            </span>
+          ) : null}
+          <div className="flex items-center gap-2 sm:ml-auto">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={previousPage <= 0 || fetching}
+              onClick={() => onPageChange(previousPage)}
+            >
+              <ChevronLeftIcon aria-hidden="true" />
+              Previous page
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={
+                pagination.totalPages === 0 ||
+                currentPage >= pagination.totalPages ||
+                fetching
+              }
+              onClick={() => onPageChange(currentPage + 1)}
+            >
+              Next page
+              <ChevronRightIcon aria-hidden="true" />
+            </Button>
+          </div>
+        </div>
       ) : null}
     </>
   );
@@ -1070,11 +1192,25 @@ function parseSelectedUserId(search: string): string | undefined {
     : undefined;
 }
 
-function adminUsersPath(selectedUserId?: string): string {
-  if (selectedUserId === undefined) {
-    return "/admin/users";
+function parseUserPage(search: string): number {
+  const rawPage = new URLSearchParams(search).get("page");
+  if (rawPage === null || !/^[1-9]\d*$/.test(rawPage)) {
+    return 1;
   }
-  return `/admin/users?${new URLSearchParams({ user: selectedUserId })}`;
+  const parsed = Number(rawPage);
+  return Number.isSafeInteger(parsed) && parsed <= MAX_USER_PAGE ? parsed : 1;
+}
+
+function adminUsersPath(page = 1, selectedUserId?: string): string {
+  const parameters = new URLSearchParams();
+  if (page > 1) {
+    parameters.set("page", String(page));
+  }
+  if (selectedUserId !== undefined) {
+    parameters.set("user", selectedUserId);
+  }
+  const query = parameters.toString();
+  return query === "" ? "/admin/users" : `/admin/users?${query}`;
 }
 
 function effectiveAccessStatusNote(status: UserStatus): string | null {
@@ -1101,6 +1237,31 @@ function effectivePermissions(
     }
   }
   return [...permissions].sort();
+}
+
+function effectiveScopedAccess(
+  roles: readonly string[],
+  definitions: readonly RoleDefinition[],
+): { accessTag: string; permissions: string[] }[] {
+  const byTag = new Map<string, Set<string>>();
+  for (const definition of definitions) {
+    if (!roles.includes(definition.name)) {
+      continue;
+    }
+    for (const grant of definition.grants ?? []) {
+      const permissions = byTag.get(grant.accessTag) ?? new Set<string>();
+      for (const permission of grant.permissions) {
+        permissions.add(permission);
+      }
+      byTag.set(grant.accessTag, permissions);
+    }
+  }
+  return [...byTag.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([accessTag, permissions]) => ({
+      accessTag,
+      permissions: [...permissions].sort(),
+    }));
 }
 
 function permissionSummary(

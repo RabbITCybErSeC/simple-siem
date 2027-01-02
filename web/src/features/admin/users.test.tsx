@@ -30,6 +30,8 @@ interface RoleDefinition {
   name: string;
   description: string;
   permissions: string[];
+  builtIn?: boolean;
+  grants?: { accessTag: string; permissions: string[] }[];
 }
 
 interface StubOptions {
@@ -43,6 +45,7 @@ type StubResponse = Response | Promise<Response>;
 const ADMIN_ID = "0190f8dc-6f43-7f0a-8b2f-9c8c0a2d3e01";
 const SAM_ID = "0190f8dc-6f43-7f0a-8b2f-9c8c0a2d3e02";
 const JO_ID = "0190f8dc-6f43-7f0a-8b2f-9c8c0a2d3e03";
+const USER_51_ID = "0190f8dc-6f43-7f0a-8b2f-9c8c0a2d3e33";
 
 const ADMIN_ME: MeResponse = {
   id: ADMIN_ID,
@@ -133,6 +136,18 @@ const USERS: User[] = [
     roles: ["READ_ONLY"],
   }),
 ];
+
+function manyUsers(count: number): User[] {
+  return Array.from({ length: count }, (_, index) => {
+    const number = index + 1;
+    return user({
+      id: `0190f8dc-6f43-7f0a-8b2f-9c8c0a2d3e${number.toString(16).padStart(2, "0")}`,
+      email: `user${number}@example.test`,
+      displayName: number === 1 ? "Ada Admin" : `User ${number}`,
+      roles: number === 1 ? ["ADMIN"] : ["READ_ONLY"],
+    });
+  });
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -476,6 +491,51 @@ describe("admin users access and navigation", () => {
     });
   });
 
+  it("shows effective scoped access from a custom role's grants", async () => {
+    stubAdminApi({
+      users: [
+        user({
+          id: ADMIN_ID,
+          email: "admin@example.test",
+          displayName: "Ada Admin",
+          roles: ["ADMIN"],
+        }),
+        user({
+          id: SAM_ID,
+          email: "sam@example.test",
+          displayName: "Sam Rivera",
+          roles: ["IDENTITY_ANALYST"],
+        }),
+      ],
+      roles: [
+        ...ROLE_DEFINITIONS,
+        {
+          name: "IDENTITY_ANALYST",
+          description: "Custom access role",
+          permissions: ["alert:read", "case:read", "case:write"],
+          builtIn: false,
+          grants: [
+            {
+              accessTag: "identity",
+              permissions: ["alert:read", "case:read", "case:write"],
+            },
+          ],
+        },
+      ],
+    });
+    renderAdmin(`/admin/users?user=${SAM_ID}`);
+    const detail = await openDetail("Sam Rivera");
+    const scoped = within(detail).getByRole("list", {
+      name: "Effective scoped access",
+    });
+    expect(scoped).toHaveTextContent(
+      "identity · alert:read, case:read, case:write",
+    );
+    expect(
+      within(detail).getByRole("list", { name: "Effective permissions" }),
+    ).toHaveTextContent("case:write");
+  });
+
   it("qualifies effective permissions for invited and disabled accounts", async () => {
     stubAdminApi();
     renderAdmin(`/admin/users?user=${SAM_ID}`);
@@ -515,32 +575,268 @@ describe("admin users access and navigation", () => {
       within(active).queryByText(/This account is (invited|disabled)\./),
     ).not.toBeInTheDocument();
   });
+});
 
-  it("notes when the user list contains more accounts than the first page", async () => {
-    const api = stubAdminApi();
+describe("user pagination", () => {
+  it("loads every page with explicit page and pageSize parameters", async () => {
+    const api = stubAdminApi({ users: manyUsers(51) });
+    const { router } = renderAdmin();
+
+    const table = await screen.findByRole("table", { name: "Users" });
+    expect(await within(table).findByText("Ada Admin")).toBeVisible();
+    expect(within(table).queryByText("User 51")).not.toBeInTheDocument();
+    expect(screen.getByText("51 users")).toBeVisible();
+    expect(screen.getByText("Page 1 of 2")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled();
+    expect(api.requests).toContainEqual({
+      method: "GET",
+      path: "/api/v1/users?page=1&pageSize=50",
+      body: undefined,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?page=2");
+    });
+    expect(await within(table).findByText("User 51")).toBeVisible();
+    expect(within(table).queryByText("Ada Admin")).not.toBeInTheDocument();
+    expect(screen.getByText("Page 2 of 2")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Previous page" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+    expect(api.requests).toContainEqual({
+      method: "GET",
+      path: "/api/v1/users?page=2&pageSize=50",
+      body: undefined,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("");
+    });
+    expect(await within(table).findByText("Ada Admin")).toBeVisible();
+    expect(within(table).queryByText("User 51")).not.toBeInTheDocument();
+  });
+
+  it("preserves the selected user and current page on back from details", async () => {
+    stubAdminApi({ users: manyUsers(51) });
+    const { router } = renderAdmin();
+
+    const table = await screen.findByRole("table", { name: "Users" });
+    expect(await within(table).findByText("Ada Admin")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    const user51 = await screen.findByRole("link", { name: "User 51" });
+    fireEvent.click(user51);
+
+    await openDetail("User 51");
+    expect(router.state.location.search).toBe(`?page=2&user=${USER_51_ID}`);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { name: "User 51" }),
+      ).toHaveFocus();
+    });
+
+    fireEvent.keyDown(screen.getByRole("heading", { name: "User 51" }), {
+      key: "Escape",
+    });
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?page=2");
+    });
+    expect(
+      screen.queryByRole("region", { name: "User details" }),
+    ).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole("link", { name: "User 51" })).toHaveFocus();
+    });
+
+    fireEvent.click(screen.getByRole("link", { name: "User 51" }));
+    await openDetail("User 51");
+    fireEvent.click(screen.getByRole("button", { name: "Back to users" }));
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?page=2");
+    });
+    expect(screen.getByRole("link", { name: "User 51" })).toBeVisible();
+  });
+
+  it("keeps the selected user when moving between pages", async () => {
+    stubAdminApi({ users: manyUsers(51) });
+    const { router } = renderAdmin(`/admin/users?user=${ADMIN_ID}`);
+
+    await openDetail("Ada Admin");
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe(
+        `?page=2&user=${ADMIN_ID}`,
+      );
+    });
+    expect(await screen.findByText("User 51")).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "Ada Admin" }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to users" }));
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?page=2");
+    });
+    expect(screen.getByRole("link", { name: "User 51" })).toBeVisible();
+  });
+
+  it("recovers from an out-of-range page through a valid page control", async () => {
+    const api = stubAdminApi({ users: manyUsers(51) });
+    const { router } = renderAdmin("/admin/users?page=5");
+
+    expect(await screen.findByText("No users on this page.")).toBeVisible();
+    expect(screen.getByText("Available pages: 1 to 2.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Previous page" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+    expect(api.requests).toContainEqual({
+      method: "GET",
+      path: "/api/v1/users?page=5&pageSize=50",
+      body: undefined,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Go to first page" }));
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("");
+    });
+    expect(await screen.findByText("Ada Admin")).toBeVisible();
+
+    await act(async () => {
+      await router.navigate("/admin/users?page=5");
+    });
+    expect(await screen.findByText("No users on this page.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?page=2");
+    });
+    expect(await screen.findByText("User 51")).toBeVisible();
+    expect(
+      api.requests.some((request) => request.path.includes("page=4")),
+    ).toBe(false);
+  });
+
+  it("shows a retryable error for a failed page and retries the same page", async () => {
+    const api = stubAdminApi({ users: manyUsers(51) });
+    let pageTwoFails = true;
     api.setOverride((request) =>
-      request.method === "GET" && request.path === "/api/v1/users"
-        ? jsonResponse({
-            data: USERS,
-            pagination: {
-              page: 1,
-              pageSize: 50,
-              totalItems: 51,
-              totalPages: 2,
-            },
-          })
+      request.method === "GET" &&
+      request.path === "/api/v1/users?page=2&pageSize=50" &&
+      pageTwoFails
+        ? errorResponse(400, "VALIDATION_ERROR", "page unavailable")
         : undefined,
     );
-    renderAdmin();
+    const { router } = renderAdmin();
+    const table = await screen.findByRole("table", { name: "Users" });
+    expect(await within(table).findByText("Ada Admin")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+
+    expect(await screen.findByText("Could not load users.")).toBeVisible();
+    expect(within(table).queryByText("Ada Admin")).not.toBeInTheDocument();
+    expect(router.state.location.search).toBe("?page=2");
+
+    pageTwoFails = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(await within(table).findByText("User 51")).toBeVisible();
+    expect(api.requests).toContainEqual({
+      method: "GET",
+      path: "/api/v1/users?page=2&pageSize=50",
+      body: undefined,
+    });
+  });
+
+  it("removes cached pages on revocation and does not reveal them after access returns", async () => {
+    const api = stubAdminApi({ users: manyUsers(51) });
+    const { router, queryClient } = renderAdmin();
+    const table = await screen.findByRole("table", { name: "Users" });
+    expect(await within(table).findByText("Ada Admin")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    expect(await screen.findByText("User 51")).toBeVisible();
+    expect(
+      queryClient.getQueryCache().findAll({
+        queryKey: ["admin", "users", "list"],
+      }),
+    ).toHaveLength(2);
+
+    api.state.me = {
+      ...ADMIN_ME,
+      roles: [],
+      permissions: ["case:read"],
+    };
+    api.setOverride((request) =>
+      request.method === "GET" &&
+      (request.path === "/api/v1/roles" ||
+        request.path.startsWith("/api/v1/users"))
+        ? errorResponse(403, "FORBIDDEN", "permission denied")
+        : undefined,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh users" }));
 
     expect(
-      await screen.findByText(
-        "Showing 3 of 51 users. Only the first page is available in this view.",
-      ),
+      await screen.findByText("You do not have permission to view users."),
     ).toBeVisible();
+    expect(screen.queryByText("User 51")).not.toBeInTheDocument();
+    expect(screen.queryByText("Ada Admin")).not.toBeInTheDocument();
     expect(
-      api.requests.some((request) => request.path.startsWith("/api/v1/users?")),
-    ).toBe(false);
+      queryClient.getQueryCache().findAll({ queryKey: ["admin"] }),
+    ).toHaveLength(0);
+
+    api.state.me = {
+      ...ADMIN_ME,
+      roles: [...ADMIN_ME.roles],
+      permissions: [...ADMIN_ME.permissions],
+    };
+    api.setOverride(undefined);
+    await act(async () => {
+      await router.navigate("/cases");
+    });
+    await waitFor(() => {
+      expect(
+        within(screen.getByRole("navigation", { name: "Main" })).getByRole(
+          "link",
+          { name: "Users" },
+        ),
+      ).toBeVisible();
+    });
+
+    let resolvePageTwo: ((response: Response) => void) | undefined;
+    api.setOverride((request) => {
+      if (
+        request.method === "GET" &&
+        request.path === "/api/v1/users?page=2&pageSize=50"
+      ) {
+        return new Promise<Response>((resolve) => {
+          resolvePageTwo = resolve;
+        });
+      }
+      return undefined;
+    });
+    await act(async () => {
+      await router.navigate("/admin/users?page=2");
+    });
+
+    expect(screen.queryByText("User 51")).not.toBeInTheDocument();
+    await waitFor(() => expect(resolvePageTwo).toBeDefined());
+    await act(async () => {
+      resolvePageTwo!(
+        jsonResponse({
+          data: [manyUsers(51)[50]],
+          pagination: {
+            page: 2,
+            pageSize: 50,
+            totalItems: 51,
+            totalPages: 2,
+          },
+        }),
+      );
+    });
+    expect(await screen.findByText("User 51")).toBeVisible();
   });
 });
 
@@ -1171,6 +1467,7 @@ describe("stale state, denial, and recovery", () => {
         (request) =>
           request.method === "GET" &&
           (request.path === "/api/v1/users" ||
+            request.path.startsWith("/api/v1/users?") ||
             request.path === "/api/v1/roles" ||
             request.path === `/api/v1/users/${SAM_ID}`),
       ).length;
@@ -1383,7 +1680,9 @@ describe("stale state, denial, and recovery", () => {
   it("shows a retryable error when the list cannot load", async () => {
     const api = stubAdminApi();
     api.setOverride((request) =>
-      request.method === "GET" && request.path === "/api/v1/users"
+      request.method === "GET" &&
+      (request.path === "/api/v1/users" ||
+        request.path.startsWith("/api/v1/users?"))
         ? errorResponse(400, "VALIDATION_ERROR", "invalid list request")
         : undefined,
     );
