@@ -4,6 +4,7 @@ import {
   ListIcon,
   TriangleAlertIcon,
 } from "lucide-react";
+import { useState } from "react";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { Badge } from "../../../components/ui/badge";
@@ -35,6 +36,11 @@ import { closureReasonLabel } from "./CloseCaseDialog";
 import { copyText } from "./clipboard";
 import { EventViewer } from "./EventViewer";
 import { useCaseAlerts, useCaseTimeline } from "./queries";
+import {
+  CaseAccessLostError,
+  isCaseAccessLoss,
+  useCaseAccessState,
+} from "../queries";
 import { TableRegion } from "./TableRegion";
 import type {
   AlertSummary,
@@ -175,9 +181,21 @@ function Description({ term, children }: DescriptionProps) {
 
 export function AlertsSection({ caseId, timeZone }: AlertsSectionProps) {
   const alertQuery = useCaseAlerts(caseId);
+  const caseAccess = useCaseAccessState();
+  const [seenAlertAccess] = useState(caseAccess.alert);
+  const hiddenForAlertLoss = caseAccess.alert !== seenAlertAccess;
   const now = useMinuteNow();
   const alerts = alertQuery.data?.pages.flatMap((page) => page.data) ?? [];
 
+  if (hiddenForAlertLoss) {
+    return (
+      <EmptyState
+        tone="error"
+        icon={TriangleAlertIcon}
+        title="You do not have permission to view the case alerts."
+      />
+    );
+  }
   if (alertQuery.isPending) {
     return (
       <div aria-busy="true" className="flex flex-col gap-3">
@@ -192,12 +210,21 @@ export function AlertsSection({ caseId, timeZone }: AlertsSectionProps) {
     );
   }
   if (alertQuery.isError) {
+    const accessLost =
+      isCaseAccessLoss(alertQuery.error) ||
+      alertQuery.error instanceof CaseAccessLostError;
     return (
       <EmptyState
         tone="error"
         icon={TriangleAlertIcon}
-        title="Could not load the case alerts."
-        onRetry={() => void alertQuery.refetch()}
+        title={
+          accessLost
+            ? "You do not have permission to view the case alerts."
+            : "Could not load the case alerts."
+        }
+        onRetry={
+          accessLost ? undefined : () => void alertQuery.refetch()
+        }
       />
     );
   }
@@ -282,6 +309,9 @@ export function TimelineSection({
   timeZone,
 }: TimelineSectionProps) {
   const timelineQuery = useCaseTimeline(caseId, kind);
+  const caseAccess = useCaseAccessState();
+  const [seenAlertAccess] = useState(caseAccess.alert);
+  const hiddenForAlertLoss = caseAccess.alert !== seenAlertAccess;
   const now = useMinuteNow();
   const entries = ascending(
     timelineQuery.data?.pages.flatMap((page) => page.data) ?? [],
@@ -289,6 +319,19 @@ export function TimelineSection({
   const items = timelineItems(entries);
   const activityOnly = kind === "ACTIVITY";
 
+  if (hiddenForAlertLoss) {
+    return (
+      <EmptyState
+        tone="error"
+        icon={TriangleAlertIcon}
+        title={
+          activityOnly
+            ? "You do not have permission to view the case activity."
+            : "You do not have permission to view the case timeline."
+        }
+      />
+    );
+  }
   if (timelineQuery.isPending) {
     return (
       <div aria-busy="true" className="flex flex-col gap-3">
@@ -306,16 +349,25 @@ export function TimelineSection({
     );
   }
   if (timelineQuery.isError) {
+    const accessLost =
+      isCaseAccessLoss(timelineQuery.error) ||
+      timelineQuery.error instanceof CaseAccessLostError;
     return (
       <EmptyState
         tone="error"
         icon={TriangleAlertIcon}
         title={
-          activityOnly
-            ? "Could not load the case activity."
-            : "Could not load the case timeline."
+          accessLost
+            ? activityOnly
+              ? "You do not have permission to view the case activity."
+              : "You do not have permission to view the case timeline."
+            : activityOnly
+              ? "Could not load the case activity."
+              : "Could not load the case timeline."
         }
-        onRetry={() => void timelineQuery.refetch()}
+        onRetry={
+          accessLost ? undefined : () => void timelineQuery.refetch()
+        }
       />
     );
   }

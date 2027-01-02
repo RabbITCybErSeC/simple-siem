@@ -531,7 +531,7 @@ func assertExpiredEvidence(t *testing.T, fixture *seedFixture, manifest Manifest
 		t.Fatalf("expiring dataset still holds %d events", cached)
 	}
 
-	page, err := timeline.Timeline(t.Context(), expired.ID, cases.KindEvidence, nil, "")
+	page, err := timeline.Timeline(t.Context(), "", expired.ID, cases.KindEvidence, nil, "")
 	if err != nil {
 		t.Fatalf("read expiredEvidence timeline: %v", err)
 	}
@@ -552,7 +552,7 @@ func assertLongEvidenceValue(t *testing.T, manifest Manifest, timeline *cases.Se
 	t.Helper()
 	manyEvidence := onlyCase(t, manifest, "manyEvidence")
 
-	page, err := timeline.Timeline(t.Context(), manyEvidence.ID, cases.KindEvidence, nil, "")
+	page, err := timeline.Timeline(t.Context(), "", manyEvidence.ID, cases.KindEvidence, nil, "")
 	if err != nil {
 		t.Fatalf("read manyEvidence timeline: %v", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
+	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/RabbITCybErSeC/simple-siem/internal/paging"
 	"github.com/gin-gonic/gin"
 )
@@ -32,7 +33,8 @@ func (handler alertHandler) list(c *gin.Context) {
 	if !ok {
 		return
 	}
-	page, err := handler.reader.List(c.Request.Context(), filter)
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	page, err := handler.reader.List(c.Request.Context(), actor.UserID, filter)
 	if err != nil {
 		writeAlertError(c, handler.logger, err)
 		return
@@ -48,7 +50,8 @@ func (handler alertHandler) detail(c *gin.Context) {
 	if !ok {
 		return
 	}
-	detail, err := handler.reader.Get(c.Request.Context(), alertID)
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	detail, err := handler.reader.Get(c.Request.Context(), actor.UserID, alertID)
 	if err != nil {
 		writeAlertError(c, handler.logger, err)
 		return
@@ -65,7 +68,8 @@ func (handler alertHandler) occurrences(c *gin.Context) {
 	if !ok {
 		return
 	}
-	page, err := handler.reader.Occurrences(c.Request.Context(), alertID, limit, cursor)
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	page, err := handler.reader.Occurrences(c.Request.Context(), actor.UserID, alertID, limit, cursor)
 	if err != nil {
 		writeAlertError(c, handler.logger, err)
 		return
@@ -85,7 +89,8 @@ func (handler alertHandler) evidence(c *gin.Context) {
 	if !ok {
 		return
 	}
-	page, err := handler.reader.Evidence(c.Request.Context(), alertID, limit, cursor)
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	page, err := handler.reader.Evidence(c.Request.Context(), actor.UserID, alertID, limit, cursor)
 	if err != nil {
 		writeAlertError(c, handler.logger, err)
 		return

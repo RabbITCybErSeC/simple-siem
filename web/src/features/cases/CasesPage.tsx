@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { RefreshCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { ApiError } from "../../api/client";
 import { Button } from "../../components/ui/button";
 import { Label } from "../../components/ui/label";
 import { Badge } from "../../components/ui/badge";
@@ -39,7 +40,9 @@ import { rangeLabel, timeFieldLabel } from "./timeRange";
 import { TrendChart } from "./TrendChart";
 import {
   countNewOrUpdated,
+  dropUnavailableQueueRows,
   fetchLatestFirstPage,
+  useCaseAccessState,
   useCaseCounts,
   useCaseHistogram,
   useCaseList,
@@ -169,6 +172,9 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const { data: currentUser } = useCurrentUser();
   const assignRowMutation = useAssignCase();
   const filterKey = queueFilterKey(state);
+  const caseAccess = useCaseAccessState();
+  const [seenQueueAccess, setSeenQueueAccess] = useState(caseAccess.queue);
+  const queueAccessLostNow = caseAccess.queue !== seenQueueAccess;
   const [pendingState, setPendingState] = useState<PendingChangesState>({
     viewKey: filterKey,
     count: 0,
@@ -188,10 +194,12 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
   const zoomNavigation = useRef(false);
   const previousFilterKey = useRef(filterKey);
   // A background refresh error keeps the loaded rows visible. Only a failed
-  // first load or a failed next-page fetch replaces the table with an error.
-  const listError =
-    listQuery.isError &&
-    (listQuery.data === undefined || listQuery.isFetchNextPageError)
+  // first load, a failed next-page fetch, or a permission loss replaces the
+  // table with an error.
+  const listError = queueAccessLostNow
+    ? new ApiError(403, "FORBIDDEN", "permission denied")
+    : listQuery.isError &&
+        (listQuery.data === undefined || listQuery.isFetchNextPageError)
       ? listQuery.error
       : null;
   const [selection, setSelection] = useState<CaseSelection>({
@@ -327,6 +335,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
           latest.data,
           snapshot.loadedAt,
         );
+        dropUnavailableQueueRows(queryClient, current, latest, nextCount > 0);
         setPendingState((currentPending) => ({
           viewKey,
           count: nextCount,
@@ -508,8 +517,10 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
     navigate(caseDetailPath(item.caseNumber, state, defaultCaseDetailState));
   };
 
-  const cases = listQuery.data?.pages.flatMap((page) => page.data) ?? [];
-  const hasListData = listQuery.data !== undefined;
+  const cases = queueAccessLostNow
+    ? []
+    : (listQuery.data?.pages.flatMap((page) => page.data) ?? []);
+  const hasListData = !queueAccessLostNow && listQuery.data !== undefined;
   const pendingChanges =
     pendingState.viewKey === filterKey ? pendingState.count : 0;
   const showPendingFailure =
@@ -644,7 +655,35 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
     });
   };
 
-  const counts = countsQuery.data;
+  const counts = queueAccessLostNow ? undefined : countsQuery.data;
+
+  const retryQueueAfterAccessLoss = () => {
+    if (!queueAccessLostNow) {
+      return false;
+    }
+    setSeenQueueAccess(caseAccess.queue);
+    void listQuery.refetch();
+    void countsQuery.refetch();
+    if (!detailOpen) {
+      void histogramQuery.refetch();
+    }
+    return true;
+  };
+  const retryList = () => {
+    if (!retryQueueAfterAccessLoss()) {
+      void listQuery.refetch();
+    }
+  };
+  const retryCounts = () => {
+    if (!retryQueueAfterAccessLoss()) {
+      void countsQuery.refetch();
+    }
+  };
+  const retryHistogram = () => {
+    if (!retryQueueAfterAccessLoss()) {
+      void histogramQuery.refetch();
+    }
+  };
 
   return (
     <>
@@ -752,7 +791,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
             </div>
           </div>
 
-          {countsQuery.isError && (
+          {(countsQuery.isError || queueAccessLostNow) && (
             <div
               role="alert"
               className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-1.5 text-xs"
@@ -766,7 +805,7 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
                 type="button"
                 variant="outline"
                 size="xs"
-                onClick={() => void countsQuery.refetch()}
+                onClick={retryCounts}
               >
                 Retry counts
               </Button>
@@ -956,13 +995,13 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
 
             {detailOpen ? null : (
               <TrendChart
-                histogram={histogramQuery.data}
+                histogram={queueAccessLostNow ? undefined : histogramQuery.data}
                 timeZone={timeZone}
-                loading={histogramQuery.isPending}
-                error={histogramQuery.isError}
+                loading={!queueAccessLostNow && histogramQuery.isPending}
+                error={queueAccessLostNow || histogramQuery.isError}
                 canZoom={usesTimeRange(state.tab)}
                 timeWindowLabel={`${rangeLabel(state.range, timeZone)} · ${timeFieldLabel(state.field)}`}
-                onRetry={() => void histogramQuery.refetch()}
+                onRetry={retryHistogram}
                 onZoom={handleZoom}
                 onReset={zoomOrigin === undefined ? undefined : resetZoom}
               />
@@ -988,10 +1027,10 @@ function CaseQueuePage({ caseNumber }: CaseQueuePageProps) {
                     queueState={state}
                     openCaseNumber={caseNumber}
                     timeZone={timeZone}
-                    loading={listQuery.isPending}
+                    loading={!queueAccessLostNow && listQuery.isPending}
                     error={listError}
                     selectedIds={selectedIds}
-                    onRetry={() => void listQuery.refetch()}
+                    onRetry={retryList}
                     onScopeChange={(next) =>
                       updateState({ scope: next }, false)
                     }

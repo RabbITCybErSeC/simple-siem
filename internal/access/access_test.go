@@ -1219,3 +1219,113 @@ func assertCaseInventory(t *testing.T, inventory access.Inventory, want access.C
 	}
 	t.Errorf("case inventory lacks %+v: %+v", want, inventory.Cases)
 }
+
+func TestAllowedTagsMatchesAccessAllowsAcrossMixedRolesAndRevocation(t *testing.T) {
+	db := databasetest.New(t)
+	if err := db.Exec("UPDATE access_policy SET state = 'ACTIVE' WHERE id").Error; err != nil {
+		t.Fatalf("activate policy: %v", err)
+	}
+	insertGrant(t, db, "READ_ONLY", "identity", access.ActionAlertRead, access.ActionCaseRead)
+	insertGrant(t, db, "ANALYST", "hr",
+		access.ActionAlertRead, access.ActionCaseRead, access.ActionCaseWrite,
+		access.ActionCaseClose, access.ActionCaseMerge)
+	userID := insertUser(t, db, "mixed-roles@example.com", "READ_ONLY", "ANALYST")
+
+	scope, err := access.LoadScope(context.Background(), db, userID)
+	if err != nil {
+		t.Fatalf("LoadScope: %v", err)
+	}
+	if !scope.Active() {
+		t.Fatal("LoadScope active = false, want true")
+	}
+	requirements := []struct {
+		name  string
+		tags  []string
+		read  bool
+		write bool
+	}{
+		{"identity", []string{"identity"}, true, false},
+		{"hr", []string{"hr"}, true, true},
+		{"mixed", []string{"hr", "identity"}, true, false},
+		{"general", []string{"general"}, false, false},
+	}
+	for _, action := range []access.Action{
+		access.ActionCaseRead, access.ActionAlertRead, access.ActionCaseWrite,
+		access.ActionCaseClose, access.ActionCaseMerge,
+	} {
+		for _, test := range requirements {
+			want := test.read
+			if action != access.ActionCaseRead && action != access.ActionAlertRead {
+				want = test.write
+			}
+			requirement := access.Snapshot{
+				Classification: access.ClassificationClassified,
+				Tags:           test.tags,
+			}
+			got := allowedFor(t, db, userID, requirement, action)
+			if got != want {
+				t.Errorf("Allows(%s, %v) = %t, want %t", action, test.tags, got, want)
+			}
+			raw := scope.AllowedTags(action)
+			var allowed []string
+			if err := json.Unmarshal([]byte(raw), &allowed); err != nil {
+				t.Fatalf("decode allowed tags %q: %v", raw, err)
+			}
+			subset := true
+			for _, tag := range test.tags {
+				if !slices.Contains(allowed, tag) {
+					subset = false
+				}
+			}
+			if subset != want {
+				t.Errorf("AllowedTags(%s) = %v, subset %v want %t", action, allowed, test.tags, want)
+			}
+		}
+	}
+
+	// Revocation is visible on the next scope load.
+	if err := db.Exec(
+		"DELETE FROM access_grants WHERE role_name = 'READ_ONLY' AND access_tag = 'identity'",
+	).Error; err != nil {
+		t.Fatalf("revoke identity grant: %v", err)
+	}
+	revoked, err := access.LoadScope(context.Background(), db, userID)
+	if err != nil {
+		t.Fatalf("LoadScope after revocation: %v", err)
+	}
+	identity := access.Snapshot{
+		Classification: access.ClassificationClassified,
+		Tags:           []string{"identity"},
+	}
+	if allowedFor(t, db, userID, identity, access.ActionCaseRead) {
+		t.Error("identity read stayed allowed after revocation")
+	}
+	if tags := revoked.AllowedTags(access.ActionCaseRead); tags != `["hr"]` {
+		t.Errorf("allowed tags after revocation = %s, want [hr]", tags)
+	}
+
+	// Disabled users have no allowed tags, and PREVIEW yields an inactive scope.
+	if err := db.Exec("UPDATE users SET status = 'DISABLED' WHERE id = ?", userID).Error; err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	disabled, err := access.LoadScope(context.Background(), db, userID)
+	if err != nil {
+		t.Fatalf("LoadScope disabled: %v", err)
+	}
+	if disabled.AllowedTags(access.ActionCaseRead) != "[]" {
+		t.Errorf("disabled allowed tags = %s, want []", disabled.AllowedTags(access.ActionCaseRead))
+	}
+	if err := db.Exec("UPDATE access_policy SET state = 'PREVIEW' WHERE id").Error; err != nil {
+		t.Fatalf("set preview: %v", err)
+	}
+	preview, err := access.LoadScope(context.Background(), db, userID)
+	if err != nil {
+		t.Fatalf("LoadScope preview: %v", err)
+	}
+	if preview.Active() {
+		t.Error("PREVIEW scope Active() = true, want false")
+	}
+	if condition, _ := preview.CaseCondition("cases.id", access.ActionCaseRead); condition != "" {
+		t.Errorf("PREVIEW CaseCondition = %q, want empty", condition)
+	}
+}

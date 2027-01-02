@@ -183,6 +183,33 @@ export async function rewindDetection(minutes = 10): Promise<void> {
   await runSeedCommand(["detection-rewind", "--minutes", String(minutes)]);
 }
 
+export const SCOPE_FIXTURE_PASSWORD = "scope fixture password";
+
+export interface ScopeFixtureCase {
+  id: string;
+  number: number;
+}
+
+export interface ScopeFixture {
+  cases: Record<"identity" | "hr" | "mixed" | "unclassified", ScopeFixtureCase>;
+  users: Record<"identity" | "analyst" | "both", string>;
+}
+
+export async function setupScopeFixture(): Promise<ScopeFixture> {
+  const stdout = await runSeedCommand([
+    "scope-fixture",
+    "--action",
+    "setup",
+  ]);
+  return JSON.parse(stdout) as ScopeFixture;
+}
+
+export async function controlScopeFixture(
+  action: "activate" | "preview" | "revoke" | "restore",
+): Promise<void> {
+  await runSeedCommand(["scope-fixture", "--action", action]);
+}
+
 export async function addCase(
   title: string,
   severity: CaseSeverity,

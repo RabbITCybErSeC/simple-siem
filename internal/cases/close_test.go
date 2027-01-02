@@ -1003,7 +1003,7 @@ func TestEvidenceAfterCloseOpensLinkedCase(t *testing.T) {
 		t.Errorf("recurrence case previous = %v, want %q", recurrenceCase.PreviousCaseID, closedCase.ID)
 	}
 
-	newDetail, err := service.Get(context.Background(), recurrenceCase.ID)
+	newDetail, err := service.Get(context.Background(), "", recurrenceCase.ID)
 	if err != nil {
 		t.Fatalf("Get new case: %v", err)
 	}
@@ -1012,7 +1012,7 @@ func TestEvidenceAfterCloseOpensLinkedCase(t *testing.T) {
 	}) {
 		t.Errorf("new case linked cases = %+v, want the closed %q", newDetail.LinkedCases, closedCase.ID)
 	}
-	closedDetail, err := service.Get(context.Background(), closedCase.ID)
+	closedDetail, err := service.Get(context.Background(), "", closedCase.ID)
 	if err != nil {
 		t.Fatalf("Get closed case: %v", err)
 	}

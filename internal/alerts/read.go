@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/access"
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
 	"github.com/RabbITCybErSeC/simple-siem/internal/database"
@@ -69,7 +70,14 @@ const selectAlertSummaries = `
 
 // selectAlertDetail reads one alert with its summary join, the newest
 // occurrence's run, and its linked alert ids in one query.
-const selectAlertDetail = `
+func selectAlertDetailSQL(scope access.ActorScope) (string, []any) {
+	linkedFilter := ""
+	var arguments []any
+	if linkedCondition, linkedArguments := scope.AlertCondition("linked"); linkedCondition != "" {
+		linkedFilter = " AND " + linkedCondition
+		arguments = append(arguments, linkedArguments...)
+	}
+	query := `
 	SELECT ` + alertSummaryColumns + `,
 	       alerts.identity_hash AS alert_identity_hash,
 	       alerts.identity_schema_version,
@@ -85,14 +93,16 @@ const selectAlertDetail = `
 	       array_to_json(ARRAY(
 	           SELECT linked.id::text
 	           FROM alerts AS linked
-	           WHERE linked.id = alerts.previous_alert_id
-	              OR linked.previous_alert_id = alerts.id
+	           WHERE (linked.id = alerts.previous_alert_id
+	              OR linked.previous_alert_id = alerts.id)` + linkedFilter + `
 	           ORDER BY linked.first_event_at, linked.id
 	       )) AS linked_alert_ids,
 	       alerts.updated_at
 	FROM alerts
 	LEFT JOIN case_alerts ON case_alerts.alert_id = alerts.id
 	LEFT JOIN cases ON cases.id = case_alerts.case_id`
+	return query, arguments
+}
 
 // Redact returns a copy of event with sensitive unmapped values and session
 // identifiers replaced by the any-depth audit rule.
@@ -203,7 +213,7 @@ func redactMap(values map[string]string) map[string]string {
 }
 
 // List returns one cursor page of alerts.
-func (reader *Reader) List(ctx context.Context, filter ListFilter) (Page[AlertSummary], error) {
+func (reader *Reader) List(ctx context.Context, actorUserID string, filter ListFilter) (Page[AlertSummary], error) {
 	query, err := paging.NormalizeQuery(filter.Query)
 	if err != nil {
 		return Page[AlertSummary]{}, err
@@ -222,6 +232,10 @@ func (reader *Reader) List(ctx context.Context, filter ListFilter) (Page[AlertSu
 	if err != nil {
 		return Page[AlertSummary]{}, err
 	}
+	scope, err := access.LoadScope(ctx, reader.Database, actorUserID)
+	if err != nil {
+		return Page[AlertSummary]{}, err
+	}
 
 	filterHash := listFilterHash(filter)
 	var key *paging.CursorKey
@@ -233,7 +247,7 @@ func (reader *Reader) List(ctx context.Context, filter ListFilter) (Page[AlertSu
 		key = &decoded
 	}
 
-	conditions, arguments := alertConditions(filter, key)
+	conditions, arguments := alertConditions(filter, key, scope)
 	statement := selectAlertSummaries
 	if len(conditions) > 0 {
 		statement += " WHERE " + strings.Join(conditions, " AND ")
@@ -322,9 +336,11 @@ func validateListFilter(filter ListFilter) error {
 
 // alertConditions builds the WHERE conditions of one list page. All values are
 // bound parameters; only allowlisted columns reach the SQL.
-func alertConditions(filter ListFilter, key *paging.CursorKey) ([]string, []any) {
-	conditions := make([]string, 0, 8)
-	arguments := make([]any, 0, 8)
+func alertConditions(
+	filter ListFilter, key *paging.CursorKey, scope access.ActorScope,
+) ([]string, []any) {
+	conditions := make([]string, 0, 9)
+	arguments := make([]any, 0, 11)
 	if len(filter.Statuses) > 0 {
 		conditions = append(conditions, "alerts.status IN ?")
 		arguments = append(arguments, filter.Statuses)
@@ -366,6 +382,10 @@ func alertConditions(filter ListFilter, key *paging.CursorKey) ([]string, []any)
 	if key != nil {
 		conditions = append(conditions, alertSorts[filter.Sort].keyset)
 		arguments = append(arguments, key.SortValue, key.ID)
+	}
+	if condition, scopeArguments := scope.AlertCondition("alerts"); condition != "" {
+		conditions = append(conditions, condition)
+		arguments = append(arguments, scopeArguments...)
 	}
 	return conditions, arguments
 }
@@ -432,14 +452,23 @@ func (row alertSummaryRow) sortValue(sort string) time.Time {
 }
 
 // Get returns one alert with its identity, subject, and links.
-func (reader *Reader) Get(ctx context.Context, alertID string) (AlertDetail, error) {
+func (reader *Reader) Get(ctx context.Context, actorUserID string, alertID string) (AlertDetail, error) {
 	if !audit.ValidID(alertID) {
 		return AlertDetail{}, ErrAlertNotFound
 	}
+	scope, err := access.LoadScope(ctx, reader.Database, actorUserID)
+	if err != nil {
+		return AlertDetail{}, err
+	}
+	query, arguments := selectAlertDetailSQL(scope)
+	query += " WHERE alerts.id = ?"
+	arguments = append(arguments, alertID)
+	if condition, scopeArguments := scope.AlertCondition("alerts"); condition != "" {
+		query += " AND " + condition
+		arguments = append(arguments, scopeArguments...)
+	}
 	var row alertDetailRow
-	if err := reader.Database.WithContext(ctx).Raw(
-		selectAlertDetail+" WHERE alerts.id = ?", alertID,
-	).Scan(&row).Error; err != nil {
+	if err := reader.Database.WithContext(ctx).Raw(query, arguments...).Scan(&row).Error; err != nil {
 		return AlertDetail{}, fmt.Errorf("get alert: %w", err)
 	}
 	if row.ID == "" {
@@ -482,7 +511,9 @@ func (reader *Reader) Get(ctx context.Context, alertID string) (AlertDetail, err
 }
 
 // Occurrences returns one cursor page of an alert's occurrences.
-func (reader *Reader) Occurrences(ctx context.Context, alertID string, limit *int, cursor string) (Page[Occurrence], error) {
+func (reader *Reader) Occurrences(
+	ctx context.Context, actorUserID string, alertID string, limit *int, cursor string,
+) (Page[Occurrence], error) {
 	pageLimit, err := paging.NormalizeLimit(limit)
 	if err != nil {
 		return Page[Occurrence]{}, err
@@ -500,12 +531,21 @@ func (reader *Reader) Occurrences(ctx context.Context, alertID string, limit *in
 		}
 		key = &decoded
 	}
+	scope, err := reader.requireVisibleAlert(ctx, actorUserID, alertID)
+	if err != nil {
+		return Page[Occurrence]{}, err
+	}
 
 	condition := ""
 	arguments := []any{alertID}
 	if key != nil {
 		condition = " AND (observed_at, id) > (?, ?)"
 		arguments = append(arguments, key.SortValue, key.ID)
+	}
+	if alertCondition, scopeArguments := scope.AlertCondition("alerts"); alertCondition != "" {
+		condition += " AND EXISTS (SELECT 1 FROM alerts WHERE alerts.id = alert_occurrences.alert_id AND " +
+			alertCondition + ")"
+		arguments = append(arguments, scopeArguments...)
 	}
 	arguments = append(arguments, pageLimit+1)
 	query := `
@@ -523,15 +563,6 @@ func (reader *Reader) Occurrences(ctx context.Context, alertID string, limit *in
 	var rows []occurrencePageRow
 	if err := reader.Database.WithContext(ctx).Raw(query, arguments...).Scan(&rows).Error; err != nil {
 		return Page[Occurrence]{}, fmt.Errorf("list alert occurrences: %w", err)
-	}
-	if len(rows) == 0 {
-		exists, err := reader.alertExists(ctx, alertID)
-		if err != nil {
-			return Page[Occurrence]{}, err
-		}
-		if !exists {
-			return Page[Occurrence]{}, ErrAlertNotFound
-		}
 	}
 
 	rows, nextCursor := paging.TrimPage(rows, pageLimit, filterHash, func(row occurrencePageRow) (time.Time, string) {
@@ -552,7 +583,9 @@ func (reader *Reader) Occurrences(ctx context.Context, alertID string, limit *in
 }
 
 // Evidence returns one cursor page of an alert's evidence.
-func (reader *Reader) Evidence(ctx context.Context, alertID string, limit *int, cursor string) (Page[EvidenceItem], error) {
+func (reader *Reader) Evidence(
+	ctx context.Context, actorUserID string, alertID string, limit *int, cursor string,
+) (Page[EvidenceItem], error) {
 	pageLimit, err := paging.NormalizeLimit(limit)
 	if err != nil {
 		return Page[EvidenceItem]{}, err
@@ -570,6 +603,10 @@ func (reader *Reader) Evidence(ctx context.Context, alertID string, limit *int, 
 		}
 		key = &decoded
 	}
+	scope, err := reader.requireVisibleAlert(ctx, actorUserID, alertID)
+	if err != nil {
+		return Page[EvidenceItem]{}, err
+	}
 
 	condition := ""
 	arguments := []any{alertID}
@@ -578,6 +615,11 @@ func (reader *Reader) Evidence(ctx context.Context, alertID string, limit *int, 
 		hash, _ := hex.DecodeString(key.ID[len("ev_"):])
 		condition = " AND (event_time, source_key_hash) > (?, ?)"
 		arguments = append(arguments, key.SortValue, hash)
+	}
+	if alertCondition, scopeArguments := scope.AlertCondition("alerts"); alertCondition != "" {
+		condition += " AND EXISTS (SELECT 1 FROM alerts WHERE alerts.id = alert_evidence.alert_id AND " +
+			alertCondition + ")"
+		arguments = append(arguments, scopeArguments...)
 	}
 	arguments = append(arguments, pageLimit+1)
 	query := `
@@ -617,15 +659,6 @@ func (reader *Reader) Evidence(ctx context.Context, alertID string, limit *int, 
 	if err := reader.Database.WithContext(ctx).Raw(query, arguments...).Scan(&rows).Error; err != nil {
 		return Page[EvidenceItem]{}, fmt.Errorf("list alert evidence: %w", err)
 	}
-	if len(rows) == 0 {
-		exists, err := reader.alertExists(ctx, alertID)
-		if err != nil {
-			return Page[EvidenceItem]{}, err
-		}
-		if !exists {
-			return Page[EvidenceItem]{}, ErrAlertNotFound
-		}
-	}
 
 	rows, nextCursor := paging.TrimPage(rows, pageLimit, filterHash, func(row evidencePageRow) (time.Time, string) {
 		return row.EventTime.UTC(), row.ID
@@ -655,18 +688,30 @@ func (reader *Reader) Evidence(ctx context.Context, alertID string, limit *int, 
 	return page, nil
 }
 
-// alertExists reports whether an alert id names an alert.
-func (reader *Reader) alertExists(ctx context.Context, alertID string) (bool, error) {
-	if !audit.ValidID(alertID) {
-		return false, nil
+// requireVisibleAlert rejects a missing or out-of-scope alert before any page
+// or aggregate is read, returning the scope for the page query.
+func (reader *Reader) requireVisibleAlert(
+	ctx context.Context, actorUserID, alertID string,
+) (access.ActorScope, error) {
+	scope, err := access.LoadScope(ctx, reader.Database, actorUserID)
+	if err != nil {
+		return access.ActorScope{}, err
 	}
+	query := "SELECT EXISTS (SELECT 1 FROM alerts WHERE id = ?"
+	arguments := []any{alertID}
+	if condition, scopeArguments := scope.AlertCondition("alerts"); condition != "" {
+		query += " AND " + condition
+		arguments = append(arguments, scopeArguments...)
+	}
+	query += ")"
 	var exists bool
-	if err := reader.Database.WithContext(ctx).Raw(
-		"SELECT EXISTS (SELECT 1 FROM alerts WHERE id = ?)", alertID,
-	).Scan(&exists).Error; err != nil {
-		return false, fmt.Errorf("check alert: %w", err)
+	if err := reader.Database.WithContext(ctx).Raw(query, arguments...).Scan(&exists).Error; err != nil {
+		return access.ActorScope{}, fmt.Errorf("check alert: %w", err)
 	}
-	return exists, nil
+	if !exists {
+		return access.ActorScope{}, ErrAlertNotFound
+	}
+	return scope, nil
 }
 
 // RuntimeStatuses reads the runtime status of the given detections. A

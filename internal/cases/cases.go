@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/access"
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/config"
@@ -30,6 +31,19 @@ func (service *Service) AlertCreated(ctx context.Context, tx *gorm.DB, alert ale
 
 	database := tx.WithContext(ctx)
 
+	state, err := access.LockPolicy(database)
+	if err != nil {
+		return alerts.CaseOutcome{}, err
+	}
+	scopeActive := state == access.PolicyStateActive
+	var alertSnapshot access.Snapshot
+	if scopeActive {
+		alertSnapshot, err = loadAlertAccessSnapshot(database, alert.ID)
+		if err != nil {
+			return alerts.CaseOutcome{}, err
+		}
+	}
+
 	guardrailTripped, err := service.recordCaseOpened(database, alert.DetectionID)
 	if err != nil {
 		return alerts.CaseOutcome{}, err
@@ -41,9 +55,18 @@ func (service *Service) AlertCreated(ctx context.Context, tx *gorm.DB, alert ale
 	}
 
 	assigneeID := recurrenceAssignee(recurrence)
+	if assigneeID != "" && scopeActive {
+		allowed, allowErr := access.Allows(ctx, database, assigneeID, alertSnapshot, access.ActionCaseWrite)
+		if allowErr != nil {
+			return alerts.CaseOutcome{}, allowErr
+		}
+		if !allowed {
+			assigneeID = ""
+		}
+	}
 	inheritedAssignee := assigneeID != ""
 	if !inheritedAssignee {
-		assigneeID, err = service.assignOnCall(database)
+		assigneeID, err = service.assignOnCall(ctx, database, scopeActive, alertSnapshot)
 		if err != nil {
 			return alerts.CaseOutcome{}, err
 		}
@@ -238,8 +261,10 @@ func recurrenceAssignee(source *recurrenceSource) string {
 // assignOnCall picks the next on-call user, or "" when nobody can take the
 // case. The rotation row is locked only when there is someone to assign, so an
 // alert with nobody on call does not serialize case creation.
-func (service *Service) assignOnCall(database *gorm.DB) (string, error) {
-	candidates, err := onCallCandidates(database)
+func (service *Service) assignOnCall(
+	ctx context.Context, database *gorm.DB, scopeActive bool, snapshot access.Snapshot,
+) (string, error) {
+	candidates, err := eligibleOnCallCandidates(ctx, database, scopeActive, snapshot)
 	if err != nil {
 		return "", err
 	}
@@ -255,11 +280,52 @@ func (service *Service) assignOnCall(database *gorm.DB) (string, error) {
 		return "", fmt.Errorf("lock on-call rotation: %w", err)
 	}
 
-	candidates, err = onCallCandidates(database)
+	candidates, err = eligibleOnCallCandidates(ctx, database, scopeActive, snapshot)
 	if err != nil {
 		return "", err
 	}
 	return pickOnCallUser(candidates, lastUserID), nil
+}
+
+func eligibleOnCallCandidates(
+	ctx context.Context, database *gorm.DB, scopeActive bool, snapshot access.Snapshot,
+) ([]string, error) {
+	candidates, err := onCallCandidates(database)
+	if err != nil || !scopeActive {
+		return candidates, err
+	}
+	eligible := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		allowed, allowErr := access.Allows(ctx, database, candidate, snapshot, access.ActionCaseWrite)
+		if allowErr != nil {
+			return nil, allowErr
+		}
+		if allowed {
+			eligible = append(eligible, candidate)
+		}
+	}
+	return eligible, nil
+}
+
+func loadAlertAccessSnapshot(database *gorm.DB, alertID string) (access.Snapshot, error) {
+	var row struct {
+		Classification string `gorm:"column:access_classification"`
+		Tags           string `gorm:"column:access_tags"`
+	}
+	err := database.Raw(
+		"SELECT access_classification, access_tags::text AS access_tags FROM alerts WHERE id = ?", alertID,
+	).Scan(&row).Error
+	if err != nil {
+		return access.Snapshot{}, fmt.Errorf("load alert access snapshot: %w", err)
+	}
+	if row.Classification == "" {
+		return access.Snapshot{}, ErrCaseNotFound
+	}
+	var tags []string
+	if err := json.Unmarshal([]byte(row.Tags), &tags); err != nil {
+		return access.Snapshot{}, fmt.Errorf("decode alert access tags: %w", err)
+	}
+	return access.Snapshot{Classification: access.Classification(row.Classification), Tags: tags}, nil
 }
 
 // onCallCandidates lists the active on-call users who can take a case,
@@ -529,6 +595,10 @@ func (service *Service) List(ctx context.Context, actorUserID string, filter Lis
 	if err := ValidateListFilter(filter); err != nil {
 		return CasePage{}, err
 	}
+	scope, err := access.LoadScope(ctx, service.database, actorUserID)
+	if err != nil {
+		return CasePage{}, err
+	}
 	filter.Query = strings.TrimSpace(filter.Query)
 	filterHash := listFilterHash(filter, actorUserID)
 	limit := *filter.Limit
@@ -542,7 +612,7 @@ func (service *Service) List(ctx context.Context, actorUserID string, filter Lis
 		key = &decoded
 	}
 
-	query, arguments, err := listQuery(filter, actorUserID, key)
+	query, arguments, err := listQueryForScope(filter, actorUserID, key, scope)
 	if err != nil {
 		return CasePage{}, err
 	}
@@ -562,9 +632,15 @@ func (service *Service) List(ctx context.Context, actorUserID string, filter Lis
 	return page, nil
 }
 
-// listQuery builds the statement and arguments of one case list page.
+// listQuery builds the PREVIEW statement and arguments of one case list page.
 func listQuery(filter ListFilter, actorUserID string, key *paging.CursorKey) (string, []any, error) {
-	conditions, arguments, err := caseConditions(filter, actorUserID)
+	return listQueryForScope(filter, actorUserID, key, access.ActorScope{})
+}
+
+func listQueryForScope(
+	filter ListFilter, actorUserID string, key *paging.CursorKey, scope access.ActorScope,
+) (string, []any, error) {
+	conditions, arguments, err := caseConditionsForScope(filter, actorUserID, scope)
 	if err != nil {
 		return "", nil, err
 	}
@@ -576,11 +652,12 @@ func listQuery(filter ListFilter, actorUserID string, key *paging.CursorKey) (st
 	return selectCaseSummary + where(conditions) + " ORDER BY " + sortOrders[filter.Sort] + " LIMIT ?", arguments, nil
 }
 
-// caseConditions builds the WHERE conditions every case read shares. All
-// values are bound parameters; only allowlisted columns reach the SQL.
-func caseConditions(filter ListFilter, actorUserID string) ([]string, []any, error) {
-	conditions := make([]string, 0, 8)
-	arguments := make([]any, 0, 8)
+// caseConditionsForScope builds the WHERE conditions every case read shares.
+func caseConditionsForScope(
+	filter ListFilter, actorUserID string, scope access.ActorScope,
+) ([]string, []any, error) {
+	conditions := make([]string, 0, 9)
+	arguments := make([]any, 0, 10)
 
 	if len(filter.Statuses) > 0 {
 		literals := make([]string, len(filter.Statuses))
@@ -641,6 +718,10 @@ func caseConditions(filter ListFilter, actorUserID string) ([]string, []any, err
 			conditions = append(conditions, column+" < ?")
 			arguments = append(arguments, filter.To.UTC())
 		}
+	}
+	if condition, scopeArguments := scope.CaseCondition("cases.id", access.ActionCaseRead); condition != "" {
+		conditions = append(conditions, condition)
+		arguments = append(arguments, scopeArguments...)
 	}
 	return conditions, arguments, nil
 }
@@ -772,6 +853,7 @@ const selectEvidenceTimeline = `
 	       NULL::text AS action,
 	       NULL::jsonb AS details
 	FROM case_alerts
+	JOIN alerts ON alerts.id = case_alerts.alert_id
 	JOIN alert_evidence ON alert_evidence.alert_id = case_alerts.alert_id
 	WHERE case_alerts.case_id = ?`
 
@@ -852,26 +934,37 @@ const (
 	ORDER BY entries.at, entries.id`
 )
 
-// Get returns one case by its id or its case number.
-func (service *Service) Get(ctx context.Context, ref string) (CaseDetail, error) {
+// Get returns one case by its id or its case number within the actor's scope.
+func (service *Service) Get(ctx context.Context, actorUserID string, ref string) (CaseDetail, error) {
 	database := service.database.WithContext(ctx)
+	scope, err := access.LoadScope(ctx, service.database, actorUserID)
+	if err != nil {
+		return CaseDetail{}, err
+	}
 	if paging.AllDigits(ref) {
 		number, err := strconv.ParseInt(ref, 10, 64)
 		if err != nil {
 			return CaseDetail{}, ErrCaseNotFound
 		}
-		return loadCaseDetail(database, "cases.case_number = ?", number)
+		return loadCaseDetail(database, scope, "cases.case_number = ?", number)
 	}
 	if !audit.ValidID(ref) {
 		return CaseDetail{}, ErrCaseNotFound
 	}
-	return loadCaseDetail(database, "cases.id = ?", ref)
+	return loadCaseDetail(database, scope, "cases.id = ?", ref)
 }
 
-// loadCaseDetail reads one detail inside database.
-func loadCaseDetail(database *gorm.DB, condition string, argument any) (CaseDetail, error) {
+// loadCaseDetail reads one detail inside database, applying the scope
+// predicate in the detail, alert count, and linked-case reads.
+func loadCaseDetail(database *gorm.DB, scope access.ActorScope, condition string, argument any) (CaseDetail, error) {
+	whereClause := condition
+	arguments := []any{argument}
+	if caseCondition, caseArguments := scope.CaseCondition("cases.id", access.ActionCaseRead); caseCondition != "" {
+		whereClause += " AND " + caseCondition
+		arguments = append(arguments, caseArguments...)
+	}
 	var row detailRow
-	if err := database.Raw(selectCaseDetail+" WHERE "+condition, argument).Scan(&row).Error; err != nil {
+	if err := database.Raw(selectCaseDetail+" WHERE "+whereClause, arguments...).Scan(&row).Error; err != nil {
 		return CaseDetail{}, fmt.Errorf("get case: %w", err)
 	}
 	if row.Summary.ID == "" {
@@ -879,18 +972,30 @@ func loadCaseDetail(database *gorm.DB, condition string, argument any) (CaseDeta
 	}
 
 	detail := row.detail()
-	if err := database.Raw(
-		"SELECT count(*) FROM case_alerts WHERE case_id = ?", row.Summary.ID,
-	).Scan(&detail.AlertCount).Error; err != nil {
+	alertCondition, alertArguments := scope.AlertCondition("alerts")
+	countQuery := `SELECT count(*) FROM case_alerts
+		JOIN alerts ON alerts.id = case_alerts.alert_id
+		WHERE case_alerts.case_id = ?`
+	countArguments := []any{row.Summary.ID}
+	if alertCondition != "" {
+		countQuery += " AND " + alertCondition
+		countArguments = append(countArguments, alertArguments...)
+	}
+	if err := database.Raw(countQuery, countArguments...).Scan(&detail.AlertCount).Error; err != nil {
 		return CaseDetail{}, fmt.Errorf("count case alerts: %w", err)
 	}
 
 	linked := make([]LinkedCase, 0, 3)
+	linkedCondition, linkedArguments := scope.CaseCondition("cases.id", access.ActionCaseRead)
 	if row.PreviousCaseID != nil {
 		var previous LinkedCase
-		if err := database.Raw(`
-			SELECT id::text AS id, case_number, title, status
-			FROM cases WHERE id = ?`, *row.PreviousCaseID).Scan(&previous).Error; err != nil {
+		query := `SELECT id::text AS id, case_number, title, status FROM cases WHERE id = ?`
+		args := []any{*row.PreviousCaseID}
+		if linkedCondition != "" {
+			query += " AND " + linkedCondition
+			args = append(args, linkedArguments...)
+		}
+		if err := database.Raw(query, args...).Scan(&previous).Error; err != nil {
 			return CaseDetail{}, fmt.Errorf("read previous case: %w", err)
 		}
 		if previous.ID != "" {
@@ -898,9 +1003,13 @@ func loadCaseDetail(database *gorm.DB, condition string, argument any) (CaseDeta
 		}
 	}
 	var children []LinkedCase
-	if err := database.Raw(`
-		SELECT id::text AS id, case_number, title, status
-		FROM cases WHERE previous_case_id = ? ORDER BY case_number`, row.Summary.ID).Scan(&children).Error; err != nil {
+	childQuery := `SELECT id::text AS id, case_number, title, status FROM cases WHERE previous_case_id = ?`
+	childArguments := []any{row.Summary.ID}
+	if linkedCondition != "" {
+		childQuery += " AND " + linkedCondition
+		childArguments = append(childArguments, linkedArguments...)
+	}
+	if err := database.Raw(childQuery+" ORDER BY case_number", childArguments...).Scan(&children).Error; err != nil {
 		return CaseDetail{}, fmt.Errorf("read linked cases: %w", err)
 	}
 	linked = append(linked, children...)
@@ -924,17 +1033,32 @@ func (row detailRow) detail() CaseDetail {
 }
 
 // ListAlerts returns one page of a case's alerts, oldest first event first.
-func (service *Service) ListAlerts(ctx context.Context, caseID string, limit *int, cursor string) (AlertPage, error) {
+func (service *Service) ListAlerts(
+	ctx context.Context, actorUserID string, caseID string, limit *int, cursor string,
+) (AlertPage, error) {
 	pageLimit, err := paging.NormalizeLimit(limit)
 	if err != nil {
 		return AlertPage{}, err
 	}
-	exists, err := service.caseExists(ctx, caseID)
+	scope, err := access.LoadScope(ctx, service.database, actorUserID)
 	if err != nil {
 		return AlertPage{}, err
 	}
-	if !exists {
+	visible, err := caseVisibleForScope(ctx, service.database, scope, caseID, access.ActionCaseRead)
+	if err != nil {
+		return AlertPage{}, err
+	}
+	if !visible {
 		return AlertPage{}, ErrCaseNotFound
+	}
+	if scope.Active() {
+		alertReadable, err := caseVisibleForScope(ctx, service.database, scope, caseID, access.ActionAlertRead)
+		if err != nil {
+			return AlertPage{}, err
+		}
+		if !alertReadable {
+			return AlertPage{}, ErrAccessDenied
+		}
 	}
 
 	filterHash := paging.HashParts("case-alerts", caseID)
@@ -947,16 +1071,24 @@ func (service *Service) ListAlerts(ctx context.Context, caseID string, limit *in
 		key = &decoded
 	}
 
-	condition := ""
+	conditions := make([]string, 0, 2)
 	arguments := []any{caseID}
 	if key != nil {
-		condition = " AND (alerts.first_event_at, alerts.id) > (?, ?)"
+		conditions = append(conditions, "(alerts.first_event_at, alerts.id) > (?, ?)")
 		arguments = append(arguments, key.SortValue, key.ID)
+	}
+	if alertCondition, alertArguments := scope.AlertCondition("alerts"); alertCondition != "" {
+		conditions = append(conditions, alertCondition)
+		arguments = append(arguments, alertArguments...)
 	}
 	arguments = append(arguments, pageLimit+1)
 
 	var rows []alertSummaryRow
-	query := selectAlerts + condition + " ORDER BY alerts.first_event_at, alerts.id LIMIT ?"
+	query := selectAlerts
+	if len(conditions) > 0 {
+		query += " AND " + strings.Join(conditions, " AND ")
+	}
+	query += " ORDER BY alerts.first_event_at, alerts.id LIMIT ?"
 	if err := service.database.WithContext(ctx).Raw(query, arguments...).Scan(&rows).Error; err != nil {
 		return AlertPage{}, fmt.Errorf("list case alerts: %w", err)
 	}
@@ -990,7 +1122,9 @@ func (row alertSummaryRow) summary() AlertSummary {
 }
 
 // Timeline returns one page of a case's evidence and activity entries.
-func (service *Service) Timeline(ctx context.Context, caseID string, kind string, limit *int, cursor string) (TimelinePage, error) {
+func (service *Service) Timeline(
+	ctx context.Context, actorUserID string, caseID string, kind string, limit *int, cursor string,
+) (TimelinePage, error) {
 	switch kind {
 	case "", KindEvidence, KindActivity:
 	default:
@@ -1000,12 +1134,26 @@ func (service *Service) Timeline(ctx context.Context, caseID string, kind string
 	if err != nil {
 		return TimelinePage{}, err
 	}
-	exists, err := service.caseExists(ctx, caseID)
+	scope, err := access.LoadScope(ctx, service.database, actorUserID)
 	if err != nil {
 		return TimelinePage{}, err
 	}
-	if !exists {
+	visible, err := caseVisibleForScope(ctx, service.database, scope, caseID, access.ActionCaseRead)
+	if err != nil {
+		return TimelinePage{}, err
+	}
+	if !visible {
 		return TimelinePage{}, ErrCaseNotFound
+	}
+	canReadAlerts := true
+	if scope.Active() {
+		canReadAlerts, err = caseVisibleForScope(ctx, service.database, scope, caseID, access.ActionAlertRead)
+		if err != nil {
+			return TimelinePage{}, err
+		}
+		if !canReadAlerts && (kind == "" || kind == KindEvidence) {
+			return TimelinePage{}, ErrAccessDenied
+		}
 	}
 
 	filterHash := paging.HashParts("case-timeline", caseID, kind)
@@ -1019,14 +1167,20 @@ func (service *Service) Timeline(ctx context.Context, caseID string, kind string
 	}
 
 	branches := make([]string, 0, 2)
-	arguments := make([]any, 0, 5)
+	arguments := make([]any, 0, 8)
 	if kind == "" || kind == KindEvidence {
-		branches = append(branches, selectEvidenceTimeline)
+		branch := selectEvidenceTimeline
 		arguments = append(arguments, caseID)
+		if alertCondition, alertArguments := scope.AlertCondition("alerts"); alertCondition != "" {
+			branch += " AND " + alertCondition
+			arguments = append(arguments, alertArguments...)
+		}
+		branches = append(branches, branch)
 	}
 	if kind == "" || kind == KindActivity {
-		branches = append(branches, selectActivityTimeline)
-		arguments = append(arguments, caseID)
+		branch, branchArguments := activityTimelineBranch(scope, caseID, canReadAlerts)
+		branches = append(branches, branch)
+		arguments = append(arguments, branchArguments...)
 	}
 	query := timelineSelect + strings.Join(branches, " UNION ALL ") + timelinePage
 	if key != nil {
@@ -1102,18 +1256,50 @@ func (row timelineRow) entry() (TimelineEntry, error) {
 	return entry, nil
 }
 
-// caseExists reports whether a case id names a case.
-func (service *Service) caseExists(ctx context.Context, caseID string) (bool, error) {
+// caseVisibleForScope reports whether caseID exists and satisfies action
+// under scope. In PREVIEW every existing case is visible.
+func caseVisibleForScope(
+	ctx context.Context, database *gorm.DB, scope access.ActorScope, caseID string, action access.Action,
+) (bool, error) {
 	if !audit.ValidID(caseID) {
 		return false, nil
 	}
-	var exists bool
-	if err := service.database.WithContext(ctx).Raw(
-		"SELECT EXISTS (SELECT 1 FROM cases WHERE id = ?)", caseID,
-	).Scan(&exists).Error; err != nil {
-		return false, fmt.Errorf("check case: %w", err)
+	query := "SELECT EXISTS (SELECT 1 FROM cases WHERE id = ?"
+	arguments := []any{caseID}
+	if condition, scopeArguments := scope.CaseCondition("cases.id", action); condition != "" {
+		query += " AND " + condition
+		arguments = append(arguments, scopeArguments...)
 	}
-	return exists, nil
+	query += ")"
+	var visible bool
+	if err := database.WithContext(ctx).Raw(query, arguments...).Scan(&visible).Error; err != nil {
+		return false, fmt.Errorf("check case visibility: %w", err)
+	}
+	return visible, nil
+}
+
+func activityTimelineBranch(
+	scope access.ActorScope, caseID string, canReadAlerts bool,
+) (string, []any) {
+	branch := selectActivityTimeline
+	arguments := []any{caseID}
+	if !scope.Active() {
+		return branch, arguments
+	}
+	if caseCondition, caseArguments := scope.CaseCondition("cases.id", access.ActionCaseRead); caseCondition != "" {
+		branch += ` AND EXISTS (
+			SELECT 1 FROM cases
+			WHERE cases.id::text = audit_events.target_id AND ` + caseCondition + `)`
+		arguments = append(arguments, caseArguments...)
+	}
+	if previousCondition, previousArguments := scope.CaseCondition("previous.id", access.ActionCaseRead); previousCondition != "" {
+		branch += ` AND (audit_events.event_name <> 'simple_siem.case.recurrence_linked' OR ` + previousCondition + `)`
+		arguments = append(arguments, previousArguments...)
+	}
+	if !canReadAlerts {
+		branch += " AND audit_events.event_name <> 'simple_siem.case.alert_added'"
+	}
+	return branch, arguments
 }
 
 // Assign sets or clears a case's assignee and returns the fresh detail.
@@ -1132,8 +1318,23 @@ func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, 
 
 	var detail CaseDetail
 	err := service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		state, err := access.LockPolicy(tx)
+		if err != nil {
+			return err
+		}
+		scope := access.ActorScope{}
+		if state == access.PolicyStateActive {
+			scope, err = access.LoadScope(ctx, tx, actor.UserID)
+			if err != nil {
+				return err
+			}
+			if _, err := lockCaseAlerts(tx, caseID); err != nil {
+				return err
+			}
+		}
+
 		var current caseRow
-		err := tx.Raw(`
+		err = tx.Raw(`
 			SELECT id::text AS id, case_number, status,
 			       assignee_user_id::text AS assignee_user_id, version
 			FROM cases
@@ -1145,6 +1346,11 @@ func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, 
 		if current.ID == "" {
 			return ErrCaseNotFound
 		}
+		if scope.Active() {
+			if err := requireCaseAction(ctx, tx, scope, caseID, access.ActionCaseWrite); err != nil {
+				return err
+			}
+		}
 		if current.Status == StatusClosed {
 			return ErrCaseClosed
 		}
@@ -1155,12 +1361,20 @@ func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, 
 		assigneeChanged := (current.AssigneeUserID == nil) != (assigneeID == nil) ||
 			(current.AssigneeUserID != nil && *current.AssigneeUserID != *assigneeID)
 		statusMoved := assigneeID != nil && transitionAllowed(current.Status, StatusInProgress, TriggerAssign)
+		if scope.Active() && assigneeID != nil {
+			if err := lockValidAssignee(tx, *assigneeID); err != nil {
+				return err
+			}
+			if err := requireAssigneeVisibility(ctx, tx, *assigneeID, caseID); err != nil {
+				return err
+			}
+		}
 		if !assigneeChanged && !statusMoved {
-			detail, err = loadCaseDetail(tx, "cases.id = ?", caseID)
+			detail, err = loadCaseDetail(tx, scope, "cases.id = ?", caseID)
 			return err
 		}
 
-		if assigneeID != nil {
+		if !scope.Active() && assigneeID != nil {
 			if err := lockValidAssignee(tx, *assigneeID); err != nil {
 				return err
 			}
@@ -1216,13 +1430,66 @@ func (service *Service) Assign(ctx context.Context, actor Actor, caseID string, 
 			}
 		}
 
-		detail, err = loadCaseDetail(tx, "cases.id = ?", caseID)
+		detail, err = loadCaseDetail(tx, scope, "cases.id = ?", caseID)
 		return err
 	})
 	if err != nil {
 		return CaseDetail{}, err
 	}
 	return detail, nil
+}
+
+// lockCaseAlerts locks the alerts currently linked to a case in id order and
+// returns their ids. A close must use these ids so it never locks an alert
+// after locking the case row, which would invert the alert-then-case order.
+func lockCaseAlerts(tx *gorm.DB, caseID string) ([]string, error) {
+	var alertIDs []string
+	err := tx.Raw(`
+		SELECT alerts.id::text AS id
+		FROM case_alerts
+		JOIN alerts ON alerts.id = case_alerts.alert_id
+		WHERE case_alerts.case_id = ?
+		ORDER BY alerts.id
+		FOR UPDATE OF alerts`, caseID).Scan(&alertIDs).Error
+	if err != nil {
+		return nil, fmt.Errorf("lock case alerts: %w", err)
+	}
+	return alertIDs, nil
+}
+
+func requireCaseAction(
+	ctx context.Context, database *gorm.DB, scope access.ActorScope, caseID string, action access.Action,
+) error {
+	canRead, err := caseVisibleForScope(ctx, database, scope, caseID, access.ActionCaseRead)
+	if err != nil {
+		return err
+	}
+	if !canRead {
+		return ErrCaseNotFound
+	}
+	canAct, err := caseVisibleForScope(ctx, database, scope, caseID, action)
+	if err != nil {
+		return err
+	}
+	if !canAct {
+		return ErrAccessDenied
+	}
+	return nil
+}
+
+func requireAssigneeVisibility(ctx context.Context, database *gorm.DB, assigneeID, caseID string) error {
+	scope, err := access.LoadScope(ctx, database, assigneeID)
+	if err != nil {
+		return err
+	}
+	visible, err := caseVisibleForScope(ctx, database, scope, caseID, access.ActionCaseRead)
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return ErrInvalidAssignee
+	}
+	return nil
 }
 
 // Counts returns the capped status and scope counts of the case queue. status
@@ -1234,6 +1501,10 @@ func (service *Service) Counts(ctx context.Context, actorUserID string, filter L
 	}
 	filter.Query = strings.TrimSpace(filter.Query)
 	tabStatus, err := countsStatus(status)
+	if err != nil {
+		return Counts{}, err
+	}
+	scope, err := access.LoadScope(ctx, service.database, actorUserID)
 	if err != nil {
 		return Counts{}, err
 	}
@@ -1249,7 +1520,7 @@ func (service *Service) Counts(ctx context.Context, actorUserID string, filter L
 		{&counts.Status.All, withStatus(base, "")},
 	}
 	for _, query := range statusQueries {
-		if err := service.countInto(ctx, actorUserID, query); err != nil {
+		if err := service.countInto(ctx, actorUserID, query, scope); err != nil {
 			return Counts{}, err
 		}
 	}
@@ -1267,7 +1538,7 @@ func (service *Service) Counts(ctx context.Context, actorUserID string, filter L
 		{&counts.Scope.Unassigned, scopeUnassigned},
 	}
 	for _, query := range scopeQueries {
-		if err := service.countInto(ctx, actorUserID, query); err != nil {
+		if err := service.countInto(ctx, actorUserID, query, scope); err != nil {
 			return Counts{}, err
 		}
 	}
@@ -1277,8 +1548,10 @@ func (service *Service) Counts(ctx context.Context, actorUserID string, filter L
 }
 
 // countInto runs one capped count into its target.
-func (service *Service) countInto(ctx context.Context, actorUserID string, query countQuery) error {
-	count, err := service.countCases(ctx, actorUserID, query.filter)
+func (service *Service) countInto(
+	ctx context.Context, actorUserID string, query countQuery, scope access.ActorScope,
+) error {
+	count, err := service.countCases(ctx, actorUserID, query.filter, scope)
 	if err != nil {
 		return err
 	}
@@ -1301,8 +1574,10 @@ func tabStatusCount(status StatusCounts, tabStatus string) int64 {
 }
 
 // countCases counts the filtered cases without scanning past the cap.
-func (service *Service) countCases(ctx context.Context, actorUserID string, filter ListFilter) (int64, error) {
-	conditions, arguments, err := caseConditions(filter, actorUserID)
+func (service *Service) countCases(
+	ctx context.Context, actorUserID string, filter ListFilter, scope access.ActorScope,
+) (int64, error) {
+	conditions, arguments, err := caseConditionsForScope(filter, actorUserID, scope)
 	if err != nil {
 		return 0, err
 	}
@@ -1378,7 +1653,11 @@ func (service *Service) Histogram(ctx context.Context, actorUserID string, filte
 
 	interval := chooseHistogramInterval(span)
 	alignedFrom := filter.From.Truncate(interval.duration).UTC()
-	conditions, arguments, err := caseConditions(filter, actorUserID)
+	scope, err := access.LoadScope(ctx, service.database, actorUserID)
+	if err != nil {
+		return Histogram{}, err
+	}
+	conditions, arguments, err := caseConditionsForScope(filter, actorUserID, scope)
 	if err != nil {
 		return Histogram{}, err
 	}

@@ -44,6 +44,14 @@ var (
 	ErrGrantExceedsCeiling = errors.New("grant exceeds built-in role ceiling")
 )
 
+// ActorScope is the allowlist of tags an actor may act on for each scoped
+// action, evaluated from the active policy. A zero value is an inactive
+// (PREVIEW) scope.
+type ActorScope struct {
+	active      bool
+	allowedTags map[Action]string
+}
+
 // Snapshot is one resource's canonical access requirement. Tags are empty
 // only when the classification is not CLASSIFIED.
 type Snapshot struct {

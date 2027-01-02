@@ -145,6 +145,10 @@ var (
 
 	// ErrForbidden is returned when the actor may not close cases.
 	ErrForbidden = errors.New("actor may not close cases")
+
+	// ErrAccessDenied is returned when the case is visible but the actor lacks
+	// the scoped grant for the requested action.
+	ErrAccessDenied = errors.New("actor lacks scoped access")
 )
 
 var (

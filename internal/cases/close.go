@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/access"
 	"github.com/RabbITCybErSeC/simple-siem/internal/alerts"
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
@@ -40,8 +41,12 @@ func (service *Service) Close(ctx context.Context, actor Actor, caseID string, r
 		if err := service.closeCase(tx, actor, caseID, request); err != nil {
 			return err
 		}
+		scope, scopeErr := access.LoadScope(ctx, tx, actor.UserID)
+		if scopeErr != nil {
+			return scopeErr
+		}
 		var loadErr error
-		detail, loadErr = loadCaseDetail(tx, "cases.id = ?", caseID)
+		detail, loadErr = loadCaseDetail(tx, scope, "cases.id = ?", caseID)
 		return loadErr
 	})
 	if err != nil {
@@ -77,7 +82,7 @@ func (service *Service) BulkClose(ctx context.Context, actor Actor, request Bulk
 		switch {
 		case closeErr == nil:
 			result.Status = BulkStatusClosed
-			summary, summaryErr := service.bulkCaseSummary(ctx, bulkCase.ID)
+			summary, summaryErr := service.bulkCaseSummary(ctx, actor.UserID, bulkCase.ID)
 			if summaryErr != nil {
 				return nil, summaryErr
 			}
@@ -87,14 +92,14 @@ func (service *Service) BulkClose(ctx context.Context, actor Actor, request Bulk
 			if errors.Is(closeErr, ErrCaseClosed) {
 				result.Status = BulkStatusStateConflict
 			}
-			summary, summaryErr := service.bulkCaseSummary(ctx, bulkCase.ID)
+			summary, summaryErr := service.bulkCaseSummary(ctx, actor.UserID, bulkCase.ID)
 			if summaryErr != nil {
 				return nil, summaryErr
 			}
 			result.Case = summary
 		case errors.Is(closeErr, ErrCaseNotFound):
 			result.Status = BulkStatusNotFound
-		case errors.Is(closeErr, ErrForbidden):
+		case errors.Is(closeErr, ErrForbidden), errors.Is(closeErr, ErrAccessDenied):
 			result.Status = BulkStatusForbidden
 		default:
 			return nil, closeErr
@@ -104,11 +109,23 @@ func (service *Service) BulkClose(ctx context.Context, actor Actor, request Bulk
 	return results, nil
 }
 
-// bulkCaseSummary reads the summary a refused bulk close returns.
-func (service *Service) bulkCaseSummary(ctx context.Context, caseID string) (*CaseSummary, error) {
+// bulkCaseSummary reads the summary a refused bulk close returns, only when
+// the case is still visible to the actor.
+func (service *Service) bulkCaseSummary(
+	ctx context.Context, actorUserID, caseID string,
+) (*CaseSummary, error) {
+	scope, err := access.LoadScope(ctx, service.database, actorUserID)
+	if err != nil {
+		return nil, err
+	}
+	query := selectCaseSummary + " WHERE cases.id = ?"
+	arguments := []any{caseID}
+	if condition, scopeArguments := scope.CaseCondition("cases.id", access.ActionCaseRead); condition != "" {
+		query += " AND " + condition
+		arguments = append(arguments, scopeArguments...)
+	}
 	var row summaryRow
-	err := service.database.WithContext(ctx).
-		Raw(selectCaseSummary+" WHERE cases.id = ?", caseID).Scan(&row).Error
+	err = service.database.WithContext(ctx).Raw(query, arguments...).Scan(&row).Error
 	if err != nil {
 		return nil, fmt.Errorf("read case summary: %w", err)
 	}
@@ -123,8 +140,20 @@ func (service *Service) bulkCaseSummary(ctx context.Context, caseID string) (*Ca
 // because an alert application locks the alert and then the case; the reverse
 // order would deadlock.
 func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, request CloseRequest) error {
+	state, err := access.LockPolicy(tx)
+	if err != nil {
+		return err
+	}
+	scope := access.ActorScope{}
+	if state == access.PolicyStateActive {
+		scope, err = access.LoadScope(transactionContext(tx), tx, actor.UserID)
+		if err != nil {
+			return err
+		}
+	}
+
 	var allowed bool
-	err := tx.Raw(`
+	err = tx.Raw(`
 		SELECT EXISTS (
 			SELECT 1
 			FROM users
@@ -141,11 +170,33 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 	}
 
 	var alertIDs []string
-	err = tx.Raw(
-		"SELECT alert_id::text AS alert_id FROM case_alerts WHERE case_id = ? ORDER BY alert_id", caseID,
-	).Scan(&alertIDs).Error
-	if err != nil {
-		return fmt.Errorf("read case alerts: %w", err)
+	if scope.Active() {
+		alertIDs, err = lockCaseAlerts(tx, caseID)
+		if err != nil {
+			return err
+		}
+	} else {
+		err = tx.Raw(
+			"SELECT alert_id::text AS alert_id FROM case_alerts WHERE case_id = ? ORDER BY alert_id", caseID,
+		).Scan(&alertIDs).Error
+		if err != nil {
+			return fmt.Errorf("read case alerts: %w", err)
+		}
+	}
+
+	if scope.Active() {
+		var lockedCaseID string
+		err = tx.Raw("SELECT id::text AS id FROM cases WHERE id = ? FOR UPDATE", caseID).
+			Scan(&lockedCaseID).Error
+		if err != nil {
+			return fmt.Errorf("lock case for access check: %w", err)
+		}
+		if lockedCaseID == "" {
+			return ErrCaseNotFound
+		}
+		if err := requireCaseAction(transactionContext(tx), tx, scope, caseID, access.ActionCaseClose); err != nil {
+			return err
+		}
 	}
 
 	if _, err := alerts.Close(tx, alertIDs); err != nil {
@@ -242,6 +293,13 @@ func (service *Service) closeCase(tx *gorm.DB, actor Actor, caseID string, reque
 	}
 
 	return nil
+}
+
+func transactionContext(tx *gorm.DB) context.Context {
+	if tx != nil && tx.Statement != nil && tx.Statement.Context != nil {
+		return tx.Statement.Context
+	}
+	return context.Background()
 }
 
 // validateCloseInput checks the outcome, reason, and conclusion every close

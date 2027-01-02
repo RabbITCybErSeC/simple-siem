@@ -60,7 +60,8 @@ commands:
   login-match        seed a scheduled login detection match
   detection-state    set a detection fixture state
   detection-history  add bounded login detection run history
-  detection-rewind   move the latest scheduled login run back for a due window`
+  detection-rewind   move the latest scheduled login run back for a due window
+  scope-fixture      manage the test-only scoped access fixture`
 
 	corpusUsage           = "usage: seed-e2e corpus --part <unassigned|rotated|alice> [--seed <n>] [--now <RFC3339>]"
 	addUsage              = "usage: seed-e2e add --title <text> --severity <LOW|MEDIUM|HIGH>"
@@ -119,6 +120,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return runDetectionHistory(ctx, args[1:], getenv, stdout, stderr)
 	case "detection-rewind":
 		return runDetectionRewind(ctx, args[1:], getenv, stdout, stderr)
+	case "scope-fixture":
+		return runScopeFixture(ctx, args[1:], getenv, stdout, stderr)
 	default:
 		_, _ = fmt.Fprintln(stderr, usage)
 		return 2

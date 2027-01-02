@@ -1308,7 +1308,7 @@ func TestListItemCarriesLastActivity(t *testing.T) {
 	if len(page.Items) != 1 {
 		t.Fatalf("got %d items, want 1", len(page.Items))
 	}
-	detail, err := service.Get(context.Background(), opened.ID)
+	detail, err := service.Get(context.Background(), "", opened.ID)
 	if err != nil {
 		t.Fatalf("get detail: %v", err)
 	}
@@ -2100,7 +2100,7 @@ func timelineAll(t *testing.T, service *Service, caseID, kind string, limit int)
 	all := make([]TimelineEntry, 0)
 	cursor := ""
 	for pageNumber := 1; pageNumber <= 100; pageNumber++ {
-		page, err := service.Timeline(context.Background(), caseID, kind, &limit, cursor)
+		page, err := service.Timeline(context.Background(), "", caseID, kind, &limit, cursor)
 		if err != nil {
 			t.Fatalf("timeline page %d: %v", pageNumber, err)
 		}
@@ -2139,11 +2139,11 @@ func TestGetDetailByIDAndNumber(t *testing.T) {
 		linkCaseAlert(t, db, main.ID, alertID)
 	}
 
-	byID, err := service.Get(context.Background(), main.ID)
+	byID, err := service.Get(context.Background(), "", main.ID)
 	if err != nil {
 		t.Fatalf("Get by id: %v", err)
 	}
-	byNumber, err := service.Get(context.Background(), strconv.FormatInt(main.CaseNumber, 10))
+	byNumber, err := service.Get(context.Background(), "", strconv.FormatInt(main.CaseNumber, 10))
 	if err != nil {
 		t.Fatalf("Get by number: %v", err)
 	}
@@ -2199,7 +2199,7 @@ func TestGetDetailNotFound(t *testing.T) {
 		"99999999999999999999",
 	} {
 		t.Run(ref, func(t *testing.T) {
-			_, err := service.Get(context.Background(), ref)
+			_, err := service.Get(context.Background(), "", ref)
 			if !errors.Is(err, ErrCaseNotFound) {
 				t.Fatalf("Get(%q) error = %v, want ErrCaseNotFound", ref, err)
 			}
@@ -2234,7 +2234,7 @@ func TestListAlertsOrderAndCursor(t *testing.T) {
 		t.Fatalf("set alert disposition: %v", err)
 	}
 
-	page, err := service.ListAlerts(context.Background(), detail.ID, intPointer(2), "")
+	page, err := service.ListAlerts(context.Background(), "", detail.ID, intPointer(2), "")
 	if err != nil {
 		t.Fatalf("ListAlerts first page: %v", err)
 	}
@@ -2261,7 +2261,7 @@ func TestListAlertsOrderAndCursor(t *testing.T) {
 			page.Items[1].Outcome, page.Items[1].ClosureReason)
 	}
 
-	secondPage, err := service.ListAlerts(context.Background(), detail.ID, intPointer(2), *page.NextCursor)
+	secondPage, err := service.ListAlerts(context.Background(), "", detail.ID, intPointer(2), *page.NextCursor)
 	if err != nil {
 		t.Fatalf("ListAlerts second page: %v", err)
 	}
@@ -2272,7 +2272,7 @@ func TestListAlertsOrderAndCursor(t *testing.T) {
 		t.Errorf("second page cursor = %q, want nil", *secondPage.NextCursor)
 	}
 
-	if _, err := service.ListAlerts(context.Background(), "00000000-0000-0000-0000-000000000000", intPointer(50), ""); !errors.Is(err, ErrCaseNotFound) {
+	if _, err := service.ListAlerts(context.Background(), "", "00000000-0000-0000-0000-000000000000", intPointer(50), ""); !errors.Is(err, ErrCaseNotFound) {
 		t.Fatalf("unknown case error = %v, want ErrCaseNotFound", err)
 	}
 }
@@ -2584,9 +2584,9 @@ func TestTimelineRejectsInvalidKind(t *testing.T) {
 	service, db := newTestService(t, 50)
 	detail := insertCase(t, db, caseFixture{Title: "Kind"})
 
-	_, err := service.Timeline(context.Background(), detail.ID, "NOTE", intPointer(50), "")
+	_, err := service.Timeline(context.Background(), "", detail.ID, "NOTE", intPointer(50), "")
 	expectValidationError(t, err, "kind")
-	if _, err := service.Timeline(context.Background(), "00000000-0000-0000-0000-000000000000", "", intPointer(50), ""); !errors.Is(err, ErrCaseNotFound) {
+	if _, err := service.Timeline(context.Background(), "", "00000000-0000-0000-0000-000000000000", "", intPointer(50), ""); !errors.Is(err, ErrCaseNotFound) {
 		t.Fatalf("unknown case error = %v, want ErrCaseNotFound", err)
 	}
 }

@@ -38,7 +38,7 @@ interface RequestLog {
 interface Responders {
   detail?: () => Response | Promise<Response>;
   alerts?: (search: URLSearchParams) => Response | Promise<Response>;
-  timeline?: (search: URLSearchParams) => Response;
+  timeline?: (search: URLSearchParams) => Response | Promise<Response>;
   assign?: (body: unknown) => Response | Promise<Response>;
 }
 
@@ -48,6 +48,7 @@ interface RenderDetailResult {
     requestsFor: (path: string) => RequestLog[];
   };
   router: ReturnType<typeof createMemoryRouter>;
+  queryClient: QueryClient;
 }
 
 const USER = {
@@ -360,7 +361,7 @@ function renderDetail(
     </QueryClientProvider>,
   );
 
-  return { api, router };
+  return { api, router, queryClient };
 }
 
 function detailRegion(): HTMLElement {
@@ -680,6 +681,264 @@ describe("case detail errors", () => {
     expect(
       await screen.findByText("You do not have permission to view this case."),
     ).toBeInTheDocument();
+  });
+
+  it("clears protected detail and ignores a late response after access loss", async () => {
+    let detailCalls = 0;
+    let releaseLateDetail: ((response: Response) => void) | undefined;
+    const lateDetail = new Promise<Response>((resolve) => {
+      releaseLateDetail = resolve;
+    });
+    const { queryClient } = renderDetail("/cases/312?scope=all", {
+      detail: () => {
+        detailCalls += 1;
+        return detailCalls === 1 ? jsonResponse(makeDetail()) : lateDetail;
+      },
+      alerts: () => errorResponse(404, "NOT_FOUND", "Not found"),
+    });
+
+    await screen.findByRole("heading", {
+      name: "#312 Brute force → success",
+      level: 2,
+    });
+    void queryClient.invalidateQueries({ queryKey: ["case", 312] });
+    await waitFor(() => {
+      expect(detailCalls).toBe(2);
+    });
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Alerts 3" }));
+
+    const region = detailRegion();
+    await waitFor(() => {
+      expect(
+        within(region).queryByText("Brute force → success"),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(region).queryByRole("button", { name: "Assign to me" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(region).queryByRole("button", { name: "Close case" }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      releaseLateDetail?.(jsonResponse(makeDetail()));
+      await Promise.resolve();
+    });
+    expect(
+      within(region).queryByText("Brute force → success"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(region).queryByRole("button", { name: "Close case" }),
+    ).not.toBeInTheDocument();
+    expect(
+      await within(region).findByText("You no longer have access to this case."),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps readable case metadata when an alert-only denial overlaps a detail refresh", async () => {
+    let detailCalls = 0;
+    let releaseDetail: ((response: Response) => void) | undefined;
+    const pendingDetail = new Promise<Response>((resolve) => {
+      releaseDetail = resolve;
+    });
+    const { queryClient } = renderDetail("/cases/312?scope=all", {
+      detail: () => {
+        detailCalls += 1;
+        return detailCalls === 1 ? jsonResponse(makeDetail()) : pendingDetail;
+      },
+      alerts: () => errorResponse(403, "FORBIDDEN", "No alert access"),
+    });
+
+    await screen.findByRole("heading", {
+      name: "#312 Brute force → success",
+      level: 2,
+    });
+    void queryClient.invalidateQueries({ queryKey: ["case", 312] });
+    await waitFor(() => {
+      expect(detailCalls).toBe(2);
+    });
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Alerts 3" }));
+    expect(
+      await screen.findByText(
+        "You do not have permission to view the case alerts.",
+      ),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      releaseDetail?.(jsonResponse(makeDetail()));
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "#312 Brute force → success",
+        level: 2,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("You no longer have access to this case."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears alert caches on an alert-only denial and keeps queue caches", async () => {
+    let alertsDenied = false;
+    const { queryClient } = renderDetail("/cases/312?scope=all&view=alerts", {
+      detail: () => jsonResponse(makeDetail()),
+      alerts: () =>
+        alertsDenied
+          ? errorResponse(403, "FORBIDDEN", "No alert access")
+          : pageResponse([ALERTS[0]]),
+      timeline: () => pageResponse([EVIDENCE_A]),
+    });
+
+    await screen.findByRole("heading", {
+      name: "#312 Brute force → success",
+      level: 2,
+    });
+    await screen.findByText("Brute force");
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Timeline" }));
+    await screen.findByText("evt-user-a");
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Alerts 3" }));
+    await screen.findByText("Brute force");
+    const queueKey = ["cases", "list", "inactive-tab"];
+    const queueData = {
+      pages: [
+        {
+          data: [SUMMARY],
+          pagination: { limit: 50, nextCursor: null },
+        },
+      ],
+      pageParams: [null],
+    };
+    queryClient.setQueryData(queueKey, queueData);
+
+    alertsDenied = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["case", "case_312", "alerts"],
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        queryClient.getQueryData(["case", "case_312", "alerts"]),
+      ).toBeUndefined();
+      expect(
+        queryClient.getQueryData(["case", "case_312", "timeline", "all"]),
+      ).toBeUndefined();
+    });
+    expect(queryClient.getQueryData(queueKey)).toEqual(queueData);
+    expect(
+      await screen.findByText(
+        "You do not have permission to view the case alerts.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("table", { name: "Alerts" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides an active timeline when an alert-only denial arrives from the alert list", async () => {
+    let alertsDenied = false;
+    const { queryClient } = renderDetail("/cases/312?scope=all&view=timeline", {
+      detail: () => jsonResponse(makeDetail()),
+      timeline: () => pageResponse([EVIDENCE_A]),
+      alerts: () =>
+        alertsDenied
+          ? errorResponse(403, "FORBIDDEN", "No alert access")
+          : pageResponse([ALERTS[0], ALERTS[1]]),
+    });
+
+    const region = await screen.findByRole("region", { name: "Case #312" });
+    await within(region).findByText("evt-user-a");
+    fireEvent.click(within(region).getByRole("button", { name: "Close case" }));
+    await screen.findByRole("dialog", { name: "Close case #312" });
+    await waitFor(() => {
+      expect(
+        queryClient.getQueryData(["case", "case_312", "alerts", "all"]),
+      ).toBeDefined();
+    });
+    expect(
+      queryClient
+        .getQueryCache()
+        .find({ queryKey: ["case", "case_312", "timeline", "all"] })
+        ?.getObserversCount(),
+    ).toBeGreaterThan(0);
+    expect(
+      queryClient
+        .getQueryCache()
+        .find({ queryKey: ["case", "case_312", "alerts", "all"] })
+        ?.getObserversCount(),
+    ).toBeGreaterThan(0);
+
+    alertsDenied = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["case", "case_312", "alerts"],
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        queryClient.getQueryData(["case", "case_312", "timeline", "all"]),
+      ).toBeUndefined();
+      expect(
+        queryClient.getQueryData(["case", "case_312", "alerts", "all"]),
+      ).toBeUndefined();
+    });
+    expect(
+      await within(region).findByText(
+        "You do not have permission to view the case timeline.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(region).queryByText("evt-user-a")).not.toBeInTheDocument();
+  });
+
+  it("removes cached alerts and timeline after detail access loss", async () => {
+    let detailCalls = 0;
+    const { queryClient } = renderDetail("/cases/312?scope=all&view=alerts", {
+      detail: () => {
+        detailCalls += 1;
+        return detailCalls === 1
+          ? jsonResponse(makeDetail())
+          : errorResponse(404, "NOT_FOUND", "Not found");
+      },
+      alerts: () => pageResponse([ALERTS[0]]),
+      timeline: () => pageResponse([EVIDENCE_A]),
+    });
+
+    await screen.findByRole("heading", {
+      name: "#312 Brute force → success",
+      level: 2,
+    });
+    await screen.findByText("Brute force");
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Timeline" }));
+    await screen.findByText("evt-user-a");
+    expect(
+      queryClient.getQueryData(["case", "case_312", "alerts"]),
+    ).toBeDefined();
+    expect(
+      queryClient.getQueryData(["case", "case_312", "timeline", "all"]),
+    ).toBeDefined();
+
+    void queryClient.invalidateQueries({ queryKey: ["case", 312] });
+    const region = detailRegion();
+    await waitFor(() => {
+      expect(
+        within(region).queryByText("Brute force → success"),
+      ).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(
+        queryClient.getQueryData(["case", "case_312", "alerts"]),
+      ).toBeUndefined();
+      expect(
+        queryClient.getQueryData(["case", "case_312", "timeline", "all"]),
+      ).toBeUndefined();
+      expect(queryClient.getQueryData(["case", 312])).toBeUndefined();
+    });
   });
 });
 

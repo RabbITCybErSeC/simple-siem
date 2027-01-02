@@ -6,8 +6,12 @@ import {
   type InfiniteData,
   type QueryClient,
 } from "@tanstack/react-query";
-import { apiRequest, get } from "../../../api/client";
-import { casesListPrefix } from "../queries";
+import { apiRequest } from "../../../api/client";
+import {
+  caseScopedGet,
+  caseScopedMutation,
+  casesListPrefix,
+} from "../queries";
 import type { CaseListResponse, CaseSummary } from "../types";
 import type {
   AlertSummary,
@@ -35,9 +39,11 @@ export function caseQueryKey(caseNumber: number) {
 }
 
 export function useCaseDetail(caseNumber: number) {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: caseQueryKey(caseNumber),
-    queryFn: () => get<CaseDetail>(`/cases/${caseNumber}`),
+    queryFn: () =>
+      caseScopedGet<CaseDetail>(queryClient, `/cases/${caseNumber}`),
   });
 }
 
@@ -46,7 +52,9 @@ export function useAssignCase() {
 
   return useMutation({
     mutationFn: ({ caseId, request }: AssignCaseVariables) =>
-      apiRequest<CaseDetail>("PATCH", `/cases/${caseId}`, request),
+      caseScopedMutation(queryClient, () =>
+        apiRequest<CaseDetail>("PATCH", `/cases/${caseId}`, request),
+      ),
     onSuccess: (detail, variables) => {
       queryClient.setQueryData(caseQueryKey(variables.caseNumber), detail);
       replaceQueueRow(queryClient, caseSummaryOf(detail));
@@ -60,10 +68,12 @@ export function useAssignCase() {
 }
 
 export function useCaseAlerts(caseId: string) {
+  const queryClient = useQueryClient();
   return useInfiniteQuery({
     queryKey: caseAlertsQueryKey(caseId),
     queryFn: ({ pageParam }) =>
-      get<CaseAlertsResponse>(
+      caseScopedGet<CaseAlertsResponse>(
+        queryClient,
         pagePath(`/cases/${caseId}/alerts`, pageParam),
       ),
     initialPageParam: null as string | null,
@@ -76,9 +86,11 @@ export function useCaseAlerts(caseId: string) {
  * dialog needs the whole set, so pages are followed until the cursor ends.
  */
 export function useAllCaseAlerts(caseId: string | undefined, enabled: boolean) {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: caseAllAlertsQueryKey(caseId),
-    queryFn: () => fetchAllAlerts(caseId as string),
+    queryFn: () =>
+      fetchAllAlerts(queryClient, caseId as string),
     enabled: enabled && caseId !== undefined,
   });
 }
@@ -88,7 +100,9 @@ export function useCloseCase() {
 
   return useMutation({
     mutationFn: ({ caseId, request }: CloseCaseVariables) =>
-      apiRequest<CaseDetail>("POST", `/cases/${caseId}/close`, request),
+      caseScopedMutation(queryClient, () =>
+        apiRequest<CaseDetail>("POST", `/cases/${caseId}/close`, request),
+      ),
     onSuccess: (detail, variables) => {
       queryClient.setQueryData(caseQueryKey(variables.caseNumber), detail);
       replaceQueueRow(queryClient, caseSummaryOf(detail));
@@ -109,7 +123,9 @@ export function useBulkCloseCases() {
 
   return useMutation({
     mutationFn: ({ request }: BulkCloseVariables) =>
-      apiRequest<BulkCloseResponse>("POST", "/cases/bulk-close", request),
+      caseScopedMutation(queryClient, () =>
+        apiRequest<BulkCloseResponse>("POST", "/cases/bulk-close", request),
+      ),
     onSuccess: (response, { caseNumbers }) => {
       // One cache write for the whole response: a returned summary is what the
       // server holds now (updated for CLOSED, current for a conflict). A result
@@ -148,6 +164,7 @@ export function useBulkCloseCases() {
 }
 
 export function useCaseTimeline(caseId: string, kind?: "ACTIVITY") {
+  const queryClient = useQueryClient();
   return useInfiniteQuery({
     queryKey: caseTimelineQueryKey(caseId, kind),
     queryFn: ({ pageParam }) => {
@@ -158,7 +175,8 @@ export function useCaseTimeline(caseId: string, kind?: "ACTIVITY") {
       if (pageParam !== null) {
         parameters.set("cursor", pageParam);
       }
-      return get<CaseTimelineResponse>(
+      return caseScopedGet<CaseTimelineResponse>(
+        queryClient,
         `/cases/${caseId}/timeline?${parameters.toString()}`,
       );
     },
@@ -242,13 +260,17 @@ function caseAllAlertsQueryKey(caseId: string | undefined) {
   return ["case", caseId, "alerts", "all"] as const;
 }
 
-async function fetchAllAlerts(caseId: string): Promise<AlertSummary[]> {
+async function fetchAllAlerts(
+  queryClient: QueryClient,
+  caseId: string,
+): Promise<AlertSummary[]> {
   const alerts: AlertSummary[] = [];
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
 
   do {
-    const page: CaseAlertsResponse = await get<CaseAlertsResponse>(
+    const page: CaseAlertsResponse = await caseScopedGet<CaseAlertsResponse>(
+      queryClient,
       pagePath(`/cases/${caseId}/alerts`, cursor, ALL_ALERTS_PAGE_LIMIT),
     );
     alerts.push(...page.data);

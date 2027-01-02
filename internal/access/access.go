@@ -73,6 +73,15 @@ type accountRow struct {
 	RoleNames   string `gorm:"column:role_names"`
 }
 
+type scopeRow struct {
+	State     string `gorm:"column:state"`
+	CaseRead  string `gorm:"column:case_read"`
+	AlertRead string `gorm:"column:alert_read"`
+	CaseWrite string `gorm:"column:case_write"`
+	CaseClose string `gorm:"column:case_close"`
+	CaseMerge string `gorm:"column:case_merge"`
+}
+
 // ValidTag reports whether tag is a canonical access tag.
 func ValidTag(tag string) bool {
 	return accessTagPattern.MatchString(tag)
@@ -140,6 +149,136 @@ func MergeSnapshots(existing, incoming Snapshot) Snapshot {
 		classification = ClassificationInvalid
 	}
 	return Snapshot{Classification: classification, Tags: tags}
+}
+
+// LockPolicy locks the policy row for the rest of a write transaction, so a
+// concurrent grant change cannot land between the scope check and the write.
+// It returns the locked policy state.
+func LockPolicy(database *gorm.DB) (string, error) {
+	var state string
+	err := database.Raw("SELECT state FROM access_policy WHERE id FOR SHARE").Scan(&state).Error
+	if err != nil {
+		return "", fmt.Errorf("lock access policy: %w", err)
+	}
+	if state == "" {
+		return "", fmt.Errorf("%w: access policy row is missing", ErrInvalidPolicy)
+	}
+	return state, nil
+}
+
+// LoadScope evaluates the actor's allowed tags for every scoped action in one
+// read. In PREVIEW the returned scope is inactive and every condition is empty.
+func LoadScope(ctx context.Context, database *gorm.DB, actorUserID string) (ActorScope, error) {
+	var actorValue any
+	if actorUserID != "" {
+		actorValue = actorUserID
+	}
+	var row scopeRow
+	err := database.WithContext(ctx).Raw(`
+		WITH policy AS (SELECT state FROM access_policy WHERE id),
+		     actor AS (SELECT NULLIF(?, '')::uuid AS user_id)
+		SELECT policy.state,
+		       CASE WHEN policy.state = 'ACTIVE' THEN access_allowed_tags(actor.user_id, 'case:read')::text ELSE '[]' END AS case_read,
+		       CASE WHEN policy.state = 'ACTIVE' THEN access_allowed_tags(actor.user_id, 'alert:read')::text ELSE '[]' END AS alert_read,
+		       CASE WHEN policy.state = 'ACTIVE' THEN access_allowed_tags(actor.user_id, 'case:write')::text ELSE '[]' END AS case_write,
+		       CASE WHEN policy.state = 'ACTIVE' THEN access_allowed_tags(actor.user_id, 'case:close')::text ELSE '[]' END AS case_close,
+		       CASE WHEN policy.state = 'ACTIVE' THEN access_allowed_tags(actor.user_id, 'case:merge')::text ELSE '[]' END AS case_merge
+		FROM policy CROSS JOIN actor`, actorValue).Scan(&row).Error
+	if err != nil {
+		return ActorScope{}, fmt.Errorf("load access scope: %w", err)
+	}
+	if row.State == "" {
+		return ActorScope{}, fmt.Errorf("%w: access policy row is missing", ErrInvalidPolicy)
+	}
+	if row.State != PolicyStateActive {
+		return ActorScope{}, nil
+	}
+	return ActorScope{
+		active: true,
+		allowedTags: map[Action]string{
+			ActionCaseRead:  row.CaseRead,
+			ActionAlertRead: row.AlertRead,
+			ActionCaseWrite: row.CaseWrite,
+			ActionCaseClose: row.CaseClose,
+			ActionCaseMerge: row.CaseMerge,
+		},
+	}, nil
+}
+
+// Active reports whether the scope enforces an ACTIVE access policy.
+func (scope ActorScope) Active() bool {
+	return scope.active
+}
+
+// AllowedTags returns the canonical JSON tag array for action.
+func (scope ActorScope) AllowedTags(action Action) string {
+	if !scope.active {
+		return "[]"
+	}
+	if tags, ok := scope.allowedTags[action]; ok && tags != "" {
+		return tags
+	}
+	return "[]"
+}
+
+// CaseCondition returns the SQL predicate that allows the case named by
+// caseIDExpression for action. A case requires at least one linked alert, every
+// linked alert classified, and every alert tag allowed for the action.
+func (scope ActorScope) CaseCondition(caseIDExpression string, action Action) (string, []any) {
+	if !scope.active {
+		return "", nil
+	}
+	condition := `(EXISTS (
+		SELECT 1 FROM case_alerts AS scope_case_links
+		WHERE scope_case_links.case_id = ` + caseIDExpression + `
+	) AND NOT EXISTS (
+		SELECT 1
+		FROM case_alerts AS scope_case_links
+		JOIN alerts AS scope_case_alerts ON scope_case_alerts.id = scope_case_links.alert_id
+		WHERE scope_case_links.case_id = ` + caseIDExpression + `
+		  AND (
+			scope_case_alerts.access_classification <> 'CLASSIFIED'
+			OR NOT (scope_case_alerts.access_tags <@ ?::jsonb)
+		  )
+	))`
+	return condition, []any{scope.AllowedTags(action)}
+}
+
+// AlertCondition returns the SQL predicate that allows the alert named by
+// alertAlias. An unlinked alert uses its own snapshot; a linked alert requires
+// every alert of its containing case to satisfy both alert:read and case:read.
+func (scope ActorScope) AlertCondition(alertAlias string) (string, []any) {
+	if !scope.active {
+		return "", nil
+	}
+	alertRead := scope.AllowedTags(ActionAlertRead)
+	condition := `(
+		(
+			NOT EXISTS (
+				SELECT 1 FROM case_alerts AS scope_alert_links
+				WHERE scope_alert_links.alert_id = ` + alertAlias + `.id
+			)
+			AND ` + alertAlias + `.access_classification = 'CLASSIFIED'
+			AND ` + alertAlias + `.access_tags <@ ?::jsonb
+		)
+		OR EXISTS (
+			SELECT 1
+			FROM case_alerts AS scope_alert_links
+			WHERE scope_alert_links.alert_id = ` + alertAlias + `.id
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM case_alerts AS scope_case_links
+				JOIN alerts AS scope_case_alerts ON scope_case_alerts.id = scope_case_links.alert_id
+				WHERE scope_case_links.case_id = scope_alert_links.case_id
+				  AND (
+					scope_case_alerts.access_classification <> 'CLASSIFIED'
+					OR NOT (scope_case_alerts.access_tags <@ ?::jsonb)
+					OR NOT (scope_case_alerts.access_tags <@ ?::jsonb)
+				  )
+			  )
+		)
+	)`
+	return condition, []any{alertRead, alertRead, scope.AllowedTags(ActionCaseRead)}
 }
 
 // Allows evaluates one requirement and action through the PostgreSQL predicate.

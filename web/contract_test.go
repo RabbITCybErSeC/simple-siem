@@ -270,11 +270,11 @@ func seedContractCases(t *testing.T, db *gorm.DB, casesService *cases.Service, e
 		t.Fatalf("alerts.Apply: %v", err)
 	}
 
-	first, err := casesService.Get(ctx, "1")
+	first, err := casesService.Get(ctx, "", "1")
 	if err != nil {
 		t.Fatalf("casesService.Get(1): %v", err)
 	}
-	second, err := casesService.Get(ctx, "2")
+	second, err := casesService.Get(ctx, "", "2")
 	if err != nil {
 		t.Fatalf("casesService.Get(2): %v", err)
 	}

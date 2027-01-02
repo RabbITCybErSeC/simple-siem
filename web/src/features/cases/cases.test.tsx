@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { InfiniteData } from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -16,6 +17,7 @@ import { createQueryClient } from "../auth/session";
 import { writeTimeZone } from "../shell/timeZone";
 import type { CaseDetail } from "./detail/types";
 import { countNewOrUpdated } from "./queries";
+import { defaultCaseQueueState, listParams } from "./urlState";
 import type {
   CaseCounts,
   CaseHistogram,
@@ -1342,6 +1344,144 @@ describe("auto-refresh", () => {
     expect(caseRow(table, 311)).toHaveFocus();
   });
 
+  it("removes rows missing from a complete refresh page", async () => {
+    let latest = OPEN_CASES;
+    renderCases(REFRESH_PATH, {
+      list: () => jsonResponse(listResponse(latest)),
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+
+    latest = [OPEN_CASES[1]];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+
+    await waitFor(() => {
+      expect(
+        within(table).queryByText("Brute force → success"),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(table).getByText("Impossible travel")).toBeInTheDocument();
+  });
+
+  it("removes a revoked row from a multi-page queue after refresh", async () => {
+    let revoked = false;
+    const thirdCase = caseSummary({
+      id: "case_310",
+      caseNumber: 310,
+      title: "Third case",
+      lastActivityAt: "2026-11-09T10:30:00Z",
+    });
+    const { queryClient } = renderCases(REFRESH_PATH, {
+      list: (url) => {
+        if (url.searchParams.get("cursor") === "second") {
+          return jsonResponse(listResponse([thirdCase]));
+        }
+        const rows = revoked ? [OPEN_CASES[0], thirdCase] : OPEN_CASES;
+        return jsonResponse(listResponse(rows, "second"));
+      },
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await within(table).findByText("Third case");
+
+    revoked = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+
+    await waitFor(() => {
+      expect(
+        within(table).queryByText("Impossible travel"),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(table).getByText("Brute force → success"),
+    ).toBeInTheDocument();
+    expect(within(table).getAllByText("Third case")).toHaveLength(1);
+    expect(screen.queryByText(/new or updated case/)).not.toBeInTheDocument();
+    const key = [
+      "cases",
+      "list",
+      listParams(defaultCaseQueueState).toString(),
+    ];
+    const data = queryClient.getQueryData<InfiniteData<CaseListResponse>>(key);
+    expect(data?.pages).toHaveLength(2);
+    expect(data?.pageParams).toEqual([null, "second"]);
+    expect(data?.pages[0].data.map((item) => item.id)).toEqual(["case_312"]);
+  });
+
+  it("drops unavailable rows only from the refreshed queue cache", async () => {
+    let latest = OPEN_CASES;
+    const { queryClient } = renderCases(REFRESH_PATH, {
+      list: () => jsonResponse(listResponse(latest)),
+    });
+    const otherKey = ["cases", "list", "cached-closed-tab"];
+    const otherData = {
+      pages: [listResponse([OPEN_CASES[0]])],
+      pageParams: [null],
+    };
+    queryClient.setQueryData(otherKey, otherData);
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+
+    latest = [OPEN_CASES[1]];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+
+    await waitFor(() => {
+      expect(
+        within(table).queryByText("Brute force → success"),
+      ).not.toBeInTheDocument();
+    });
+    expect(queryClient.getQueryData(otherKey)).toEqual(otherData);
+  });
+
+  it("keeps pageParams aligned when a completely refreshed page is dropped", async () => {
+    let latest = OPEN_CASES;
+    const { queryClient } = renderCases(REFRESH_PATH, {
+      list: (url) => {
+        if (url.searchParams.get("cursor") === "second") {
+          return jsonResponse(
+            listResponse([
+              caseSummary({
+                id: "case_310",
+                caseNumber: 310,
+                title: "Third case",
+              }),
+            ]),
+          );
+        }
+        return jsonResponse(
+          listResponse(latest, latest === OPEN_CASES ? "second" : null),
+        );
+      },
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await within(table).findByText("Third case");
+
+    latest = [OPEN_CASES[1]];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+
+    await waitFor(() => {
+      expect(
+        within(table).queryByText("Brute force → success"),
+      ).not.toBeInTheDocument();
+    });
+    const key = ["cases", "list", listParams(defaultCaseQueueState).toString()];
+    const data = queryClient.getQueryData<InfiniteData<CaseListResponse>>(key);
+    expect(data?.pages).toHaveLength(1);
+    expect(data?.pageParams).toEqual([null]);
+    expect(data?.pages[0].data.map((item) => item.id)).toEqual(["case_311"]);
+  });
+
   it("uses the singular for one new or updated case", async () => {
     let latest = OPEN_CASES;
     renderCases(REFRESH_PATH, {
@@ -1691,6 +1831,54 @@ describe("refresh failure recovery", () => {
     });
     expect(screen.getByText(/^Checked /)).toBeInTheDocument();
     expect(listCalls).toBeGreaterThan(2);
+  });
+
+  it("clears protected queue data when a refresh reports access loss and retries", async () => {
+    let denied = false;
+    renderCases("/cases", {
+      list: () =>
+        denied
+          ? errorResponse(403, "FORBIDDEN", "permission denied")
+          : jsonResponse(listResponse(OPEN_CASES)),
+      counts: () =>
+        denied
+          ? errorResponse(403, "FORBIDDEN", "permission denied")
+          : jsonResponse(COUNTS),
+      histogram: () =>
+        denied
+          ? errorResponse(403, "FORBIDDEN", "permission denied")
+          : jsonResponse(HISTOGRAM),
+    });
+    const table = await screen.findByRole("table", {
+      name: "Cases: Open, Mine",
+    });
+    await within(table).findByText("Brute force → success");
+
+    denied = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByText("Brute force → success"),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await within(table).findByText(
+        "You do not have permission to view this queue.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: /^Open 42/ }),
+    ).not.toBeInTheDocument();
+
+    denied = false;
+    fireEvent.click(within(table).getByRole("button", { name: "Retry" }));
+    expect(
+      await within(table).findByText("Brute force → success"),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("tab", { name: /^Open 42/ }),
+    ).toBeInTheDocument();
   });
 
   it("keeps cached counts when their refresh fails and clears the alert on retry", async () => {

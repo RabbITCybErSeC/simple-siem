@@ -101,7 +101,8 @@ func (handler caseHandler) histogram(c *gin.Context) {
 }
 
 func (handler caseHandler) detail(c *gin.Context) {
-	detail, err := handler.service.Get(c.Request.Context(), c.Param("caseId"))
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	detail, err := handler.service.Get(c.Request.Context(), actor.UserID, c.Param("caseId"))
 	if err != nil {
 		writeCaseError(c, handler.logger, err)
 		return
@@ -119,7 +120,8 @@ func (handler caseHandler) alerts(c *gin.Context) {
 		return
 	}
 
-	page, err := handler.service.ListAlerts(c.Request.Context(), caseID, filter.Limit, filter.Cursor)
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	page, err := handler.service.ListAlerts(c.Request.Context(), actor.UserID, caseID, filter.Limit, filter.Cursor)
 	if err != nil {
 		writeCaseError(c, handler.logger, err)
 		return
@@ -140,8 +142,9 @@ func (handler caseHandler) timeline(c *gin.Context) {
 		return
 	}
 
+	actor := c.MustGet(ActorKey).(auth.Actor)
 	page, err := handler.service.Timeline(
-		c.Request.Context(), caseID, query.Get("kind"), filter.Limit, filter.Cursor,
+		c.Request.Context(), actor.UserID, caseID, query.Get("kind"), filter.Limit, filter.Cursor,
 	)
 	if err != nil {
 		writeCaseError(c, handler.logger, err)
@@ -389,6 +392,8 @@ func writeCaseError(c *gin.Context, logger *slog.Logger, err error) {
 		writeError(c, http.StatusBadRequest, codeValidationError, "invalid "+validation.Parameter)
 	case errors.Is(err, cases.ErrCaseNotFound):
 		writeError(c, http.StatusNotFound, codeNotFound, "case not found")
+	case errors.Is(err, cases.ErrAccessDenied):
+		writeError(c, http.StatusForbidden, codeForbidden, "permission denied")
 	case errors.Is(err, cases.ErrVersionConflict):
 		writeError(c, http.StatusConflict, codeVersionConflict, cases.ErrVersionConflict.Error())
 	case errors.Is(err, cases.ErrCaseClosed):

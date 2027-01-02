@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import {
   LinkIcon,
   Maximize2Icon,
@@ -40,7 +41,12 @@ import {
   TimelineSection,
 } from "./CaseSections";
 import { describeCaseFailure } from "./failures";
-import { useAssignCase, useCaseDetail } from "./queries";
+import {
+  CaseAccessLostError,
+  isCaseAccessLoss,
+  useCaseAccessState,
+} from "../queries";
+import { caseQueryKey, useAssignCase, useCaseDetail } from "./queries";
 import type { CaseActionFailure, CaseDetail as CaseDetailData } from "./types";
 
 export interface CaseDetailProps {
@@ -112,8 +118,36 @@ export function CaseDetail({
   onLayoutChange,
   onClose,
 }: CaseDetailProps) {
+  const queryClient = useQueryClient();
   const detailQuery = useCaseDetail(caseNumber);
-  const detail = detailQuery.data;
+  const caseAccess = useCaseAccessState();
+  const [seenDetailAccess] = useState(caseAccess.detail);
+  const hiddenForAccessLoss = caseAccess.detail !== seenDetailAccess;
+  const accessLost =
+    hiddenForAccessLoss ||
+    (detailQuery.isError &&
+      (detailQuery.error instanceof CaseAccessLostError ||
+        isCaseAccessLoss(detailQuery.error)));
+  const loadedCaseId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (detailQuery.data !== undefined) {
+      loadedCaseId.current = detailQuery.data.id;
+    }
+  }, [detailQuery.data]);
+  useEffect(() => {
+    if (!hiddenForAccessLoss) {
+      return;
+    }
+    const caseId = loadedCaseId.current;
+    if (caseId !== undefined) {
+      queryClient.removeQueries({ queryKey: ["case", caseId] });
+    }
+    queryClient.removeQueries({
+      queryKey: caseQueryKey(caseNumber),
+      exact: true,
+    });
+  }, [hiddenForAccessLoss, queryClient, caseNumber]);
+  const detail = accessLost ? undefined : detailQuery.data;
   const { data: currentUser } = useCurrentUser();
   const {
     mutate: assignCaseMutation,
@@ -265,7 +299,9 @@ export function CaseDetail({
   const loadFailure =
     detailQuery.isError && detailQuery.error !== null
       ? describeDetailFailure(detailQuery.error, caseNumber)
-      : null;
+      : hiddenForAccessLoss
+        ? { message: "You no longer have access to this case.", retry: false }
+        : null;
 
   return (
     <section
@@ -495,6 +531,12 @@ function describeDetailFailure(
   error: Error,
   caseNumber: number,
 ): DetailFailure {
+  if (error instanceof CaseAccessLostError) {
+    return {
+      message: "You no longer have access to this case.",
+      retry: false,
+    };
+  }
   if (error instanceof ApiError) {
     if (error.status === 404) {
       return {

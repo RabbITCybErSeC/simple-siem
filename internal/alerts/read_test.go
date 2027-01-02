@@ -201,7 +201,7 @@ func TestListAlerts(t *testing.T) {
 	base := testEventTime
 
 	t.Run("default order pages to the end", func(t *testing.T) {
-		first, err := reader.List(context.Background(), ListFilter{Limit: intPointer(2)})
+		first, err := reader.List(context.Background(), "", ListFilter{Limit: intPointer(2)})
 		if err != nil {
 			t.Fatalf("List first page: %v", err)
 		}
@@ -234,7 +234,7 @@ func TestListAlerts(t *testing.T) {
 			t.Errorf("last event location = %v, want UTC", withoutCase.LastEventAt.Location())
 		}
 
-		second, err := reader.List(context.Background(), ListFilter{Limit: intPointer(2), Cursor: *first.NextCursor})
+		second, err := reader.List(context.Background(), "", ListFilter{Limit: intPointer(2), Cursor: *first.NextCursor})
 		if err != nil {
 			t.Fatalf("List second page: %v", err)
 		}
@@ -245,7 +245,7 @@ func TestListAlerts(t *testing.T) {
 			t.Fatal("second page has no next cursor")
 		}
 
-		third, err := reader.List(context.Background(), ListFilter{Limit: intPointer(2), Cursor: *second.NextCursor})
+		third, err := reader.List(context.Background(), "", ListFilter{Limit: intPointer(2), Cursor: *second.NextCursor})
 		if err != nil {
 			t.Fatalf("List third page: %v", err)
 		}
@@ -357,7 +357,7 @@ func TestListAlerts(t *testing.T) {
 			FromExpression: "now-24h", ToExpression: "now",
 			From: &from, To: &to, Limit: intPointer(1),
 		}
-		first, err := reader.List(context.Background(), filter)
+		first, err := reader.List(context.Background(), "", filter)
 		if err != nil {
 			t.Fatalf("List first page: %v", err)
 		}
@@ -372,7 +372,7 @@ func TestListAlerts(t *testing.T) {
 		filter.From = timePointer(from.Add(time.Second))
 		filter.To = timePointer(to.Add(time.Second))
 		filter.Cursor = *first.NextCursor
-		second, err := reader.List(context.Background(), filter)
+		second, err := reader.List(context.Background(), "", filter)
 		if err != nil {
 			t.Fatalf("List second page of a relative range: %v", err)
 		}
@@ -382,7 +382,7 @@ func TestListAlerts(t *testing.T) {
 	})
 
 	t.Run("cursor from other filters", func(t *testing.T) {
-		first, err := reader.List(context.Background(), ListFilter{
+		first, err := reader.List(context.Background(), "", ListFilter{
 			Severities: []string{"HIGH"}, Limit: intPointer(1),
 		})
 		if err != nil {
@@ -391,7 +391,7 @@ func TestListAlerts(t *testing.T) {
 		if first.NextCursor == nil {
 			t.Fatal("first page has no next cursor")
 		}
-		_, err = reader.List(context.Background(), ListFilter{
+		_, err = reader.List(context.Background(), "", ListFilter{
 			Severities: []string{"LOW"}, Limit: intPointer(1), Cursor: *first.NextCursor,
 		})
 		if !errors.Is(err, paging.ErrInvalidCursor) {
@@ -426,7 +426,7 @@ func TestListAlertsValidation(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := reader.List(context.Background(), test.filter)
+			_, err := reader.List(context.Background(), "", test.filter)
 			expectPagingValidation(t, err, test.parameter)
 		})
 	}
@@ -472,7 +472,7 @@ func TestGetAlert(t *testing.T) {
 		testEventTime.Add(time.Hour), testEventTime.Add(2*time.Hour), testEventTime.Add(3*time.Hour))
 
 	t.Run("detail fields", func(t *testing.T) {
-		detail, err := reader.Get(context.Background(), alertID)
+		detail, err := reader.Get(context.Background(), "", alertID)
 		if err != nil {
 			t.Fatalf("Get: %v", err)
 		}
@@ -573,11 +573,11 @@ func TestGetAlert(t *testing.T) {
 			t.Fatalf("second action = %q, want CREATED after the split", second.Action)
 		}
 
-		firstDetail, err := reader.Get(context.Background(), first.AlertID)
+		firstDetail, err := reader.Get(context.Background(), "", first.AlertID)
 		if err != nil {
 			t.Fatalf("Get first alert: %v", err)
 		}
-		secondDetail, err := reader.Get(context.Background(), second.AlertID)
+		secondDetail, err := reader.Get(context.Background(), "", second.AlertID)
 		if err != nil {
 			t.Fatalf("Get second alert: %v", err)
 		}
@@ -591,7 +591,7 @@ func TestGetAlert(t *testing.T) {
 
 	t.Run("unknown ids", func(t *testing.T) {
 		for _, id := range []string{"not-a-uuid", "00000000-0000-0000-0000-000000000000"} {
-			if _, err := reader.Get(context.Background(), id); !errors.Is(err, ErrAlertNotFound) {
+			if _, err := reader.Get(context.Background(), "", id); !errors.Is(err, ErrAlertNotFound) {
 				t.Errorf("Get(%q) error = %v, want ErrAlertNotFound", id, err)
 			}
 		}
@@ -629,7 +629,7 @@ func TestAlertOccurrences(t *testing.T) {
 		}
 	}
 
-	page, err := reader.Occurrences(context.Background(), created.AlertID, nil, "")
+	page, err := reader.Occurrences(context.Background(), "", created.AlertID, nil, "")
 	if err != nil {
 		t.Fatalf("Occurrences: %v", err)
 	}
@@ -648,7 +648,7 @@ func TestAlertOccurrences(t *testing.T) {
 		t.Errorf("observed at = %v, want %v in UTC", page.Items[0].ObservedAt, testEventTime.Add(10*time.Minute))
 	}
 
-	firstPage, err := reader.Occurrences(context.Background(), created.AlertID, intPointer(1), "")
+	firstPage, err := reader.Occurrences(context.Background(), "", created.AlertID, intPointer(1), "")
 	if err != nil {
 		t.Fatalf("Occurrences first page: %v", err)
 	}
@@ -656,7 +656,7 @@ func TestAlertOccurrences(t *testing.T) {
 		t.Fatalf("first page = %d items, cursor %v, want one item and a cursor",
 			len(firstPage.Items), firstPage.NextCursor)
 	}
-	secondPage, err := reader.Occurrences(context.Background(), created.AlertID, intPointer(1), *firstPage.NextCursor)
+	secondPage, err := reader.Occurrences(context.Background(), "", created.AlertID, intPointer(1), *firstPage.NextCursor)
 	if err != nil {
 		t.Fatalf("Occurrences second page: %v", err)
 	}
@@ -673,11 +673,11 @@ func TestAlertOccurrences(t *testing.T) {
 		FirstEventAt: testEventTime,
 		LastEventAt:  testEventTime,
 	})
-	if _, err := reader.Occurrences(context.Background(), otherAlertID, nil, *firstPage.NextCursor); !errors.Is(err, paging.ErrInvalidCursor) {
+	if _, err := reader.Occurrences(context.Background(), "", otherAlertID, nil, *firstPage.NextCursor); !errors.Is(err, paging.ErrInvalidCursor) {
 		t.Errorf("cursor from another alert error = %v, want ErrInvalidCursor", err)
 	}
 	for _, id := range []string{"not-a-uuid", "00000000-0000-0000-0000-000000000000"} {
-		if _, err := reader.Occurrences(context.Background(), id, nil, ""); !errors.Is(err, ErrAlertNotFound) {
+		if _, err := reader.Occurrences(context.Background(), "", id, nil, ""); !errors.Is(err, ErrAlertNotFound) {
 			t.Errorf("Occurrences(%q) error = %v, want ErrAlertNotFound", id, err)
 		}
 	}
@@ -729,7 +729,7 @@ func TestAlertEvidence(t *testing.T) {
 		t.Fatalf("write dataset event: %v", err)
 	}
 
-	page, err := reader.Evidence(context.Background(), alertID, nil, "")
+	page, err := reader.Evidence(context.Background(), "", alertID, nil, "")
 	if err != nil {
 		t.Fatalf("Evidence: %v", err)
 	}
@@ -793,7 +793,7 @@ func TestAlertEvidence(t *testing.T) {
 		t.Errorf("stored api-key = %q, want the secret unchanged", storedAPIKey)
 	}
 
-	firstPage, err := reader.Evidence(context.Background(), alertID, intPointer(1), "")
+	firstPage, err := reader.Evidence(context.Background(), "", alertID, intPointer(1), "")
 	if err != nil {
 		t.Fatalf("Evidence first page: %v", err)
 	}
@@ -801,7 +801,7 @@ func TestAlertEvidence(t *testing.T) {
 		t.Fatalf("first page = %d items, cursor %v, want one item and a cursor",
 			len(firstPage.Items), firstPage.NextCursor)
 	}
-	secondPage, err := reader.Evidence(context.Background(), alertID, intPointer(1), *firstPage.NextCursor)
+	secondPage, err := reader.Evidence(context.Background(), "", alertID, intPointer(1), *firstPage.NextCursor)
 	if err != nil {
 		t.Fatalf("Evidence second page: %v", err)
 	}
@@ -818,16 +818,16 @@ func TestAlertEvidence(t *testing.T) {
 		FirstEventAt: testEventTime,
 		LastEventAt:  testEventTime,
 	})
-	if _, err := reader.Evidence(context.Background(), otherAlertID, nil, *firstPage.NextCursor); !errors.Is(err, paging.ErrInvalidCursor) {
+	if _, err := reader.Evidence(context.Background(), "", otherAlertID, nil, *firstPage.NextCursor); !errors.Is(err, paging.ErrInvalidCursor) {
 		t.Errorf("cursor from another alert error = %v, want ErrInvalidCursor", err)
 	}
 	uppercaseID := "ev_" + strings.ToUpper(hex.EncodeToString(missingKey.Hash()))
 	uppercaseCursor := paging.EncodeCursor(testEventTime, uppercaseID, paging.HashParts("alert-evidence", alertID))
-	if _, err := reader.Evidence(context.Background(), alertID, nil, uppercaseCursor); !errors.Is(err, paging.ErrInvalidCursor) {
+	if _, err := reader.Evidence(context.Background(), "", alertID, nil, uppercaseCursor); !errors.Is(err, paging.ErrInvalidCursor) {
 		t.Errorf("uppercase evidence id error = %v, want ErrInvalidCursor", err)
 	}
 	for _, id := range []string{"not-a-uuid", "00000000-0000-0000-0000-000000000000"} {
-		if _, err := reader.Evidence(context.Background(), id, nil, ""); !errors.Is(err, ErrAlertNotFound) {
+		if _, err := reader.Evidence(context.Background(), "", id, nil, ""); !errors.Is(err, ErrAlertNotFound) {
 			t.Errorf("Evidence(%q) error = %v, want ErrAlertNotFound", id, err)
 		}
 	}
@@ -1004,7 +1004,7 @@ func seedListAlerts(t *testing.T, db *gorm.DB) listSeed {
 
 func listAlertIDs(t *testing.T, reader *Reader, filter ListFilter) []string {
 	t.Helper()
-	page, err := reader.List(context.Background(), filter)
+	page, err := reader.List(context.Background(), "", filter)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}

@@ -128,7 +128,7 @@ func TestVolumeBudgets(t *testing.T) {
 	service := NewService(volumeDatabase, volumePublicURL, volumeMaxCasesPerHour)
 	shapes := volumeReadShapes(t, ctx, service, now, mineActorID)
 
-	results := make([]volumeResult, 0, len(shapes)+1)
+	results := make([]volumeResult, 0, len(shapes)*3+1)
 	for _, shape := range shapes {
 		shapeP95 := measureShape(t, ctx, service, shape)
 		results = append(results, volumeResult{name: shape.name, p95: shapeP95, budget: shape.budget})
@@ -138,6 +138,20 @@ func TestVolumeBudgets(t *testing.T) {
 	measureIndexBuilds(t, ctx, volumeDatabase, caseCount)
 	burstP95 := measureAlertBurst(t, ctx, volumeDatabase, now)
 	results = append(results, volumeResult{name: "alert apply burst", p95: burstP95, budget: volumeApplyBudget})
+
+	// Active policy reads on the same data: one analyst with every tag and a
+	// restricted reader whose grants cover only one of four tag combinations.
+	activateVolumeAccess(t, ctx, volumeDatabase, mineActorID)
+	for _, shape := range prefixVolumeShapes("active ", shapes) {
+		shapeP95 := measureShape(t, ctx, service, shape)
+		results = append(results, volumeResult{name: shape.name, p95: shapeP95, budget: shape.budget})
+	}
+	restrictedActorID := createRestrictedVolumeActor(t, ctx, volumeDatabase)
+	restrictedShapes := volumeReadShapes(t, ctx, service, now, restrictedActorID)
+	for _, shape := range prefixVolumeShapes("restricted active ", restrictedShapes) {
+		shapeP95 := measureShape(t, ctx, service, shape)
+		results = append(results, volumeResult{name: shape.name, p95: shapeP95, budget: shape.budget})
+	}
 
 	t.Logf("%-30s %10s %10s  %s", "shape", "p95", "budget", "result")
 	for _, result := range results {
@@ -200,6 +214,69 @@ func logCaseIndexSizes(t *testing.T, ctx context.Context, volumeDatabase *gorm.D
 	for _, index := range sizes {
 		t.Logf("index %s: %s", index.Name, index.Size)
 	}
+}
+
+func prefixVolumeShapes(prefix string, shapes []volumeShape) []volumeShape {
+	prefixed := make([]volumeShape, len(shapes))
+	for index, shape := range shapes {
+		shape.name = prefix + shape.name
+		prefixed[index] = shape
+	}
+	return prefixed
+}
+
+func activateVolumeAccess(t *testing.T, ctx context.Context, database *gorm.DB, analystID string) {
+	t.Helper()
+	if err := database.WithContext(ctx).Exec(
+		"UPDATE access_policy SET state = 'ACTIVE', revision = revision + 1, updated_at = now() WHERE id",
+	).Error; err != nil {
+		t.Fatalf("activate volume access policy: %v", err)
+	}
+	tags := []string{"identity", "hr", "general"}
+	actions := []string{"case:read", "case:write", "case:close", "case:merge", "alert:read"}
+	for _, tag := range tags {
+		for _, action := range actions {
+			if err := database.WithContext(ctx).Exec(`
+				INSERT INTO access_grants (role_name, access_tag, permission)
+				VALUES ('ANALYST', ?, ?)
+				ON CONFLICT DO NOTHING`, tag, action).Error; err != nil {
+				t.Fatalf("grant %s %s on volume data: %v", action, tag, err)
+			}
+		}
+	}
+	var roles int64
+	if err := database.WithContext(ctx).Raw(`
+		SELECT count(*) FROM user_roles
+		WHERE user_id = ? AND role_name = 'ANALYST'`, analystID).Scan(&roles).Error; err != nil {
+		t.Fatalf("check volume analyst role: %v", err)
+	}
+	if roles == 0 {
+		t.Fatalf("volume actor %s is not an ANALYST", analystID)
+	}
+}
+
+func createRestrictedVolumeActor(t *testing.T, ctx context.Context, database *gorm.DB) string {
+	t.Helper()
+	if err := database.WithContext(ctx).Exec(`
+		INSERT INTO access_grants (role_name, access_tag, permission)
+		VALUES ('READ_ONLY', 'identity', 'case:read'),
+		       ('READ_ONLY', 'identity', 'alert:read')
+		ON CONFLICT DO NOTHING`).Error; err != nil {
+		t.Fatalf("grant restricted volume reader: %v", err)
+	}
+	var userID string
+	if err := database.WithContext(ctx).Raw(`
+		INSERT INTO users (email, display_name, status)
+		VALUES ('restricted-volume@example.com', 'Restricted Volume Reader', 'ACTIVE')
+		RETURNING id::text AS id`).Scan(&userID).Error; err != nil {
+		t.Fatalf("create restricted volume reader: %v", err)
+	}
+	if err := database.WithContext(ctx).Exec(
+		"INSERT INTO user_roles (user_id, role_name) VALUES (?, 'READ_ONLY')", userID,
+	).Error; err != nil {
+		t.Fatalf("assign restricted volume role: %v", err)
+	}
+	return userID
 }
 
 // volumeReadShapes builds every list, counts, and histogram shape the console

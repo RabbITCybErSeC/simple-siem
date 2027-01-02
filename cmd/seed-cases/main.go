@@ -167,7 +167,7 @@ const seedAlertsSQL = `
 INSERT INTO alerts (
     detection_id, detection_version, identity_hash, identity_schema_version,
     identity, subject, summary, severity, status, first_event_at, last_event_at,
-    evidence_count, created_at
+    evidence_count, created_at, access_classification, access_tags
 )
 SELECT
     detection_id,
@@ -182,7 +182,14 @@ SELECT
     first_event_at,
     last_event_at,
     1,
-    created_at
+    created_at,
+    'CLASSIFIED',
+    CASE (case_number - 1) % 4
+        WHEN 0 THEN '["identity"]'::jsonb
+        WHEN 1 THEN '["hr"]'::jsonb
+        WHEN 2 THEN '["general"]'::jsonb
+        ELSE '["hr","identity"]'::jsonb
+    END
 FROM cases`
 
 const seedCaseAlertsSQL = `
