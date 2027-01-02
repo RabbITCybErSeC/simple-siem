@@ -1222,15 +1222,26 @@ func assertCaseInventory(t *testing.T, inventory access.Inventory, want access.C
 
 func TestAllowedTagsMatchesAccessAllowsAcrossMixedRolesAndRevocation(t *testing.T) {
 	db := databasetest.New(t)
-	if err := db.Exec("UPDATE access_policy SET state = 'ACTIVE' WHERE id").Error; err != nil {
-		t.Fatalf("activate policy: %v", err)
-	}
 	insertGrant(t, db, "READ_ONLY", "identity", access.ActionAlertRead, access.ActionCaseRead)
 	insertGrant(t, db, "ANALYST", "hr",
 		access.ActionAlertRead, access.ActionCaseRead, access.ActionCaseWrite,
 		access.ActionCaseClose, access.ActionCaseMerge)
 	userID := insertUser(t, db, "mixed-roles@example.com", "READ_ONLY", "ANALYST")
 
+	preview, err := access.LoadScope(context.Background(), db, userID)
+	if err != nil {
+		t.Fatalf("LoadScope preview: %v", err)
+	}
+	if preview.Active() {
+		t.Error("PREVIEW scope Active() = true, want false")
+	}
+	if condition, _ := preview.CaseCondition("cases.id", access.ActionCaseRead); condition != "" {
+		t.Errorf("PREVIEW CaseCondition = %q, want empty", condition)
+	}
+
+	if err := db.Exec("UPDATE access_policy SET state = 'ACTIVE' WHERE id").Error; err != nil {
+		t.Fatalf("activate policy: %v", err)
+	}
 	scope, err := access.LoadScope(context.Background(), db, userID)
 	if err != nil {
 		t.Fatalf("LoadScope: %v", err)
@@ -1314,18 +1325,5 @@ func TestAllowedTagsMatchesAccessAllowsAcrossMixedRolesAndRevocation(t *testing.
 	}
 	if disabled.AllowedTags(access.ActionCaseRead) != "[]" {
 		t.Errorf("disabled allowed tags = %s, want []", disabled.AllowedTags(access.ActionCaseRead))
-	}
-	if err := db.Exec("UPDATE access_policy SET state = 'PREVIEW' WHERE id").Error; err != nil {
-		t.Fatalf("set preview: %v", err)
-	}
-	preview, err := access.LoadScope(context.Background(), db, userID)
-	if err != nil {
-		t.Fatalf("LoadScope preview: %v", err)
-	}
-	if preview.Active() {
-		t.Error("PREVIEW scope Active() = true, want false")
-	}
-	if condition, _ := preview.CaseCondition("cases.id", access.ActionCaseRead); condition != "" {
-		t.Errorf("PREVIEW CaseCondition = %q, want empty", condition)
 	}
 }

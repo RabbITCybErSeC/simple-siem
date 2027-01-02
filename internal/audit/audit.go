@@ -197,6 +197,13 @@ func (stored storedEvent) event() Event {
 // List returns one page of events, newest first, and the total that match.
 // shortcut: page-based with count(*); switch to keyset pagination when audit_events passes a few million rows (Phase 7 measurement).
 func List(ctx context.Context, db *gorm.DB, filter Filter, page, pageSize int) ([]Event, int64, error) {
+	return ListScoped(ctx, db, filter, page, pageSize, Scope{})
+}
+
+// ListScoped returns one page of events visible under scope, with a total
+// computed after the same scope filter so hidden resources never affect totals
+// or pagination.
+func ListScoped(ctx context.Context, db *gorm.DB, filter Filter, page, pageSize int, scope Scope) ([]Event, int64, error) {
 	if page < 1 || page > MaxPage {
 		return nil, 0, ErrInvalidPage
 	}
@@ -204,28 +211,45 @@ func List(ctx context.Context, db *gorm.DB, filter Filter, page, pageSize int) (
 		return nil, 0, errors.New("list audit events: pageSize must be at least 1")
 	}
 
+	run := func(database *gorm.DB) ([]Event, int64, error) {
+		var total int64
+		if err := filterQuery(database, filter, scope).Count(&total).Error; err != nil {
+			return nil, 0, fmt.Errorf("count audit events: %w", err)
+		}
+		var rows []storedEvent
+		if err := listPageQuery(database, filter, page, pageSize, scope).Find(&rows).Error; err != nil {
+			return nil, 0, fmt.Errorf("list audit events: %w", err)
+		}
+		events := make([]Event, 0, len(rows))
+		for _, row := range rows {
+			events = append(events, row.event())
+		}
+		return events, total, nil
+	}
 	database := db.WithContext(ctx)
-
+	if !scope.scoped() {
+		return run(database)
+	}
+	var events []Event
 	var total int64
-	if err := filterQuery(database, filter).Count(&total).Error; err != nil {
-		return nil, 0, fmt.Errorf("count audit events: %w", err)
-	}
-
-	var rows []storedEvent
-	if err := listPageQuery(database, filter, page, pageSize).Find(&rows).Error; err != nil {
-		return nil, 0, fmt.Errorf("list audit events: %w", err)
-	}
-	events := make([]Event, 0, len(rows))
-	for _, row := range rows {
-		events = append(events, row.event())
+	err := database.Transaction(func(tx *gorm.DB) error {
+		if err := disableJIT(tx); err != nil {
+			return err
+		}
+		var runErr error
+		events, total, runErr = run(tx)
+		return runErr
+	})
+	if err != nil {
+		return nil, 0, err
 	}
 	return events, total, nil
 }
 
 // pageQuery builds the newest-first page statement of List; the EXPLAIN test
 // measures this chain.
-func pageQuery(database *gorm.DB, filter Filter, page, pageSize int) *gorm.DB {
-	return filterQuery(database, filter).
+func pageQuery(database *gorm.DB, filter Filter, page, pageSize int, scope Scope) *gorm.DB {
+	return filterQuery(database, filter, scope).
 		Select(selectEventColumns).
 		Order("created_at DESC, id DESC").
 		Offset((page - 1) * pageSize).
@@ -234,8 +258,8 @@ func pageQuery(database *gorm.DB, filter Filter, page, pageSize int) *gorm.DB {
 
 // listPageQuery joins counters only for the selected page, so pagination and
 // its index plan do not change and the rest of the audit history is not read.
-func listPageQuery(database *gorm.DB, filter Filter, page, pageSize int) *gorm.DB {
-	return withCounts(database, pageQuery(database, filter, page, pageSize)).
+func listPageQuery(database *gorm.DB, filter Filter, page, pageSize int, scope Scope) *gorm.DB {
+	return withCounts(database, pageQuery(database, filter, page, pageSize, scope)).
 		Order("page.created_at DESC, page.id DESC")
 }
 
@@ -246,8 +270,8 @@ func withCounts(database *gorm.DB, selectedPage *gorm.DB) *gorm.DB {
 }
 
 // filterQuery applies the non-zero filter fields to a query over audit_events.
-func filterQuery(db *gorm.DB, filter Filter) *gorm.DB {
-	query := db.Model(&Event{})
+func filterQuery(db *gorm.DB, filter Filter, scope Scope) *gorm.DB {
+	query := applyScope(db.Model(&Event{}), scope)
 	if filter.EventName != "" {
 		query = query.Where("event_name = ?", filter.EventName)
 	}
@@ -287,23 +311,77 @@ func filterQuery(db *gorm.DB, filter Filter) *gorm.DB {
 	return query
 }
 
+// applyScope adds the visibility predicate before filters, counts, or limits
+// run, so hidden rows cannot affect totals or pages.
+func applyScope(query *gorm.DB, scope Scope) *gorm.DB {
+	if !scope.Active || scope.Global || scope.Condition == nil {
+		return query
+	}
+	condition, arguments := scope.Condition("audit_events")
+	if condition == "" {
+		return query
+	}
+	return query.Where(condition, arguments...)
+}
+
 // Get returns one audit event by id.
 func Get(ctx context.Context, db *gorm.DB, id string) (Event, error) {
+	return GetScoped(ctx, db, id, Scope{})
+}
+
+// GetScoped returns one audit event by id only when it is visible under scope.
+func GetScoped(ctx context.Context, db *gorm.DB, id string, scope Scope) (Event, error) {
 	if !ValidID(id) {
 		return Event{}, ErrNotFound
 	}
+	run := func(database *gorm.DB) ([]storedEvent, error) {
+		selected := applyScope(database.Model(&Event{}), scope).
+			Select(selectEventColumns).
+			Where("id = ?", id)
+		var rows []storedEvent
+		if err := withCounts(database, selected).Limit(1).Find(&rows).Error; err != nil {
+			return nil, fmt.Errorf("get audit event: %w", err)
+		}
+		return rows, nil
+	}
 	database := db.WithContext(ctx)
-	selected := database.Model(&Event{}).
-		Select(selectEventColumns).
-		Where("id = ?", id)
 	var rows []storedEvent
-	if err := withCounts(database, selected).Limit(1).Find(&rows).Error; err != nil {
-		return Event{}, fmt.Errorf("get audit event: %w", err)
+	if !scope.scoped() {
+		var err error
+		rows, err = run(database)
+		if err != nil {
+			return Event{}, err
+		}
+	} else {
+		if err := database.Transaction(func(tx *gorm.DB) error {
+			if err := disableJIT(tx); err != nil {
+				return err
+			}
+			var err error
+			rows, err = run(tx)
+			return err
+		}); err != nil {
+			return Event{}, err
+		}
 	}
 	if len(rows) == 0 {
 		return Event{}, ErrNotFound
 	}
 	return rows[0].event(), nil
+}
+
+func (scope Scope) scoped() bool {
+	return scope.Active && !scope.Global && scope.Condition != nil
+}
+
+// disableJIT keeps PostgreSQL from spending over a second compiling the
+// policy predicate for each short audit page; the predicate is still evaluated
+// in full inside the same transaction.
+func disableJIT(tx *gorm.DB) error {
+	if err := tx.Exec("SET LOCAL jit = off").Error; err != nil {
+		return fmt.Errorf("configure audit query: %w", err)
+	}
+	return nil
 }
 
 // ValidID reports whether id is in canonical UUID form. The database rejects

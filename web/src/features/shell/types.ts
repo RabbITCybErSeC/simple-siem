@@ -39,4 +39,5 @@ export interface NavigationItem {
   path: string;
   icon: LucideIcon;
   permission?: string;
+  role?: string;
 }

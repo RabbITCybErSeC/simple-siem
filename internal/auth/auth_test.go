@@ -254,7 +254,8 @@ func TestDefaultRolePermissions(t *testing.T) {
 			"suppression:read",
 			"task:read",
 		},
-		"SERVICE": {},
+		"SERVICE":        {},
+		"GLOBAL_AUDITOR": {"audit:read"},
 	}
 
 	var rows []struct {

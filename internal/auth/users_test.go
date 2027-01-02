@@ -406,7 +406,7 @@ func TestListRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRoles: %v", err)
 	}
-	names := []string{"ADMIN", "ANALYST", "READ_ONLY", "SECURITY_ENGINEER", "SERVICE"}
+	names := []string{"ADMIN", "ANALYST", "GLOBAL_AUDITOR", "READ_ONLY", "SECURITY_ENGINEER", "SERVICE"}
 	if len(roles) != len(names) {
 		t.Fatalf("ListRoles returned %d roles, want %d", len(roles), len(names))
 	}
@@ -426,8 +426,11 @@ func TestListRoles(t *testing.T) {
 	if !slices.Contains(roles[0].Permissions, "user:read") {
 		t.Errorf("ADMIN permissions = %v, want user:read", roles[0].Permissions)
 	}
-	if roles[4].Permissions == nil || len(roles[4].Permissions) != 0 {
-		t.Errorf("SERVICE permissions = %v, want an empty array", roles[4].Permissions)
+	if !slices.Equal(roles[2].Permissions, []string{"audit:read"}) {
+		t.Errorf("GLOBAL_AUDITOR permissions = %v, want [audit:read]", roles[2].Permissions)
+	}
+	if roles[5].Permissions == nil || len(roles[5].Permissions) != 0 {
+		t.Errorf("SERVICE permissions = %v, want an empty array", roles[5].Permissions)
 	}
 }
 

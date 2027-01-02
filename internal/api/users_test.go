@@ -596,17 +596,17 @@ func TestRoleList(t *testing.T) {
 		} `json:"data"`
 	}
 	decodeJSON(t, response, &body)
-	if len(body.Data) != 5 {
-		t.Fatalf("roles = %d, want 5", len(body.Data))
+	if len(body.Data) != 6 {
+		t.Fatalf("roles = %d, want 6", len(body.Data))
 	}
-	names := []string{"ADMIN", "ANALYST", "READ_ONLY", "SECURITY_ENGINEER", "SERVICE"}
+	names := []string{"ADMIN", "ANALYST", "GLOBAL_AUDITOR", "READ_ONLY", "SECURITY_ENGINEER", "SERVICE"}
 	for index, role := range body.Data {
 		if role.Name != names[index] || role.Description == "" {
 			t.Errorf("role %d = %q/%q, want name %q with a description", index, role.Name, role.Description, names[index])
 		}
 	}
-	if body.Data[4].Permissions == nil || len(body.Data[4].Permissions) != 0 {
-		t.Errorf("SERVICE permissions = %v, want an empty array", body.Data[4].Permissions)
+	if body.Data[5].Permissions == nil || len(body.Data[5].Permissions) != 0 {
+		t.Errorf("SERVICE permissions = %v, want an empty array", body.Data[5].Permissions)
 	}
 }
 

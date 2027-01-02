@@ -22,6 +22,11 @@ func MigrationProviderForTest(ctx context.Context, db *gorm.DB) (*goose.Provider
 	return provider, err
 }
 
+// CheckNewerSchemaForTest exposes the legacy-binary schema gate.
+func CheckNewerSchemaForTest(currentVersion, newestVersion int64) error {
+	return checkNewerSchema(currentVersion, newestVersion)
+}
+
 // EmbeddedMigrationVersionsForTest lists the versions of the embedded
 // migrations in ascending order, so tests never hard-code the count.
 func EmbeddedMigrationVersionsForTest() ([]int64, error) {

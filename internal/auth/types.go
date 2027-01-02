@@ -10,11 +10,12 @@ import (
 )
 
 const (
-	ProviderLocal  = "local"
-	StatusActive   = "ACTIVE"
-	StatusDisabled = "DISABLED"
-	StatusInvited  = "INVITED"
-	RoleAdmin      = "ADMIN"
+	ProviderLocal     = "local"
+	StatusActive      = "ACTIVE"
+	StatusDisabled    = "DISABLED"
+	StatusInvited     = "INVITED"
+	RoleAdmin         = "ADMIN"
+	RoleGlobalAuditor = "GLOBAL_AUDITOR"
 )
 
 // User is one person who can sign in. The database supplies ID, CreatedAt,
@@ -253,6 +254,7 @@ var (
 	ErrVersionConflict   = errors.New("the user was changed by someone else")
 	ErrStateConflict     = errors.New("state conflict")
 	ErrForbidden         = errors.New("only an admin can change an admin")
+	ErrRoleEscalation    = errors.New("role assignment exceeds the actor's permissions")
 	ErrUnknownRole       = errors.New("unknown role")
 	ErrInvalidResetToken = errors.New("invalid or expired token")
 	ErrInvalidStatus     = errors.New("status must be ACTIVE, DISABLED, or INVITED")

@@ -51,6 +51,12 @@ type resetTokenRow struct {
 	UserID string `gorm:"column:user_id"`
 }
 
+// scopedGrant is one access tag and permission pair allowed by a role.
+type scopedGrant struct {
+	AccessTag  string `gorm:"column:access_tag"`
+	Permission string `gorm:"column:permission"`
+}
+
 // selectUsersWithRoleNames is shared by the list and the single-user read so
 // both produce the same aggregated role names.
 const selectUsersWithRoleNames = `
@@ -211,11 +217,13 @@ func (service *Service) CreateUser(ctx context.Context, actor Actor, client Clie
 
 	var created UserWithRoles
 	err = service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if slices.Contains(roles, RoleAdmin) && !actorIsAdmin(actor) {
-			return ErrForbidden
-		}
 		if err := ensureRolesExist(tx, roles); err != nil {
 			return err
+		}
+		for _, role := range roles {
+			if err := ensureRoleGrantAllowed(tx, actor, role, false); err != nil {
+				return err
+			}
 		}
 
 		user := User{Email: email, DisplayName: displayName, Status: StatusInvited}
@@ -524,7 +532,7 @@ func (service *Service) SetOnCall(ctx context.Context, actor Actor, client Clien
 func (service *Service) AssignRole(ctx context.Context, actor Actor, client ClientInfo, userID, role string) (UserWithRoles, error) {
 	var assigned UserWithRoles
 	err := service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if role == RoleAdmin && !actorIsAdmin(actor) {
+		if isPrivilegedRole(role) && !actorIsAdmin(actor) {
 			return ErrForbidden
 		}
 		if err := ensureRolesExist(tx, []string{role}); err != nil {
@@ -532,6 +540,9 @@ func (service *Service) AssignRole(ctx context.Context, actor Actor, client Clie
 		}
 		user, err := lockTargetForMutation(tx, actor, userID)
 		if err != nil {
+			return err
+		}
+		if err := ensureRoleGrantAllowed(tx, actor, role, user.ID == actor.UserID); err != nil {
 			return err
 		}
 		held, err := userHasRole(tx, user.ID, role)
@@ -578,6 +589,9 @@ func (service *Service) AssignRole(ctx context.Context, actor Actor, client Clie
 func (service *Service) RemoveRole(ctx context.Context, actor Actor, client ClientInfo, userID, role string) (UserWithRoles, error) {
 	var removed UserWithRoles
 	err := service.database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if isPrivilegedRole(role) && !actorIsAdmin(actor) {
+			return ErrForbidden
+		}
 		if role == RoleAdmin {
 			if err := lockLastAdminGuard(tx); err != nil {
 				return err
@@ -925,9 +939,121 @@ func actorIsAdmin(actor Actor) bool {
 	return slices.Contains(actor.Roles, RoleAdmin)
 }
 
-// lockTargetForMutation locks a user row for a mutation and refuses an admin
-// target to an actor who does not hold ADMIN, whatever permissions the actor's
-// roles grant.
+func isPrivilegedRole(role string) bool {
+	return role == RoleAdmin || role == RoleGlobalAuditor
+}
+
+// ensureRoleGrantAllowed refuses grants that exceed the actor's effective
+// permissions and scoped access, privileged roles to non-admins, and
+// self-grants to non-admins.
+func ensureRoleGrantAllowed(database *gorm.DB, actor Actor, role string, isSelf bool) error {
+	if isPrivilegedRole(role) && !actorIsAdmin(actor) {
+		return ErrForbidden
+	}
+	if isSelf && !actorIsAdmin(actor) {
+		return ErrRoleEscalation
+	}
+	actorPermissions, err := loadUserPermissions(database, actor.UserID)
+	if err != nil {
+		return err
+	}
+	rolePermissions, err := loadRolePermissions(database, role)
+	if err != nil {
+		return err
+	}
+	for permission := range rolePermissions {
+		if !actorPermissions[permission] {
+			return ErrRoleEscalation
+		}
+	}
+	if actorIsAdmin(actor) {
+		return nil
+	}
+	actorGrants, err := loadUserScopedGrants(database, actor.UserID)
+	if err != nil {
+		return err
+	}
+	roleGrants, err := loadRoleScopedGrants(database, role)
+	if err != nil {
+		return err
+	}
+	for grant := range roleGrants {
+		if !actorGrants[grant] {
+			return ErrRoleEscalation
+		}
+	}
+	return nil
+}
+
+func loadUserPermissions(database *gorm.DB, userID string) (map[string]bool, error) {
+	var permissions []string
+	err := database.Raw(`
+		SELECT DISTINCT role_permissions.permission
+		FROM users
+		JOIN user_roles ON user_roles.user_id = users.id
+		JOIN role_permissions ON role_permissions.role_name = user_roles.role_name
+		WHERE users.id = ? AND users.status = ?`, userID, StatusActive).Scan(&permissions).Error
+	if err != nil {
+		return nil, fmt.Errorf("load actor permissions: %w", err)
+	}
+	result := make(map[string]bool, len(permissions))
+	for _, permission := range permissions {
+		result[permission] = true
+	}
+	return result, nil
+}
+
+func loadRolePermissions(database *gorm.DB, role string) (map[string]bool, error) {
+	var permissions []string
+	err := database.Raw(
+		"SELECT permission FROM role_permissions WHERE role_name = ?", role,
+	).Scan(&permissions).Error
+	if err != nil {
+		return nil, fmt.Errorf("load role permissions: %w", err)
+	}
+	result := make(map[string]bool, len(permissions))
+	for _, permission := range permissions {
+		result[permission] = true
+	}
+	return result, nil
+}
+
+func loadUserScopedGrants(database *gorm.DB, userID string) (map[scopedGrant]bool, error) {
+	var grants []scopedGrant
+	err := database.Raw(`
+		SELECT DISTINCT access_grants.access_tag, access_grants.permission
+		FROM users
+		JOIN user_roles ON user_roles.user_id = users.id
+		JOIN access_grants ON access_grants.role_name = user_roles.role_name
+		WHERE users.id = ? AND users.status = ?`, userID, StatusActive).Scan(&grants).Error
+	if err != nil {
+		return nil, fmt.Errorf("load actor scoped grants: %w", err)
+	}
+	result := make(map[scopedGrant]bool, len(grants))
+	for _, grant := range grants {
+		result[grant] = true
+	}
+	return result, nil
+}
+
+func loadRoleScopedGrants(database *gorm.DB, role string) (map[scopedGrant]bool, error) {
+	var grants []scopedGrant
+	err := database.Raw(
+		"SELECT access_tag, permission FROM access_grants WHERE role_name = ?", role,
+	).Scan(&grants).Error
+	if err != nil {
+		return nil, fmt.Errorf("load role scoped grants: %w", err)
+	}
+	result := make(map[scopedGrant]bool, len(grants))
+	for _, grant := range grants {
+		result[grant] = true
+	}
+	return result, nil
+}
+
+// lockTargetForMutation locks a user row for a mutation and refuses a target
+// holding ADMIN or GLOBAL_AUDITOR to an actor who does not hold ADMIN, whatever
+// permissions the actor's roles grant.
 func lockTargetForMutation(tx *gorm.DB, actor Actor, userID string) (User, error) {
 	user, err := loadUserForNoKeyUpdate(tx, userID)
 	if err != nil {
@@ -936,14 +1062,26 @@ func lockTargetForMutation(tx *gorm.DB, actor Actor, userID string) (User, error
 	if actorIsAdmin(actor) {
 		return user, nil
 	}
-	admin, err := userHasRole(tx, user.ID, RoleAdmin)
+	privileged, err := userHasPrivilegedRole(tx, user.ID)
 	if err != nil {
 		return User{}, err
 	}
-	if admin {
+	if privileged {
 		return User{}, ErrForbidden
 	}
 	return user, nil
+}
+
+func userHasPrivilegedRole(database *gorm.DB, userID string) (bool, error) {
+	var count int64
+	err := database.Raw(
+		"SELECT count(*) FROM user_roles WHERE user_id = ? AND role_name IN (?, ?)",
+		userID, RoleAdmin, RoleGlobalAuditor,
+	).Scan(&count).Error
+	if err != nil {
+		return false, fmt.Errorf("read user roles: %w", err)
+	}
+	return count > 0, nil
 }
 
 // bumpUserVersion records a role change on the user row, so clients holding a

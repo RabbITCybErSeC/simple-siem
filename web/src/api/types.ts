@@ -7,6 +7,7 @@ export type ErrorCode =
   | "VERSION_CONFLICT"
   | "STATE_CONFLICT"
   | "RATE_LIMITED"
+  | "AUDIT_UNAVAILABLE"
   | "INTERNAL_ERROR"
   | "NETWORK_ERROR";
 
@@ -30,6 +31,7 @@ export interface CursorListResponse<T> {
 
 export type Role =
   | "ADMIN"
+  | "GLOBAL_AUDITOR"
   | "SECURITY_ENGINEER"
   | "ANALYST"
   | "READ_ONLY"

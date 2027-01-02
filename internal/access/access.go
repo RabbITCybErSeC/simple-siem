@@ -24,6 +24,7 @@ var builtinRoles = map[string]bool{
 	"ANALYST":           true,
 	"READ_ONLY":         true,
 	"SERVICE":           true,
+	"GLOBAL_AUDITOR":    true,
 }
 
 var scopedActions = map[Action]bool{
@@ -35,10 +36,13 @@ var scopedActions = map[Action]bool{
 }
 
 type policyRow struct {
-	State     string    `gorm:"column:state"`
-	Revision  int64     `gorm:"column:revision"`
-	UpdatedAt time.Time `gorm:"column:updated_at"`
-	UpdatedBy *string   `gorm:"column:updated_by"`
+	State                 string     `gorm:"column:state"`
+	Revision              int64      `gorm:"column:revision"`
+	UpdatedAt             time.Time  `gorm:"column:updated_at"`
+	UpdatedBy             *string    `gorm:"column:updated_by"`
+	ActivatedAt           *time.Time `gorm:"column:activated_at"`
+	ActivatedBy           *string    `gorm:"column:activated_by"`
+	ActivationFingerprint *string    `gorm:"column:activation_fingerprint"`
 }
 
 type grantRow struct {
@@ -310,6 +314,65 @@ func CurrentPolicy(ctx context.Context, database *gorm.DB) (PolicyState, error) 
 	return readPolicy(database.WithContext(ctx))
 }
 
+// AuditCondition returns the SQL predicate that limits audit_events rows
+// visible to the active scope. Visible resource id sets are uncorrelated
+// subqueries so PostgreSQL evaluates them once per query instead of once per
+// audit row, and hidden identifiers or totals never reach totals or pages.
+func (scope ActorScope) AuditCondition(alias string) (string, []any) {
+	if !scope.active {
+		return "", nil
+	}
+	caseCondition, caseArguments := scope.CaseCondition("audit_case.id", ActionCaseRead)
+	alertCondition, alertArguments := scope.AlertCondition("audit_alert")
+	caseIDs := "(SELECT audit_case.id::text FROM cases AS audit_case WHERE " + caseCondition + ")"
+	alertIDs := "(SELECT audit_alert.id::text FROM alerts AS audit_alert WHERE " + alertCondition + ")"
+	readableCaseCondition, readableCaseFilterArguments := scope.CaseCondition("audit_readable_case.id", ActionCaseRead)
+	readableAlertCondition, readableAlertFilterArguments := scope.AlertCondition("audit_readable_alert")
+	caseAlertReadableIDs := "(SELECT audit_readable_case.id::text FROM cases AS audit_readable_case WHERE " +
+		readableCaseCondition +
+		" AND NOT EXISTS (SELECT 1 FROM case_alerts AS audit_readable_link " +
+		"JOIN alerts AS audit_readable_alert ON audit_readable_alert.id = audit_readable_link.alert_id " +
+		"WHERE audit_readable_link.case_id = audit_readable_case.id AND NOT " +
+		readableAlertCondition + "))"
+	readableCaseArguments := append(append([]any{}, readableCaseFilterArguments...), readableAlertFilterArguments...)
+
+	changes := "COALESCE(" + alias + ".changes, '{}'::jsonb)"
+	conditions := make([]string, 0, 7)
+	arguments := make([]any, 0, 24)
+	add := func(condition string, conditionArguments []any) {
+		conditions = append(conditions, condition)
+		arguments = append(arguments, conditionArguments...)
+	}
+
+	add("("+alias+".target_type NOT IN ('CASE', 'ALERT')"+
+		" OR ("+alias+".target_type = 'CASE' AND "+alias+".target_id IN "+caseIDs+")"+
+		" OR ("+alias+".target_type = 'ALERT' AND "+alias+".target_id IN "+alertIDs+"))",
+		append(append([]any{}, caseArguments...), alertArguments...))
+
+	for _, key := range []string{"caseId", "previousCaseId"} {
+		value := changes + "->>'" + key + "'"
+		add("("+value+" IS NULL OR "+value+" = '' OR "+value+" IN "+caseIDs+")", caseArguments)
+	}
+	for _, key := range []string{"alertId", "previousAlertId"} {
+		value := changes + "->>'" + key + "'"
+		add("("+value+" IS NULL OR "+value+" = '' OR "+value+" IN "+alertIDs+")", alertArguments)
+	}
+
+	overrides := changes + "->'overrides'"
+	add("(NOT jsonb_exists("+changes+", 'overrides') OR (jsonb_typeof("+overrides+") = 'array' AND NOT EXISTS ("+
+		"SELECT 1 FROM jsonb_array_elements("+overrides+") AS audit_override "+
+		"WHERE COALESCE(audit_override->>'alertId', '') <> '' AND NOT ("+
+		"audit_override->>'alertId' IN "+alertIDs+"))))",
+		alertArguments)
+
+	alertCount := changes + "->>'alertCount'"
+	add("(NOT jsonb_exists("+changes+", 'alertCount') OR "+alertCount+" = '0' OR ("+
+		alias+".target_type = 'CASE' AND "+alias+".target_id IN "+caseAlertReadableIDs+"))",
+		readableCaseArguments)
+
+	return "(" + strings.Join(conditions, " AND ") + ")", arguments
+}
+
 // ListGrants returns every scoped grant in deterministic order.
 func ListGrants(ctx context.Context, database *gorm.DB) ([]Grant, error) {
 	return listGrants(database.WithContext(ctx))
@@ -421,43 +484,53 @@ func LoadInventory(ctx context.Context, database *gorm.DB) (Inventory, error) {
 func LoadPreview(ctx context.Context, database *gorm.DB) (Preview, error) {
 	var preview Preview
 	err := database.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		state, err := readPolicy(tx)
+		current, err := loadPreview(tx)
 		if err != nil {
 			return err
 		}
-		grants, err := listGrants(tx)
-		if err != nil {
-			return err
-		}
-		inventory, err := loadInventory(tx)
-		if err != nil {
-			return err
-		}
-		accounts, err := loadAffectedAccounts(tx)
-		if err != nil {
-			return err
-		}
-		preview = Preview{
-			State:            state,
-			Grants:           grants,
-			Inventory:        inventory,
-			AffectedAccounts: accounts,
-		}
-		for _, entry := range inventory.Alerts {
-			if entry.Classification != ClassificationClassified {
-				preview.UnresolvedAlerts += entry.Count
-			}
-		}
-		for _, entry := range inventory.Cases {
-			if entry.Classification != ClassificationClassified {
-				preview.UnresolvedCases += entry.Count
-			}
-		}
+		preview = current
 		return nil
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return Preview{}, err
 	}
+	return preview, nil
+}
+
+func loadPreview(database *gorm.DB) (Preview, error) {
+	state, err := readPolicy(database)
+	if err != nil {
+		return Preview{}, err
+	}
+	grants, err := listGrants(database)
+	if err != nil {
+		return Preview{}, err
+	}
+	inventory, err := loadInventory(database)
+	if err != nil {
+		return Preview{}, err
+	}
+	accounts, err := loadAffectedAccounts(database)
+	if err != nil {
+		return Preview{}, err
+	}
+	preview := Preview{
+		State:            state,
+		Grants:           grants,
+		Inventory:        inventory,
+		AffectedAccounts: accounts,
+	}
+	for _, entry := range inventory.Alerts {
+		if entry.Classification != ClassificationClassified {
+			preview.UnresolvedAlerts += entry.Count
+		}
+	}
+	for _, entry := range inventory.Cases {
+		if entry.Classification != ClassificationClassified {
+			preview.UnresolvedCases += entry.Count
+		}
+	}
+	preview.Fingerprint = fingerprintPreview(preview)
 	return preview, nil
 }
 
@@ -476,7 +549,8 @@ func loadInventory(database *gorm.DB) (Inventory, error) {
 func readPolicy(database *gorm.DB) (PolicyState, error) {
 	var row policyRow
 	err := database.Raw(`
-		SELECT state, revision, updated_at, updated_by::text AS updated_by
+		SELECT state, revision, updated_at, updated_by::text AS updated_by,
+		       activated_at, activated_by::text AS activated_by, activation_fingerprint
 		FROM access_policy
 		WHERE id`).Scan(&row).Error
 	if err != nil {

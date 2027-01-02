@@ -106,6 +106,8 @@ const ROUTES = [
 
   route("GET /audit-events", AUDIT_PARAMETERS),
   route("GET /audit-events/:auditEventId"),
+  route("POST /recovery/cases/:caseId"),
+  route("POST /recovery/alerts/:alertId"),
 
   route("GET /cases", CASE_LIST_PARAMETERS),
   route("GET /cases/counts", CASE_COUNT_PARAMETERS),

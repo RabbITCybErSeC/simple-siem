@@ -5,9 +5,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/access"
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
+	"github.com/RabbITCybErSeC/simple-siem/internal/auth"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -45,7 +48,12 @@ func (events auditHandler) list(c *gin.Context) {
 		return
 	}
 
-	listed, total, err := audit.List(c.Request.Context(), events.database, audit.Filter{
+	scope, err := auditReadScope(c, events.database)
+	if err != nil {
+		internalError(c, events.logger, err)
+		return
+	}
+	listed, total, err := audit.ListScoped(c.Request.Context(), events.database, audit.Filter{
 		EventName:     query.Get("eventName"),
 		EventCategory: query.Get("eventCategory"),
 		EventOutcome:  outcome,
@@ -57,7 +65,7 @@ func (events auditHandler) list(c *gin.Context) {
 		TraceID:       query.Get("traceId"),
 		CreatedAfter:  createdAfter,
 		CreatedBefore: createdBefore,
-	}, page, pageSize)
+	}, page, pageSize, scope)
 	if err != nil {
 		if errors.Is(err, audit.ErrInvalidPage) {
 			invalidParameter(c, "page")
@@ -80,7 +88,12 @@ func (events auditHandler) get(c *gin.Context) {
 		return
 	}
 
-	event, err := audit.Get(c.Request.Context(), events.database, eventID)
+	scope, err := auditReadScope(c, events.database)
+	if err != nil {
+		internalError(c, events.logger, err)
+		return
+	}
+	event, err := audit.GetScoped(c.Request.Context(), events.database, eventID, scope)
 	if errors.Is(err, audit.ErrNotFound) {
 		writeError(c, http.StatusNotFound, codeNotFound, "audit event not found")
 		return
@@ -90,6 +103,25 @@ func (events auditHandler) get(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, newAuditEventResponse(event))
+}
+
+// auditReadScope separates the global auditor from ordinary audit:read
+// holders. Ordinary readers see unrelated audit rows and only the case/alert
+// rows their active scoped grants allow; the global auditor sees every event
+// without gaining any other route permission.
+func auditReadScope(c *gin.Context, database *gorm.DB) (audit.Scope, error) {
+	actor := c.MustGet(ActorKey).(auth.Actor)
+	if slices.Contains(actor.Roles, auth.RoleGlobalAuditor) {
+		return audit.Scope{Global: true}, nil
+	}
+	actorScope, err := access.LoadScope(c.Request.Context(), database, actor.UserID)
+	if err != nil {
+		return audit.Scope{}, err
+	}
+	return audit.Scope{
+		Active:    actorScope.Active(),
+		Condition: actorScope.AuditCondition,
+	}, nil
 }
 
 func parseTimeParameter(c *gin.Context, query url.Values, name string) (*time.Time, bool) {

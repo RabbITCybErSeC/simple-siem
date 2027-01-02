@@ -5,6 +5,7 @@ import { LoginPage } from "./features/auth/LoginPage";
 import { RequireSession } from "./features/auth/session";
 import { CasesPage } from "./features/cases/CasesPage";
 import { DetectionsPage } from "./features/detections/DetectionsPage";
+import { RecoveryPage } from "./features/recovery/RecoveryPage";
 import { SettingsPage } from "./features/settings/SettingsPage";
 import { AppShell, NotFoundPage } from "./features/shell/AppShell";
 
@@ -22,6 +23,7 @@ export const routes: RouteObject[] = [
           { path: "detections", element: <DetectionsPage /> },
           { path: "detections/:detectionId", element: <DetectionsPage /> },
           { path: "admin/users", element: <UsersPage /> },
+          { path: "admin/recovery", element: <RecoveryPage /> },
           {
             path: "settings",
             element: <Navigate to="/settings/profile" replace />,

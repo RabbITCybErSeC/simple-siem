@@ -458,6 +458,8 @@ func writeUserError(c *gin.Context, logger *slog.Logger, err error) {
 		writeError(c, http.StatusConflict, codeStateConflict, "email already in use")
 	case errors.Is(err, auth.ErrForbidden):
 		writeError(c, http.StatusForbidden, codeForbidden, auth.ErrForbidden.Error())
+	case errors.Is(err, auth.ErrRoleEscalation):
+		writeError(c, http.StatusForbidden, codeForbidden, auth.ErrRoleEscalation.Error())
 	case errors.Is(err, audit.ErrInvalidPage):
 		invalidParameter(c, "page")
 	case errors.Is(err, auth.ErrUnknownRole), errors.Is(err, auth.ErrInvalidEmail),

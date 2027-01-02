@@ -4,6 +4,7 @@ import {
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
   SearchIcon,
+  ShieldAlertIcon,
   UsersIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -50,6 +51,12 @@ const navigationItems: NavigationItem[] = [
     icon: UsersIcon,
     permission: "user:read",
   },
+  {
+    label: "Recovery",
+    path: "/admin/recovery",
+    icon: ShieldAlertIcon,
+    role: "ADMIN",
+  },
 ];
 
 const accountLinks = [
@@ -74,10 +81,13 @@ export function AppShell() {
   const { data: user } = useCurrentUser();
   const canReadDetections = hasPermission(user, "detection:read");
   const canReadUsers = hasPermission(user, "user:read");
+  const canRecover = user?.roles.includes("ADMIN") ?? false;
   const visibleNavigation = navigationItems.filter(
     (item) =>
-      item.permission === undefined ||
-      hasPermission(user, item.permission),
+      (item.permission === undefined ||
+        hasPermission(user, item.permission)) &&
+      (item.role === undefined ||
+        user?.roles.some((role) => role === item.role) === true),
   );
   const signOut = useSignOut();
   const timeZone = useTimeZone();
@@ -150,6 +160,7 @@ export function AppShell() {
     caseCommands,
     canReadDetections,
     canReadUsers,
+    canRecover,
     onNavigate: (path) => {
       void navigate(path);
     },

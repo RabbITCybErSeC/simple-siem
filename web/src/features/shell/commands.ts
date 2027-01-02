@@ -16,6 +16,7 @@ export interface ShellCommandContext {
   caseCommands?: CaseCommands;
   canReadDetections?: boolean;
   canReadUsers?: boolean;
+  canRecover?: boolean;
   onNavigate: (path: string) => void;
   onThemeChange: (preference: ThemePreference) => void;
   onTimeZoneChange: (setting: TimeZoneSetting) => void;
@@ -105,6 +106,18 @@ export function buildShellCommands(
             keywords: ["admin", "accounts", "people"],
             movesFocus: true,
             run: () => context.onNavigate("/admin/users"),
+          },
+        ]
+      : []),
+    ...(context.canRecover === true
+      ? [
+          {
+            id: "go-recovery",
+            label: "Go to Recovery",
+            group: "Navigation" as const,
+            keywords: ["admin", "recovery", "audited", "unclassified"],
+            movesFocus: true,
+            run: () => context.onNavigate("/admin/recovery"),
           },
         ]
       : []),

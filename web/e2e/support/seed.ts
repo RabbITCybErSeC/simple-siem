@@ -192,7 +192,7 @@ export interface ScopeFixtureCase {
 
 export interface ScopeFixture {
   cases: Record<"identity" | "hr" | "mixed" | "unclassified", ScopeFixtureCase>;
-  users: Record<"identity" | "analyst" | "both", string>;
+  users: Record<"identity" | "analyst" | "both" | "auditor", string>;
 }
 
 export async function setupScopeFixture(): Promise<ScopeFixture> {

@@ -22,6 +22,15 @@ type Filter struct {
 	CreatedBefore *time.Time
 }
 
+// Scope limits audit rows to resources visible to the caller. A zero Scope is
+// unrestricted for internal callers such as personal login history; API
+// readers construct one from the active policy and the actor roles.
+type Scope struct {
+	Active    bool
+	Global    bool
+	Condition func(alias string) (string, []any)
+}
+
 var ErrNotFound = errors.New("audit event not found")
 
 // Event is one audit record. The database supplies ID and CreatedAt.

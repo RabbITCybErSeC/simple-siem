@@ -54,15 +54,19 @@ func runScopeFixture(ctx context.Context, args []string, getenv func(string) str
 func applyScopeFixture(ctx context.Context, database *gorm.DB, action string) (any, error) {
 	switch action {
 	case "activate":
-		if err := setScopePolicyState(ctx, database, "ACTIVE"); err != nil {
+		state, err := activateScopeFixture(ctx, database)
+		if err != nil {
 			return nil, err
 		}
-		return map[string]string{"state": "ACTIVE"}, nil
+		return map[string]string{"state": state}, nil
 	case "preview":
-		if err := setScopePolicyState(ctx, database, "PREVIEW"); err != nil {
-			return nil, err
+		state, err := access.CurrentPolicy(ctx, database)
+		if err != nil {
+			return nil, fmt.Errorf("read access policy: %w", err)
 		}
-		return map[string]string{"state": "PREVIEW"}, nil
+		// Activation is irreversible; inspecting the fixture after activation
+		// must not attempt to reopen global access.
+		return map[string]string{"state": state.State}, nil
 	case "revoke":
 		if err := database.WithContext(ctx).Exec(
 			"DELETE FROM access_grants WHERE role_name = 'READ_ONLY' AND access_tag = 'identity'",
@@ -80,14 +84,41 @@ func applyScopeFixture(ctx context.Context, database *gorm.DB, action string) (a
 	}
 }
 
-func setScopePolicyState(ctx context.Context, database *gorm.DB, state string) error {
-	if err := database.WithContext(ctx).Exec(
-		"UPDATE access_policy SET state = ?, revision = revision + 1, updated_at = now() WHERE id",
-		state,
-	).Error; err != nil {
-		return fmt.Errorf("set access policy %s: %w", state, err)
+func activateScopeFixture(ctx context.Context, database *gorm.DB) (string, error) {
+	state, err := access.CurrentPolicy(ctx, database)
+	if err != nil {
+		return "", fmt.Errorf("read access policy: %w", err)
 	}
-	return nil
+	if state.State == access.PolicyStateActive {
+		return state.State, nil
+	}
+	var adminUserID string
+	if err := database.WithContext(ctx).Raw(`
+		SELECT users.id::text AS id
+		FROM users
+		JOIN user_roles ON user_roles.user_id = users.id
+		WHERE user_roles.role_name = 'ADMIN' AND users.status = 'ACTIVE'
+		ORDER BY users.created_at, users.id
+		LIMIT 1`).Scan(&adminUserID).Error; err != nil {
+		return "", fmt.Errorf("find scope fixture administrator: %w", err)
+	}
+	if adminUserID == "" {
+		return "", fmt.Errorf("scope fixture activation needs an active administrator")
+	}
+	preview, err := access.LoadPreview(ctx, database)
+	if err != nil {
+		return "", fmt.Errorf("preview scope fixture policy: %w", err)
+	}
+	activated, err := access.ActivatePolicy(ctx, database, adminUserID, access.ActivationRequest{
+		ExpectedRevision:       preview.State.Revision,
+		PreviewFingerprint:     preview.Fingerprint,
+		ConfirmAccessLoss:      true,
+		ConfirmWritersUpgraded: true,
+	})
+	if err != nil {
+		return "", fmt.Errorf("activate scope fixture policy: %w", err)
+	}
+	return activated.State, nil
 }
 
 func insertScopeIdentityGrants(ctx context.Context, database *gorm.DB) error {
@@ -143,6 +174,7 @@ func ensureScopeFixtureUsers(ctx context.Context, database *gorm.DB) (map[string
 		{"identity", "scope-identity@example.test", "Scope Identity Reader", []string{"READ_ONLY"}},
 		{"analyst", "scope-analyst@example.test", "Scope HR Analyst", []string{"ANALYST"}},
 		{"both", "scope-both@example.test", "Scope Mixed Reader", []string{"ANALYST", "READ_ONLY"}},
+		{"auditor", "scope-auditor@example.test", "Scope Global Auditor", []string{"GLOBAL_AUDITOR"}},
 	}
 	users := make(map[string]string, len(specs))
 	for _, spec := range specs {
