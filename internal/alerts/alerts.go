@@ -2,10 +2,12 @@ package alerts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/RabbITCybErSeC/simple-siem/internal/access"
 	"github.com/RabbITCybErSeC/simple-siem/internal/audit"
 	"github.com/RabbITCybErSeC/simple-siem/internal/outbox"
 	"gorm.io/gorm"
@@ -35,7 +37,8 @@ type hashedEvidence struct {
 // applies more than one proposal of one detection in a transaction must call
 // LockDetection before the first Apply.
 func (service *Service) Apply(ctx context.Context, tx *gorm.DB, policy Policy, proposal Proposal) (Outcome, error) {
-	if err := validateProposal(policy, proposal); err != nil {
+	snapshot, err := validateProposal(policy, proposal)
+	if err != nil {
 		return Outcome{}, err
 	}
 	if err := lockIdentity(tx, proposal); err != nil {
@@ -58,7 +61,7 @@ func (service *Service) Apply(ctx context.Context, tx *gorm.DB, policy Policy, p
 	}
 	first, last := eventRange(newEvidence)
 	if open != nil && shouldMerge(policy, *open, first, last) {
-		return service.merge(ctx, tx, proposal, *open, newEvidence, first, last)
+		return service.merge(ctx, tx, proposal, *open, newEvidence, first, last, snapshot)
 	}
 	var previousAlertID *string
 	if open != nil {
@@ -72,7 +75,7 @@ func (service *Service) Apply(ctx context.Context, tx *gorm.DB, policy Policy, p
 			return Outcome{}, err
 		}
 	}
-	return service.create(ctx, tx, proposal, policy, newEvidence, first, last, previousAlertID)
+	return service.create(ctx, tx, proposal, policy, newEvidence, first, last, previousAlertID, snapshot)
 }
 
 // shouldMerge reports whether new evidence belongs in the open alert.
@@ -132,22 +135,26 @@ func splitAlert(tx *gorm.DB, alertID string) error {
 	return nil
 }
 
-func validateProposal(policy Policy, proposal Proposal) error {
+func validateProposal(policy Policy, proposal Proposal) (access.Snapshot, error) {
 	switch {
 	case len(proposal.Evidence) == 0:
-		return fmt.Errorf("%w: no evidence", ErrInvalidProposal)
+		return access.Snapshot{}, fmt.Errorf("%w: no evidence", ErrInvalidProposal)
 	case proposal.DetectionID == "":
-		return fmt.Errorf("%w: detection id is empty", ErrInvalidProposal)
+		return access.Snapshot{}, fmt.Errorf("%w: detection id is empty", ErrInvalidProposal)
 	case proposal.IdentityHash == "":
-		return fmt.Errorf("%w: identity hash is empty", ErrInvalidProposal)
+		return access.Snapshot{}, fmt.Errorf("%w: identity hash is empty", ErrInvalidProposal)
 	case proposal.DetectionRunID == "":
-		return fmt.Errorf("%w: detection run id is empty", ErrInvalidProposal)
+		return access.Snapshot{}, fmt.Errorf("%w: detection run id is empty", ErrInvalidProposal)
 	case policy.Mode != ModeMerge && policy.Mode != ModeUnique && policy.Mode != ModeAlwaysNew:
-		return fmt.Errorf("%w: unknown mode %q", ErrInvalidProposal, policy.Mode)
+		return access.Snapshot{}, fmt.Errorf("%w: unknown mode %q", ErrInvalidProposal, policy.Mode)
 	case proposal.Severity != SeverityLow && proposal.Severity != SeverityMedium && proposal.Severity != SeverityHigh:
-		return fmt.Errorf("%w: unknown severity %q", ErrInvalidProposal, proposal.Severity)
+		return access.Snapshot{}, fmt.Errorf("%w: unknown severity %q", ErrInvalidProposal, proposal.Severity)
 	}
-	return nil
+	snapshot, err := access.SnapshotFromTags(proposal.AccessTags)
+	if err != nil {
+		return access.Snapshot{}, fmt.Errorf("%w: %v", ErrInvalidProposal, err)
+	}
+	return snapshot, nil
 }
 
 // lockIdentity serializes every proposal of one detection identity across
@@ -260,10 +267,22 @@ func eventRange(evidence []hashedEvidence) (time.Time, time.Time) {
 
 // create writes one new alert with its evidence, first occurrence, and audit
 // event.
-func (service *Service) create(ctx context.Context, tx *gorm.DB, proposal Proposal, policy Policy, newEvidence []hashedEvidence, first, last time.Time, previousAlertID *string) (Outcome, error) {
+func (service *Service) create(ctx context.Context, tx *gorm.DB, proposal Proposal, policy Policy, newEvidence []hashedEvidence, first, last time.Time, previousAlertID *string, snapshot access.Snapshot) (Outcome, error) {
 	details := proposal.Details
 	if details == nil {
 		details = map[string]string{}
+	}
+	if previousAlertID != nil {
+		var previous alertRow
+		err := tx.Select("access_classification", "access_tags").
+			First(&previous, "id = ?", *previousAlertID).Error
+		if err != nil {
+			return Outcome{}, fmt.Errorf("load previous alert access snapshot: %w", err)
+		}
+		snapshot = access.MergeSnapshots(access.Snapshot{
+			Classification: access.Classification(previous.AccessClassification),
+			Tags:           previous.AccessTags,
+		}, snapshot)
 	}
 	alert := alertRow{
 		DetectionID:           proposal.DetectionID,
@@ -280,6 +299,8 @@ func (service *Service) create(ctx context.Context, tx *gorm.DB, proposal Propos
 		LastEventAt:           last,
 		EvidenceCount:         len(newEvidence),
 		PreviousAlertID:       previousAlertID,
+		AccessClassification:  string(snapshot.Classification),
+		AccessTags:            snapshot.Tags,
 	}
 	if err := tx.Create(&alert).Error; err != nil {
 		return Outcome{}, fmt.Errorf("insert alert: %w", err)
@@ -326,7 +347,7 @@ func (service *Service) create(ctx context.Context, tx *gorm.DB, proposal Propos
 
 // merge adds evidence to an open alert, records one occurrence, and widens
 // the alert's range and counts.
-func (service *Service) merge(ctx context.Context, tx *gorm.DB, proposal Proposal, open alertRow, newEvidence []hashedEvidence, first, last time.Time) (Outcome, error) {
+func (service *Service) merge(ctx context.Context, tx *gorm.DB, proposal Proposal, open alertRow, newEvidence []hashedEvidence, first, last time.Time, snapshot access.Snapshot) (Outcome, error) {
 	result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(evidenceRows(open.ID, newEvidence))
 	if result.Error != nil {
 		return Outcome{}, fmt.Errorf("insert alert evidence: %w", result.Error)
@@ -338,17 +359,28 @@ func (service *Service) merge(ctx context.Context, tx *gorm.DB, proposal Proposa
 	if err := insertOccurrence(tx, open.ID, proposal.DetectionRunID, inserted, first, last); err != nil {
 		return Outcome{}, err
 	}
+	existing := access.Snapshot{
+		Classification: access.Classification(open.AccessClassification),
+		Tags:           open.AccessTags,
+	}
+	mergedAccess := access.MergeSnapshots(existing, snapshot)
+	encodedTags, err := json.Marshal(mergedAccess.Tags)
+	if err != nil {
+		return Outcome{}, fmt.Errorf("encode alert access tags: %w", err)
+	}
 	row := tx.Raw(`
 		UPDATE alerts
 		SET first_event_at = LEAST(first_event_at, ?),
 		    last_event_at = GREATEST(last_event_at, ?),
 		    occurrence_count = occurrence_count + 1,
 		    evidence_count = evidence_count + ?,
+		    access_classification = ?,
+		    access_tags = ?::jsonb,
 		    updated_at = now(),
 		    version = version + 1
 		WHERE id = ?
 		RETURNING last_event_at`,
-		first, last, inserted, open.ID).Row()
+		first, last, inserted, string(mergedAccess.Classification), string(encodedTags), open.ID).Row()
 	var mergedLastEventAt time.Time
 	if err := row.Scan(&mergedLastEventAt); err != nil {
 		return Outcome{}, fmt.Errorf("merge alert %q: %w", open.ID, err)
@@ -401,12 +433,14 @@ func writeCreatedAudit(tx *gorm.DB, alert alertRow) error {
 		TargetID:      alert.ID,
 		Action:        "create",
 		Changes: map[string]any{
-			"detectionId":      alert.DetectionID,
-			"detectionVersion": alert.DetectionVersion,
-			"identityHash":     alert.IdentityHash,
-			"severity":         alert.Severity,
-			"previousAlertId":  alert.PreviousAlertID,
-			"evidenceCount":    alert.EvidenceCount,
+			"detectionId":          alert.DetectionID,
+			"detectionVersion":     alert.DetectionVersion,
+			"identityHash":         alert.IdentityHash,
+			"severity":             alert.Severity,
+			"previousAlertId":      alert.PreviousAlertID,
+			"evidenceCount":        alert.EvidenceCount,
+			"accessClassification": alert.AccessClassification,
+			"accessTags":           alert.AccessTags,
 		},
 	})
 	if err != nil {

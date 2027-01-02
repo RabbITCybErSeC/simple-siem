@@ -311,6 +311,66 @@ func TestParseDetectionManifest(t *testing.T) {
 	}
 }
 
+func TestParseDetectionManifestValidatesAccessTags(t *testing.T) {
+	data, err := os.ReadFile("testdata/manifests/valid.yaml")
+	if err != nil {
+		t.Fatalf("read valid manifest: %v", err)
+	}
+	manifestYAML := string(data)
+	withAccessTags := func(line string) string {
+		return strings.Replace(manifestYAML, "tags: [attack.t1110]\n", "tags: [attack.t1110]\n"+line, 1)
+	}
+
+	if manifest, err := ParseDetectionManifest(data); err != nil {
+		t.Fatalf("legacy manifest without accessTags: %v", err)
+	} else if manifest.AccessTags != nil {
+		t.Errorf("legacy manifest accessTags = %v, want nil", manifest.AccessTags)
+	}
+	for _, test := range []struct {
+		name string
+		line string
+		want []string
+	}{
+		{name: "multiple tags", line: "accessTags: [identity, hr]\n", want: []string{"identity", "hr"}},
+		{name: "general", line: "accessTags: [general]\n", want: []string{"general"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manifest, err := ParseDetectionManifest([]byte(withAccessTags(test.line)))
+			if err != nil {
+				t.Fatalf("ParseDetectionManifest() error = %v, want nil", err)
+			}
+			if !reflect.DeepEqual(manifest.AccessTags, test.want) {
+				t.Errorf("accessTags = %v, want %v", manifest.AccessTags, test.want)
+			}
+		})
+	}
+
+	for _, test := range []struct {
+		name string
+		line string
+		want []string
+	}{
+		{name: "uppercase tag", line: "accessTags: [Identity]\n", want: []string{"accessTags[0]", "invalid access tag"}},
+		{name: "empty tag", line: "accessTags: [\"\"]\n", want: []string{"accessTags[0]", "invalid access tag"}},
+		{name: "whitespace tag", line: "accessTags: [\"identity \", hr]\n", want: []string{"accessTags[0]", "invalid access tag"}},
+		{name: "non-string-like tag", line: "accessTags: [identity.hr]\n", want: []string{"accessTags[0]", "invalid access tag"}},
+		{name: "duplicate tag", line: "accessTags: [identity, identity]\n", want: []string{"accessTags[1]", "duplicate"}},
+		{name: "empty list", line: "accessTags: []\n", want: []string{"accessTags", "at least one"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := ParseDetectionManifest([]byte(withAccessTags(test.line)))
+			if err == nil {
+				t.Fatal("ParseDetectionManifest() returned no error")
+			}
+			for _, want := range test.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %v, want it to contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateDetections(t *testing.T) {
 	durationPointer := func(value time.Duration) *Duration {
 		duration := Duration(value)

@@ -513,6 +513,7 @@ func alertProposal(manifest config.DetectionManifest, runID string, identity Ide
 		Details:               proposal.Details,
 		Severity:              alerts.Severity(proposal.Severity),
 		Evidence:              evidence,
+		AccessTags:            manifest.AccessTags,
 	}
 }
 

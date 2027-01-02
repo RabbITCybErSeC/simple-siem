@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/RabbITCybErSeC/simple-siem/internal/access"
 )
 
 // ParseDetectionManifest parses and validates one detection.yaml.
@@ -48,6 +50,22 @@ func ParseDetectionManifest(data []byte) (DetectionManifest, error) {
 	case "ENABLED", "SHADOW", "DISABLED":
 	default:
 		add("initialStatus", "must be ENABLED, SHADOW or DISABLED")
+	}
+	if manifest.AccessTags != nil {
+		if len(manifest.AccessTags) == 0 {
+			add("accessTags", "must contain at least one access tag")
+		}
+		seenTags := make(map[string]bool, len(manifest.AccessTags))
+		for index, tag := range manifest.AccessTags {
+			path := fmt.Sprintf("accessTags[%d]", index)
+			if !access.ValidTag(tag) {
+				add(path, "invalid access tag")
+			}
+			if seenTags[tag] {
+				add(path, fmt.Sprintf("duplicate access tag %q", tag))
+			}
+			seenTags[tag] = true
+		}
 	}
 
 	if len(manifest.Inputs) == 0 {

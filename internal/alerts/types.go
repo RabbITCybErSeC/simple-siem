@@ -63,6 +63,7 @@ type Proposal struct {
 	Details               map[string]string
 	Severity              Severity
 	Evidence              []Evidence
+	AccessTags            []string
 }
 
 // Action is what applying a proposal did.
@@ -151,6 +152,8 @@ type alertRow struct {
 	OccurrenceCount       int                `gorm:"column:occurrence_count;default:1"`
 	EvidenceCount         int                `gorm:"column:evidence_count"`
 	PreviousAlertID       *string            `gorm:"column:previous_alert_id"`
+	AccessClassification  string             `gorm:"column:access_classification;default:UNCLASSIFIED"`
+	AccessTags            []string           `gorm:"column:access_tags;serializer:json"`
 	CreatedAt             *time.Time         `gorm:"column:created_at;autoCreateTime:false;->"`
 	UpdatedAt             *time.Time         `gorm:"column:updated_at;autoUpdateTime:false;->"`
 	Version               int                `gorm:"column:version;default:1"`
@@ -158,6 +161,16 @@ type alertRow struct {
 
 func (alertRow) TableName() string {
 	return "alerts"
+}
+
+func (alert *alertRow) BeforeCreate(*gorm.DB) error {
+	if alert.AccessTags == nil {
+		alert.AccessTags = []string{}
+	}
+	if alert.AccessClassification == "" {
+		alert.AccessClassification = "UNCLASSIFIED"
+	}
+	return nil
 }
 
 // evidenceRow is one alert_evidence row.
